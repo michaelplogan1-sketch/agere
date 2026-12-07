@@ -209,7 +209,8 @@ class PilotExhibit:
                         from .tiered import chart_citations, latest_observations, original_chart_record, primary_findings, patient_parts, patient_events
                         if self.registered:
                             result = (original_chart_record.answer(query,self.patient,shared_trace)
-                                      or latest_observations.dated_lab_answer(query,self.patient,self.patient_name))
+                                      or latest_observations.dated_lab_answer(query,self.patient,self.patient_name)
+                                      or original_chart_record.inpatient_sepsis(query,self.patient,shared_trace))
                         if not result and chart_citations.requested(query) and warehouse_gpt.registered_scope([self.patient],personal=True):
                             from .tiered import exact_note, patient_source
                             explicit_note = exact_note.explicitly_named(query)

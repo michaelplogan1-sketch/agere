@@ -389,7 +389,14 @@ def named_attribution(question):
             rows.extend((month,*row) for row in available)
             references.extend(row[-1] for row in available)
             practice=sorted({row[0] for row in available if row[0]})
-            parts.append(f"{month}: {', '.join(practice) if practice else 'No attribution practice established by received coverage spans'}.")
+            if practice:
+                finding=', '.join(practice)
+            elif available:
+                finding='A received coverage span exists, with no attribution practice recorded'
+            else:
+                finding=f'No received coverage span as of {bound["end"]}'
+                rows.append((month,None,None,None,None,None))
+            parts.append(f'{month}: {finding}.')
         result=primary_findings.deliver(question,[patient],'scoped_structured_sql',{},None,' '.join(parts),
             [primary_findings.table('Received enrollment spans',('Month','Attribution practice','Coverage start',
                         'Coverage end','Available date','Enrollment span'),rows)],
