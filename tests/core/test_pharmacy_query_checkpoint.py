@@ -194,6 +194,50 @@ class PharmacyQueryCheckpoint(unittest.TestCase):
                     conversation.handle_compose(stack, request)
             self.assertFalse((path / 'query-checkpoints').exists())
 
+    def test_normal_ask_scope_and_origin(self):
+        from clinical_core.agere.service import local_ask_origin
+
+        self.assertTrue(local_ask_origin({'Host':'127.0.0.1:8885','Origin':'http://127.0.0.1:8885'},8885))
+        self.assertFalse(local_ask_origin({'Host':'127.0.0.1:8885','Origin':'https://public.example'},8885))
+        self.assertFalse(local_ask_origin({'Host':'127.0.0.1:8885'},8885))
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'warehouse'
+            fixture(path)
+            request = json.loads((path / 'request.json').read_text())
+            stack = SimpleNamespace(path=path, allow_live=True)
+
+            def compose(*args, **kwargs):
+                sql_query.execute(path, {'query':'SELECT COUNT(*) FROM patient','returns':'count'},
+                                  target=path/'semantic.sqlite3')
+                return {'answer':{'status':'answered'},'new_paid_api_calls':0}
+
+            with patch.object(conversation, '_handle_compose', side_effect=compose):
+                first = conversation.handle_compose(stack, request, local_checkpoint=True)
+                self.assertEqual(first['query_checkpoint']['executed_queries'], 1)
+                retry = conversation.handle_compose(stack, request, local_checkpoint=True)
+                self.assertEqual(retry['query_checkpoint']['reused_queries'], 1)
+                changed_prior = {'resolved_question':'A different saved turn'}
+                with patch.object(conversation, 'prior_context', return_value=changed_prior):
+                    with self.assertRaisesRegex(ValueError, 'different compose request'):
+                        conversation.handle_compose(stack, request, local_checkpoint=True)
+
+    def test_normal_recipe_checkpoint_binds_temporary_cohort(self):
+        from clinical_core.agere.tiered import store
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'warehouse'
+            fixture(path)
+            with (store.bind_stack(path), query_checkpoints.resume(path, KEY, {'question':QUESTION}) as checkpoint):
+                query = 'SELECT COUNT(*) FROM patient'
+                with sqlite3.connect(path/'semantic.sqlite3', factory=store.RecipeConnection) as db:
+                    db.execute('CREATE TEMP TABLE cohort(patient_id TEXT PRIMARY KEY)')
+                    db.execute("INSERT INTO cohort VALUES ('A')")
+                    db.execute('CREATE TEMP VIEW patient AS SELECT * FROM main.patient WHERE patient_id IN (SELECT patient_id FROM cohort)')
+                    self.assertEqual(store.run(query, db=db)[1], [[1]])
+                    self.assertEqual(store.run(query, db=db)[1], [[1]])
+                    db.execute("INSERT INTO cohort VALUES ('B')")
+                    self.assertEqual(store.run(query, db=db)[1], [[2]])
+            self.assertEqual((checkpoint.executed, checkpoint.reused), (2, 1))
+
     def test_time_dependent_sql_executes_again(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'warehouse'

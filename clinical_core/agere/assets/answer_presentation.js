@@ -156,7 +156,7 @@ function decisionActions(t){
 }
 function requestProblem(t){
  const saved=t.action_context&&/^ANS-[0-9a-f]{24}$/.test(t.action_context.id||''),raw=String(t.error||'The request stopped.');
- return '<div class="result-issue"><span class="brief-kicker">REQUEST STOPPED</span><h2>'+esc(saved?'Your completed work is saved.':'This question could not be answered.')+'</h2><p class="stack-message">'+esc(raw)+'</p><p class="hint">The request has not been retried.</p>'+(saved?'<a class="btn primary" href="/ask?context='+encodeURIComponent(t.action_context.id)+'">Open saved work ↗</a>':'<button class="btn" data-edit-question="'+esc(t.question)+'">Edit request</button>')+'</div>';
+ return '<div class="result-issue"><span class="brief-kicker">REQUEST STOPPED</span><h2>'+esc(saved?'Your completed work is saved.':'This question could not be answered.')+'</h2><p class="stack-message">'+esc(raw)+'</p>'+(t.retryBody?'<button class="btn primary" type="button" data-retry-ask>Retry question</button> ':'')+(saved?'<a class="btn primary" href="/ask?context='+encodeURIComponent(t.action_context.id)+'">Open saved work ↗</a>':'<button class="btn" data-edit-question="'+esc(t.question)+'">Edit request</button>')+'</div>';
 }
 function suggestionDetails(t,index){
  const g=recordedActionGroups(t.data?.answer||{})[index];if(!g)return '';

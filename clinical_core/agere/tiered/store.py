@@ -166,11 +166,15 @@ def _install_link_lookup(db, cohort):
     db.create_function('clinical_field', 3, lambda r,p,f:scalar(r,p,f,clinical=True), deterministic=True)
 
 
+class RecipeConnection(sqlite3.Connection):
+    pass
+
+
 def connect(cohort=None, *, native_chart=False):
     """cohort: patient ids. When given, every patient table on this connection holds only those patients' rows
     (a temporary view of the same name over the real table), so any recipe runs inside the cohort with no change
     to its SQL and no model involved."""
-    db = sqlite3.connect(path().resolve().as_uri() + '?mode=ro', uri=True)
+    db = sqlite3.connect(path().resolve().as_uri() + '?mode=ro', uri=True, factory=RecipeConnection)
     if cohort is not None:
         if foreign(): raise RecipeError('A patient group cannot be selected on a warehouse with no mapping')
         db.execute('CREATE TEMP TABLE cohort(patient_id TEXT PRIMARY KEY)')
@@ -645,6 +649,9 @@ class RecipeError(ValueError):
     pass
 
 
+CHECKPOINT_TEMP_TABLES = frozenset({'cohort','own_organization','aco_contract','measure_readiness','measure_requirement','measure_alias'})
+
+
 def run(sql, params=None, db=None):
     """Execute one read-only SELECT. -> (columns, rows). Raises RecipeError on anything else."""
     text = sql.strip().rstrip(';')
@@ -669,6 +676,37 @@ def run(sql, params=None, db=None):
         raise RecipeError('A recipe may only read')
     own = db is None
     db = db or connect()
+    from ..clinical import query_checkpoints
+    try:
+        if not query_checkpoints.active() or not isinstance(db, RecipeConnection) or mapping() or foreign():
+            return _read_recipe(db, text, params)
+        from ...contracts import digest
+        database = dict((name, filename) for _, name, filename in db.execute('PRAGMA database_list'))
+        target = database.pop('main', '')
+        database.pop('temp', None)
+        if not target or Path(target).resolve() != path().resolve() or set(database) - {'gov'}:
+            return _read_recipe(db, text, params)
+        temporary = db.execute("SELECT type,name,sql FROM sqlite_temp_master WHERE name NOT LIKE 'sqlite_%' ORDER BY name").fetchall()
+        rows_by_table = {}
+        for kind, name, _ in temporary:
+            if kind == 'view':
+                continue
+            if kind != 'table' or name not in CHECKPOINT_TEMP_TABLES:
+                return _read_recipe(db, text, params)
+            rows = db.execute(f'SELECT * FROM temp."{name}" LIMIT 4097').fetchall()
+            if len(rows) > 4096:
+                return _read_recipe(db, text, params)
+            rows_by_table[name] = sorted(digest(list(row)) for row in rows)
+        result = query_checkpoints.execute(target, text,
+            ['tiered_recipe', text, params, temporary, rows_by_table, database],
+            lambda: _read_recipe(db, text, params), dependencies=tuple(database.values()))
+        return tuple(result)
+    finally:
+        if own:
+            db.close()
+
+
+def _read_recipe(db, text, params):
     deadline = time.monotonic() + SECONDS
     db.set_progress_handler(lambda: 1 if time.monotonic() > deadline else 0, 20000)
     db.set_authorizer(_no_document_text)
@@ -682,7 +720,6 @@ def run(sql, params=None, db=None):
     finally:
         db.set_authorizer(None)
         db.set_progress_handler(None, 0)
-        if own: db.close()
 
 
 DOCUMENT_TEXT = {('record', 'payload'), ('scanned_document_text', 'text')}
