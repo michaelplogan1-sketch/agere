@@ -81,12 +81,19 @@ def appointment(text):
         PRACTICE.sub('',text), 'appointment appointments scheduled count counts practice status final each rescheduled '
         'distinct unique cancelled canceled marked no show flag booked kept average recorded booking lead time days '
         'two decimals inclusive above over below missing without decimal places overlap both scheduled date dates well '
-        'earliest latest split not ending ended ids number once most given among group',
+        'earliest latest split not ending ended ids number once most given among group overall total ever separate month flags report',
     ):
         return None
     params = {'start':window[0],'end':window[1]}
     chosen = placeholders(params,'practice',practices)
     base = f'FROM appointment WHERE organization_id IN ({chosen}) AND scheduled_date BETWEEN :start AND :end'
+    if (len(practices)==1 and 'scheduled' in text and re.search(r'\b(?:overall|total)\b',text)
+            and re.search(r'\bkept\b',text) and re.search(r'\bever (?:marked )?no.show\b',text)
+            and re.search(r'\bseparat(?:e|ely)\b',text)
+            and not re.search(r'\b(?:distinct|patients?|cancelled|canceled|rescheduled|status|average|lead time|by)\b',text)):
+        return Workflow('scheduled_kept_and_no_show',
+            f"""SELECT count(*) AS scheduled_appointments,count(CASE WHEN kept=1 THEN 1 END) AS kept_appointments,
+                count(CASE WHEN ever_no_show=1 THEN 1 END) AS ever_no_show_appointments {base}""",params)
     if len(practices)==2:
         if re.search(r'\bdistinct patients?\b',text) and 'kept' in text and re.search(r'\b(?:for each|by practice)\b',text):
             sql = f"""WITH scoped AS (SELECT organization_id,count(DISTINCT patient_id) AS kept_people {base}
@@ -241,11 +248,22 @@ def visits(text):
     if returned is not None:
         return returned
     length_range = re.search(r'\blength of stay of '+DAYS+r' through '+DAYS+r' days inclusive\b',text)
+    disposition = re.search(r'\bdisposition (?:of )?(home_health|home|skilled_nursing|rehab|hospice|expired|transfer)\b',text)
+    if (len(codes)==1 and window and disposition and 'principal' in text and 'inpatient visit group' in text
+            and 'recorded discharge disposition' in text and re.search(r'\btotal (?:inpatient )?group count\b',text)
+            and primary_findings.covers(CODE.sub('',text.replace(disposition[0],'disposition',1)),
+                  'principal inpatient visit group groups starting start calendar year group count total recorded discharge disposition use named exactly')):
+        return Workflow('principal_inpatient_recorded_disposition',
+            """SELECT count(*) AS total_principal_inpatient_groups,
+                      count(CASE WHEN disposition=:disposition THEN 1 END) AS groups_in_recorded_disposition
+               FROM visit_group WHERE has_inpatient=1 AND replace(upper(principal_icd10),'.','')=:code
+               AND start_date BETWEEN :start AND :end""",
+            {'code':codes[0].replace('.',''),'start':window[0],'end':window[1],'disposition':disposition[1]})
     wording = text.replace(length_range[0],'length of stay',1) if length_range else text
     if len(codes)!=1 or not window or 'principal' not in text or 'visit group' not in text or not primary_findings.covers(
         CODE.sub('',wording),'principal inpatient visit group groups starting start calendar year days day total count counts '
         'known discharge dates date missing disposition recorded include including present average length stay stays '
-        'longer less more six five two decimals decimal places contributed value flag without half second '
+        'longer less more than no six five two decimals decimal places contributed value flag without half second '
         'zero through inclusive home health separate eight four three',
     ):
         return None
@@ -284,7 +302,8 @@ def visits(text):
         return Workflow('inpatient_mean_stay',sql,params,nullable=('average_recorded_stay_days',))
     longer = re.search(r'\blonger than '+DAYS+r' days\b',text)
     shorter = re.search(r'\b'+DAYS+r' days or less\b',text)
-    if longer and shorter and longer[1]==shorter[1] and 'without a recorded length' in text:
+    if longer and shorter and NUMBER_WORDS.get(longer[1],longer[1])==NUMBER_WORDS.get(shorter[1],shorter[1]) and re.search(
+            r'\b(?:without a|no|missing) recorded length\b',text):
         params['days'] = int(NUMBER_WORDS.get(longer[1],longer[1]))
         sql = f"""SELECT count(CASE WHEN los_days>:days THEN 1 END) AS stays_above_requested_days,
                        count(CASE WHEN los_days<=:days THEN 1 END) AS stays_at_or_below_requested_days,
@@ -997,6 +1016,7 @@ def compile_question(question):
     from .care_review_workflows import compile_review
     from .received_population import compile_population
     from .received_transactions import compile_received
+    from .structured_source import current_cohort_measurement_plan, received_claim_diagnosis_plan, scope
     rollup = (compile_lifecycle(text) or compile_review(text) or explicit_dual_counts(text) or net_claim_totals(text) or governed_rollups(text)
               or measurement_threshold_rollup(text) or claim_lifecycle_version_rollup(text)
               or exact_cohort_rollup(text) or claims_lifecycle_dates(text) or governed_stay_summary(text)
@@ -1004,6 +1024,15 @@ def compile_question(question):
               or recorded_screen_or_measurement(text) or compile_received(text) or compile_population(text))
     if rollup is not None:
         return rollup
+    relations,codes=scope(question)
+    if relations==('measurement',) and codes:
+        measured=current_cohort_measurement_plan(question,codes,threshold_only=True)
+        if measured is not None:
+            return measured
+    if relations==('payer_claim',):
+        received=received_claim_diagnosis_plan(question)
+        if received is not None:
+            return received
     quality = observed_quality(text)
     if quality is not None:
         return quality
