@@ -209,7 +209,8 @@ class PilotExhibit:
                         from .tiered import chart_citations, latest_observations, original_chart_record, primary_findings, patient_parts, patient_events
                         if self.registered:
                             result = (original_chart_record.answer(query,self.patient,shared_trace)
-                                      or latest_observations.dated_lab_answer(query,self.patient,self.patient_name))
+                                      or latest_observations.dated_lab_answer(query,self.patient,self.patient_name)
+                                      or original_chart_record.inpatient_sepsis(query,self.patient,shared_trace))
                         if not result and chart_citations.requested(query) and warehouse_gpt.registered_scope([self.patient],personal=True):
                             from .tiered import exact_note, patient_source
                             explicit_note = exact_note.explicitly_named(query)
@@ -287,7 +288,8 @@ class PilotExhibit:
             raise
         finally:
             store.DB_OVERRIDE.reset(token)
-        result = answer_release.finalize(question, {**result, 'release_interrupted': waiting}, context)
+        result = answer_release.finalize(question, {**result, 'release_interrupted': waiting}, context,
+                                         record_database=self.chart)
         answer = result['answer']
         visible = {'question': question, 'patient': self.patient, 'source_sha256': self.identity,
                 'status': answer['status'], 'answer': answer.get('headline'), 'rows': answer.get('table') or [], 'evidence_tables':answer.get('evidence_tables') or [], 'caveats': chart_caveats(answer),
@@ -298,6 +300,8 @@ class PilotExhibit:
         add_order_context(self.chart,self.patient,visible)
         checkpoint = result.get('clarification_checkpoint')
         visible['release_decision'] = result['release_decision']
+        if 'evidence_contract' in result:
+            visible['evidence_contract'] = result['evidence_contract']
         if 'record_citations' in result:
             visible['record_citations'] = result['record_citations']
         if shared_trace:

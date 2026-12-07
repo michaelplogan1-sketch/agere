@@ -109,9 +109,13 @@ def bind_computation(question, result, operation, people=None):
     result['planner_receipt']['verified_output'] = key
 
 
-def finalize(question, result, context):
+def finalize(question, result, context, *, record_database=None):
+    from . import evidence_contract
     from .answer_check import checked_public
-    return checked_public(question, _render(question, result, context or {}), context)
+
+    rendered = _render(question, result, context or {})
+    scoped = evidence_contract.protect(rendered, context, database=record_database)
+    return checked_public(question, scoped, context)
 
 
 def _render(question, result, context):

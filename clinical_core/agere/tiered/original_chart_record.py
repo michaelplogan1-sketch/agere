@@ -20,12 +20,71 @@ TEXT_SCOPE = 'dated chart observation original text recorded quote verbatim cite
 ORDER_SCOPE = ('charted order status cite specific exact original distinguish taking taken taking medicine '
                'documented medication record order administration given dose actually')
 TEMPORAL = re.compile(r'\b(?:latest|most recent|first|compare|previous|prior|before|after|trend)\b',re.I)
+ICD10 = re.compile(r'\bicd[ -]?10(?:[ -]cm)?\b',re.I)
 
 
 def _label_scope(question, label, terms):
     remaining = REFERENCE.sub('',question)
     remaining = re.sub(r'(?<!\w)'+re.escape(label)+r'(?!\w)','',remaining,flags=re.I)
     return primary_findings.covers(remaining,terms)
+
+
+def inpatient_sepsis(question, patient, trace):
+    """Read charted sepsis records linked to one dated original inpatient encounter."""
+    if not (chart_citations.requested(question) and ICD10.search(question)
+            and re.search(r'\bsepsis\b',question,re.I)
+            and re.search(r'\binpatient (?:encounter|admission|stay)\b',question,re.I)):
+        return None
+    days,_=bound_evidence.dates_in(question)
+    if len(days)!=1:
+        return None
+    day,=days
+    wording=ICD10.sub('ICD',question.replace(day,''))
+    if re.search(r'\d',wording) or not primary_findings.covers(wording,
+            'sepsis diagnosis diagnoses coded code icd inpatient encounter admission stay use charted chart '
+            'documented recorded cite exact original condition record records'):
+        return None
+    sql="""WITH episode AS (
+             SELECT DISTINCT encounter_id FROM encounter
+             WHERE patient_id=:patient AND event_date=:day
+               AND type_concept='inpatient_admission' AND encounter_id IS NOT NULL
+           )
+           SELECT r.record_id,r.event_date,json_extract(r.payload,'$.description') AS diagnosis,
+                  json_extract(r.payload,'$.icd10') AS code,
+                  json_extract(r.payload,'$._lineage[0].file') AS file
+           FROM record r JOIN episode e ON json_extract(r.payload,'$.encounter_id')=e.encounter_id
+           WHERE r.patient_id=:patient AND r.stream='conditions' AND (SELECT count(*) FROM episode)=1
+             AND replace(upper(json_extract(r.payload,'$.icd10')),'.','') GLOB 'A4[01]*'
+             AND nullif(trim(json_extract(r.payload,'$.description')),'') IS NOT NULL
+           ORDER BY r.event_date,r.record_id"""
+    params={'patient':patient,'day':day}
+    with closing(store.connect(cohort=[patient])) as db:
+        if not {'record','encounter'} <= {x[0] for x in db.execute(
+                "SELECT name FROM sqlite_master WHERE name IN ('record','encounter')")}:
+            return None
+        rows=primary_findings.read(db,sql,params,[patient])
+    if not rows:
+        return None
+    sources,findings,lines=[],[],[]
+    for rid,documented,label,code,file_name in rows:
+        numbers=[]
+        for field,value in (('description',label),('icd10',code)):
+            number=len(sources)+1
+            numbers.append(number)
+            sources.append({'number':number,'record_id':rid,'date':documented,'title':'Chart condition',
+                            'source_id':rid,'file':file_name,'field':field,'excerpt':value})
+        finding=f'The {day} inpatient encounter has a charted diagnosis of {label} (ICD-10-CM {code}), recorded on {documented}.'
+        findings.append({'finding':finding,'citations':numbers})
+        lines.append(f'{finding} [{numbers[0]}] [{numbers[1]}]')
+    route='dated_inpatient_sepsis'
+    result=primary_findings.deliver(question,[patient],route,{},None,'\n'.join(lines),
+        [primary_findings.table('Original chart condition records',('Record ID','Recorded date','Diagnosis','ICD-10-CM'),
+                                (row[:4] for row in rows))],
+        'Read diagnosis and code fields from original conditions explicitly linked to the dated inpatient encounter.')
+    result['answer']['sources']=[row[0] for row in rows]
+    result['record_citations']={'findings':findings,'sources':sources}
+    trace.append({'component':route,'record_ids':result['answer']['sources'],'outcome':'verified'})
+    return result
 
 
 def answer(question,patient,trace):

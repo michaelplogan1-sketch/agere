@@ -330,6 +330,10 @@ def answer(question, s1_ledger=None, steps=None, *, native_lab_only=False):
             operations, bindings, needs_judgment = proposed
             if native_lab_only and (operations[0] is not LAB or needs_judgment):
                 return None
+            issues = ask_context.bind_execution_scope(
+                'cross_source_composition', **bindings, evidence_grains=[op.name for op in operations])
+            if issues:
+                return unresolved_scope(question, bindings, ' '.join(issues))
             anchor_rows, anchor_problem = observation(db, operations[0], bindings)
             if anchor_rows is None:
                 return unresolved_scope(question, scoped, anchor_problem) if scoped else None

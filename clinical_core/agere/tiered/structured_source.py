@@ -3,6 +3,7 @@ from calendar import monthrange
 from contextlib import closing
 from datetime import date
 import json
+import os
 import re
 
 from sqlglot import exp, parse_one
@@ -192,7 +193,8 @@ def native_attribution_count(question):
 
 def native_claim_remittance(question):
     from .source_composition import CUTOFF, unique
-    from ..clinical import patient_ids
+    from ..clinical import evaluation, patient_ids
+    from . import bottles, ledger
 
     if not re.search(r'\bsigned\b.*\b(?:payer-paid|remittance)\b',question,re.I|re.S):
         return None
@@ -211,7 +213,7 @@ def native_claim_remittance(question):
         masked=masked.replace(value,' ')
     if re.search(r'\d',masked) or not primary_findings.covers(masked,
             'reconcile signed payer paid amounts amount medical claim claims service date using records available '
-            'payment payments reversal reversals net dollars cents exact remittance record ids status statuses'):
+            'payment payments reversal reversals net dollars cents cite exact remittance record ids status statuses'):
         return None
     with closing(store.connect()) as db:
         people=patient_ids.find(db,question)
@@ -219,22 +221,135 @@ def native_claim_remittance(question):
                 or not db.execute("SELECT 1 FROM sqlite_master WHERE name='payer_adjudication'").fetchone()):
             return None
         patient=people[0]['patient_id']
+        issues=ask_context.bind_execution_scope('claim_remittance',patient=patient,cutoff=cutoff,
+                                                service_date=service,evidence_grain='adjudication')
+        if issues:
+            return None
         sql='''SELECT record_id,claim_status,available_date,paid_cents FROM payer_adjudication
                WHERE patient_id=:patient AND payer_claim_id=:claim AND service_from=:service AND available_date<=:cutoff
                ORDER BY available_date,sequence,record_id'''
-        rows=primary_findings.read(db,sql,{'patient':patient,'claim':claim,'service':service,'cutoff':cutoff},[patient])
+        params={'patient':patient,'claim':claim,'service':service,'cutoff':cutoff}
+        plan=structured_workflows.Workflow('received_signed_claim_remittance/1',sql,params,('record_id',))
+        enabled=os.environ.get('AGERE_BOTTLED','on')=='on'
+        canonical=f'claim remittance for {patient} claim {claim} service {service} cutoff {cutoff}'
+        hit=None
+        if enabled:
+            book=bottles.Bottles()
+            with closing(book.db):
+                hit=book.match(canonical,statuses=('validated_native',),native_workflow=plan)
+        recipe,bound=hit if hit else ({'sql':sql},params)
+        rows=primary_findings.read(db,recipe['sql'],bound,[patient])
     if not rows:
         return None
     unknown=any(row[-1] is None for row in rows)
     accounted=[(rid,status,available,cents/100 if cents is not None else None) for rid,status,available,cents in rows]
     net='Net payer-paid dollars cannot be established from these records.' if unknown else f'Net payer-paid dollars: ${sum(row[-1] for row in rows)/100:,.2f}.'
-    result=primary_findings.deliver(question,[patient],'scoped_structured_sql',{},None,
+    tier='bottles' if hit else 'scoped_structured_sql'
+    result=primary_findings.deliver(question,[patient],tier,{},None,
         f'{len(rows)} received adjudication entries for claim {claim}, service date {service}, available by {cutoff}. {net}',
         [primary_findings.table('Received signed financial events',('Remittance record','Claim status','Available date',
              'Signed payer-paid dollars'),accounted)],'Summed received signed financial events for the named patient and claim.',
         unmet=['At least one adjudication has no signed payer-paid amount.'] if unknown else [])
     result['answer']['sources']=list(dict.fromkeys(row[0] for row in rows))
+    receipt=result['planner_receipt']
+    receipt['steps']=[{'tier':tier,'component':'native_sql','outcome':'validated' if not unknown else 'partial','usd':0.0}]
+    receipt['recipe']={'sql':recipe['sql'],'params':bound}
+    if hit:
+        receipt['recipe']['bottle_id']=recipe['id']
+    if enabled and not evaluation.active() and not ledger.hosted():
+        book=bottles.Bottles()
+        with closing(book.db):
+            if hit:
+                book.used(recipe['id'],question,bound)
+            elif not unknown and len(result['answer']['sources'])==len(rows):
+                specs={key:{'type':'text','value':value} for key,value in params.items()}
+                bottle_id,_=book.add(canonical,{'sql':sql,'params':specs,'rebind':tuple(params),'grain':list(plan.grain)},
+                    {'ok':True,'checks':[{'name':'unique_signed_adjudications_within_cutoff','ok':True}]},
+                    {'question':canonical,'original_question':question,'model':'native_sql','native_workflow':plan.name,
+                     'native_workflow_source':str(store.path().resolve())},status='validated_native')
+                if bottle_id is not None:
+                    receipt['saved_bottle']=bottle_id
     return result
+
+
+def named_inpatient_return(question):
+    """Read the index discharge and received return encounters at source grain."""
+    from ..clinical import patient_ids
+    from .source_composition import unique
+
+    anchor=unique(r'\bafter (?:the )?(\d{4}-\d{2}-\d{2}) discharge\b',question)
+    days=unique(r'\bwithin (\d{1,2}) days\b',question)
+    if not (anchor and days and 1<=int(days)<=90 and patient_ids.names_a_patient(question)
+            and re.search(r'\b(?:received )?(?:inpatient (?:admission|encounter|return)|readmission)\b',question,re.I)):
+        return None
+    masked=patient_ids.NAMED_FORMAT.sub('',question).replace(anchor,'').replace(days+' days',' days')
+    if re.search(r'\d',masked) or not primary_findings.covers(masked,
+            'another received inpatient admission encounter return readmission within days discharge give date '
+            'cite both exact original records record raw count risk adjusted measure yes no calendar hospital hospitalization not'):
+        return None
+    with closing(store.connect()) as db:
+        named=patient_ids.find(db,question)
+        if len(named)!=1 or named[0]['status']!='found' or not db.execute(
+                "SELECT 1 FROM sqlite_master WHERE name='encounter'").fetchone():
+            return None
+        patient=named[0]['patient_id']
+        sql="""SELECT record_id,event_date,end_date,CASE WHEN end_date=:anchor
+                    AND event_date<=:anchor THEN 'Index discharge' ELSE 'Inpatient return' END AS role
+               FROM encounter WHERE patient_id=:patient AND type_concept='inpatient_admission'
+               AND ((end_date=:anchor AND event_date<=:anchor)
+                    OR event_date BETWEEN date(:anchor,'+1 day') AND date(:anchor,:window))
+               ORDER BY event_date,record_id"""
+        params={'patient':patient,'anchor':anchor,'window':f'+{days} day'}
+        rows=primary_findings.read(db,sql,params,[patient])
+    if sum(row[-1]=='Index discharge' for row in rows)!=1:
+        return None
+    returns=[row[1] for row in rows if row[-1]=='Inpatient return']
+    lead=('Received inpatient return date'+('s' if len(returns)>1 else '')+': '+', '.join(returns)+'.'
+          if returns else f'No received inpatient return within {days} days after the {anchor} discharge.')
+    out=primary_findings.deliver(question,[patient],'scoped_structured_sql',{},None,lead,
+        [primary_findings.table('Original inpatient encounter records',('Record ID','Admission date','Discharge date','Role'),rows)],
+        'Compared received inpatient encounters for the named patient and discharge date.')
+    out['answer']['sources']=[row[0] for row in rows]
+    return out
+
+
+def named_heart_failure_diagnosis(question):
+    """Return the coded chart phenotype and its exact received condition records."""
+    from ..clinical import patient_ids
+    from .source_composition import unique
+
+    month=unique(r'(?<![\d-])(\d{4}-(?:0[1-9]|1[0-2]))(?![\d-])',question)
+    if not (month and patient_ids.names_a_patient(question)
+            and re.search(r'\bheart failure\b',question,re.I)
+            and re.search(r'\b(?:chart(?:ed)?|documented)\b',question,re.I)
+            and re.search(r'\b(?:icd-?10(?:-cm)?|code)\b',question,re.I)):
+        return None
+    masked=patient_ids.NAMED_FORMAT.sub('',question).replace(month,'')
+    masked=re.sub(r'\bicd-?10(?:-cm)?\b',' ICD ',masked,flags=re.I)
+    if re.search(r'\d',masked) or not primary_findings.covers(masked,
+            'form type subtype heart failure documented chart charted icd code diagnosis attached cite exact original condition records record'):
+        return None
+    with closing(store.connect()) as db:
+        named=patient_ids.find(db,question)
+        if len(named)!=1 or named[0]['status']!='found' or not db.execute(
+                "SELECT 1 FROM sqlite_master WHERE name='condition'").fetchone():
+            return None
+        patient=named[0]['patient_id']
+        sql="""SELECT DISTINCT c.record_id,c.event_date,c.label,c.icd10
+               FROM condition c JOIN record r ON r.record_id=c.record_id AND r.patient_id=c.patient_id
+               WHERE c.patient_id=:patient AND r.stream='conditions' AND substr(c.event_date,1,7)=:month
+               AND replace(upper(c.icd10),'.','') GLOB 'I50*' AND c.label IS NOT NULL
+               ORDER BY c.event_date,c.record_id,c.icd10"""
+        rows=primary_findings.read(db,sql,{'patient':patient,'month':month},[patient])
+    if not rows:
+        return None
+    diagnoses=', '.join(dict.fromkeys(f'{label} ({code})' for _,_,label,code in rows))
+    out=primary_findings.deliver(question,[patient],'scoped_structured_sql',{},None,
+        f'Documented in the {month} chart: {diagnoses}.',
+        [primary_findings.table('Original condition records',('Record ID','Date','Charted diagnosis','ICD-10-CM'),rows)],
+        'Read the coded condition and supporting original chart records for the named patient and month.')
+    out['answer']['sources']=list(dict.fromkeys(row[0] for row in rows))
+    return out
 
 
 def named_attribution(question):
@@ -274,7 +389,14 @@ def named_attribution(question):
             rows.extend((month,*row) for row in available)
             references.extend(row[-1] for row in available)
             practice=sorted({row[0] for row in available if row[0]})
-            parts.append(f"{month}: {', '.join(practice) if practice else 'No attribution practice established by received coverage spans'}.")
+            if practice:
+                finding=', '.join(practice)
+            elif available:
+                finding='A received coverage span exists, with no attribution practice recorded'
+            else:
+                finding=f'No received coverage span as of {bound["end"]}'
+                rows.append((month,None,None,None,None,None))
+            parts.append(f'{month}: {finding}.')
         result=primary_findings.deliver(question,[patient],'scoped_structured_sql',{},None,' '.join(parts),
             [primary_findings.table('Received enrollment spans',('Month','Attribution practice','Coverage start',
                         'Coverage end','Available date','Enrollment span'),rows)],

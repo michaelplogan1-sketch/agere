@@ -190,8 +190,15 @@ def answer(question, cohort=None, why=None, may_ask=False, seconds=None, *, char
     or None when the model produced no answer inside the limits."""
     started = time.monotonic()
     limit = MAX_SECONDS if seconds is None else max(0.0, min(MAX_SECONDS, float(seconds)))  # the question's remaining time budget
-    from ..clinical import ask_context
+    from ..clinical import ask_context, evidence_contract
     from . import chart_native, bound_evidence, evidence_delivery, structured_source
+    contract = (ask_context.current() or {}).get('evidence_contract')
+    if contract:
+        cohort = evidence_contract.fallback_cohort(contract, store.path(), question, cohort)
+        if cohort and len(cohort)==1:
+            issues = ask_context.bind_execution_scope('read_only_analyst', patient=cohort[0])
+            if issues:
+                return None
     measurement_only = bool(chart_code and structured_source.scope(question)[0]==('measurement',))
     personal = cohort is not None and len(cohort) == 1 and any(
         item['kind'] == 'selected_patient_chart' for item in ask_context.scoped_observations(cohort))
@@ -302,6 +309,8 @@ def answer(question, cohort=None, why=None, may_ask=False, seconds=None, *, char
             if observation['kind'] != 'read_only_query':
                 continue
             prior = observation['evidence']
+            if evidence_contract.fallback_table_exceeds_cutoff(contract,prior['columns'],prior['rows'],database=store.path()):
+                continue
             problem = recipes.unknown_filter_values(prior['sql'], prior['params'], lookup, categories_only=True)
             if problem:
                 rejected_category = True
@@ -999,6 +1008,9 @@ For a grouped question you may preserve a reusable denominator with '
                     rejected_category = True
                     raise store.RecipeError(problem)
                 columns, rows = store.run(sql, bound_params, db=db)
+                if evidence_contract.fallback_table_exceeds_cutoff(contract,columns,rows,database=store.path()):
+                    raise store.RecipeError('The query includes a record received after the requested cutoff. '
+                                            'Filter by source availability before aggregating or returning rows.')
             except store.RecipeError as exc:
                 detail=f'Query failed: {str(exc)[:300]}\nSQL: {action["sql"][:600]}'
                 if delivery and ('no such column' in str(exc) or 'no such table' in str(exc)):

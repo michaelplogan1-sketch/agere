@@ -1154,7 +1154,8 @@ def _handle_compose(stack, body, hosted_factory=None):
                     return _finish_compose(stack, body, question, conv, resolution, result, probe, t0)
             from ..tiered import structured_source
             native = (structured_source.named_attribution(question) or structured_source.native_attribution_count(question)
-                      or structured_source.native_claim_remittance(question) or structured_source.native_roster_egfr_count(question))
+                      or structured_source.native_claim_remittance(question) or structured_source.native_roster_egfr_count(question)
+                      or structured_source.named_inpatient_return(question) or structured_source.named_heart_failure_diagnosis(question))
             if native is None and getattr(stack, 'synthetic_native_workspace', False):
                 from ..tiered import source_composition, warehouse_gpt
 
@@ -1481,7 +1482,7 @@ def _finish_compose(stack,body,question,conv,resolution,result,probe,t0,hosted_c
                                  'answer_rows':len(answer.get('table') or [])}, cohort=ids)
         result.setdefault('planner_receipt', {})['ask_context'] = context
     from . import answer_release
-    result = answer_release.finalize(question, result, context)
+    result = answer_release.finalize(question, result, context, record_database=Path(stack.path)/'semantic.sqlite3')
     awaiting=clarification.pending(result)
     if awaiting:
         if conv is False:conv=check_id(None)

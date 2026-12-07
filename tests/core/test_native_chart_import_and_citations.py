@@ -13,6 +13,39 @@ from clinical_core.agere.tiered import chart_citations, exact_note, latest_obser
 
 
 class NativeChartImportAndCitationsTest(unittest.TestCase):
+    def test_sepsis_uses_the_condition_linked_to_the_dated_inpatient_encounter(self):
+        question=('What sepsis diagnosis and ICD-10-CM code were recorded for my 2035-03-06 inpatient encounter? '
+                  'Use the charted diagnosis and cite the exact condition record.')
+        with TemporaryDirectory() as temporary:
+            path=Path(temporary)/'semantic.sqlite3'
+            with sqlite3.connect(path) as db:
+                db.execute('CREATE TABLE encounter(encounter_id,patient_id,event_date,type_concept)')
+                db.execute('CREATE TABLE record(record_id,patient_id,stream,event_date,payload)')
+                db.executemany('INSERT INTO encounter VALUES (?,?,?,?)',[
+                    ('index','p','2035-03-06','inpatient_admission'),
+                    ('other','p','2035-03-06','primary_care_visit'),
+                    ('unrelated','q','2035-03-06','inpatient_admission')])
+                db.executemany('INSERT INTO record VALUES (?,?,?,?,?)',[
+                    ('linked','p','conditions','2035-03-09',
+                     json.dumps({'encounter_id':'index','description':'sepsis due to Escherichia coli','icd10':'A41.51'})),
+                    ('unlinked','p','conditions','2035-03-06',
+                     json.dumps({'encounter_id':'other','description':'sepsis','icd10':'A41.9'})),
+                    ('different-patient','q','conditions','2035-03-06',
+                     json.dumps({'encounter_id':'index','description':'sepsis','icd10':'A41.9'})),
+                ])
+            token=store.DB_OVERRIDE.set(path)
+            try:
+                answer=original_chart_record.inpatient_sepsis(question,'p',[])
+                self.assertEqual(answer['answer']['sources'],['linked'])
+                self.assertIn('A41.51',answer['answer']['headline'])
+                self.assertNotIn('A41.9',answer['answer']['headline'])
+                cites=answer['record_citations']['sources']
+                self.assertEqual([(row['record_id'],row['field']) for row in cites],
+                                 [('linked','description'),('linked','icd10')])
+                self.assertIsNone(original_chart_record.inpatient_sepsis(question+' Should I take anything?','p',[]))
+            finally:
+                store.DB_OVERRIDE.reset(token)
+
     def test_complete_sentence_quote_skips_a_standalone_vital_value(self):
         question = 'Quote the last complete clinical sentence from the dated original note. Give the exact note citation.'
         note = {'record_id':'original-note','text':('Comfortable supine and walking. '
