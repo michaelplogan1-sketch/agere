@@ -145,7 +145,9 @@ def try_answer(stack, question):
     is answered as one composite only when every part is answered. Otherwise it is tried as one question."""
     _budget(fresh=True)  # the question's clock starts (or restarts, once a follow-up has been made complete) here
     if not enabled(): return None
-    from . import split
+    from . import source_composition, split
+    if source_composition.candidate(question):
+        return _single(stack, question)
     s1_ledger = getattr(getattr(stack, 'ledger', None), 'path', None) or os.environ.get('AGERE_TIERED_S1_LEDGER')
     fixed = split.known(question)
     from . import methods
@@ -265,8 +267,25 @@ def _single(stack, question, cohort=None, takeover_ok=True):
     """One question through the tiers, inside a patient cohort when one is given. -> the app's result dict, or None.
     When a purpose-built method could answer a nearby wording that System One would not accept as the same question,
     that wording is offered on the answer as a next question, so the user can take the exact route in one click."""
+    from . import source_composition
+    steps = []
+    if cohort is None and takeover_ok and source_composition.eligible(question):
+        ledger = getattr(getattr(stack, 'ledger', None), 'path', None) or os.environ.get('AGERE_TIERED_S1_LEDGER')
+        composed = source_composition.answer(question, ledger, steps)
+        if composed is not None:
+            return composed
     near = {}
     result = _climb(stack, question, cohort, takeover_ok, near)
+    if result is not None and steps:
+        receipt = result['planner_receipt']
+        receipt['steps'] = [*steps, *receipt.get('steps', [])]
+        calls, usd = sum(s['paid_calls'] for s in steps), sum(s['usd'] for s in steps)
+        receipt['new_paid_api_calls'] = receipt.get('new_paid_api_calls', 0) + calls
+        receipt['known_api_estimate_usd'] = (receipt.get('known_api_estimate_usd') or 0.0) + usd
+        result['new_paid_api_calls'] = receipt['new_paid_api_calls']
+        for field in ('new_api_estimate_usd','known_api_estimate_usd'):
+            economics = result.setdefault('planning_economics', {})
+            economics[field] = (economics.get(field) or 0.0) + usd
     answer = (result or {}).get('answer') or {}
     if near.get('restated') and answer.get('status') in ('answered', 'partial') and (result.get('tiered_core') or {}).get('final_tier') in ('llm', 'takeover'):
         answer['next_questions'] = [near['restated'], *[q for q in answer.get('next_questions') or [] if q != near['restated']]][:4]

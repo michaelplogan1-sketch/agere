@@ -92,6 +92,7 @@ def main(argv=None):
     if not recovery:
         os.environ.update(runtime['environment'])
         os.environ['AGERE_RUNTIME_PROFILE'] = runtime['profile']
+    os.environ['AGERE_SYNTHETIC_SOURCE_COMPOSITION'] = 'on' if config.get('synthetic') is True and not recovery else 'off'
     if a.ledger is not None:
         os.environ['AGERE_LEDGER_PATH'] = str(a.ledger.resolve())
     with build_lock(output):
