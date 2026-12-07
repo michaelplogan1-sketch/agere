@@ -29,6 +29,8 @@ import threading
 from collections import Counter
 from pathlib import Path
 
+from . import research_archive
+
 VERSION = 'vbc-knowledge/1'
 ROOT = Path(__file__).resolve().parents[3]
 KNOWLEDGE_DIR = ROOT / 'config' / 'agere' / 'knowledge'
@@ -371,8 +373,16 @@ def validate(params):
     top = params.get('top', DEFAULT_TOP)
     if not isinstance(top, int) or isinstance(top, bool) or not 1 <= top <= 10: raise ValueError('top must be an integer 1-10')
     topic = params.get('topic', 'any') or 'any'
-    if topic not in (*TOPICS, 'any'): raise ValueError(f'topic must be one of {", ".join(TOPICS)} or any')
+    if topic not in (*TOPICS, 'any', research_archive.TOPIC):
+        raise ValueError(f'topic must be one of {", ".join(TOPICS)}, any or {research_archive.TOPIC}')
     return {'query': q.strip(), 'top': top, 'topic': topic}
+
+
+def dependency(path, params):
+    if params['topic'] == research_archive.TOPIC:
+        return research_archive.dependency()
+    from . import healthcare_learning
+    return healthcare_learning.dependency(path, params['query'])
 
 
 def synthesis_enabled():
@@ -398,6 +408,8 @@ def synthesize(question, hits, *, allow_live=False, ledger=None, out=None, model
 def execute(params, *, encoder=None, directory=None, allow_live=False, ledger=None, out=None, learning_path=None):
     """Retrieve and compose. Report: hits (entries with scores), composed answer, sources, retrieval method."""
     params = validate(params)
+    if params['topic'] == research_archive.TOPIC:
+        return research_archive.answer(params['query'], params['top'])
     from ..tiered import knowledge
     from .local_compiler import KNOWLEDGE_DATA, KNOWLEDGE_INTENT
 

@@ -323,16 +323,23 @@ def _label(c):
 
 def block(question):
     """The text the frontier SQL writer is given. Empty when no served concept applies."""
+    from ..clinical import healthcare_learning
+
     found = relevant(question)
-    if not found: return ''
-    lines = ['Clinical definitions from cited sources (follow them where the customer and governed definitions above are silent; '
-             'a customer definition wins where they differ):']
+    lines = []
+    if found:
+        lines.append('Clinical definitions from cited sources (follow them where the customer and governed definitions above are silent; '
+                     'a customer definition wins where they differ):')
     for c in found:
         lines.append(f"- {c['name']} ({short_cite(c)}){_label(c)}: {c['summary']}")
         for r in c.get('readings') or []:
             lines.append(f"    reading where sources differ: {r['label']} ({r['rule']})")
         if c.get('not_computable'): lines.append(f"    cannot be computed without: {c['not_computable']['needs']}")
         lines += [f'    in this warehouse: {b}' for b in binding(c)]
+    workflow = healthcare_learning.workflow_context(question, 'population')
+    if workflow:
+        lines.append('Research guidance for interpreting evidence. Use the local source schema, requested scope and observed rows:')
+        lines.extend(f"- {item['title']}: {item['context']}" for item in workflow)
     return '\n'.join(lines)
 
 

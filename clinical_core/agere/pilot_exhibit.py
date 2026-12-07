@@ -304,6 +304,8 @@ class PilotExhibit:
             visible['evidence_contract'] = result['evidence_contract']
         if 'record_citations' in result:
             visible['record_citations'] = result['record_citations']
+        if 'interpretation_references' in answer:
+            visible['interpretation_references'] = answer['interpretation_references']
         if shared_trace:
             visible['chart_route_trace'] = shared_trace
         if waiting or checkpoint:

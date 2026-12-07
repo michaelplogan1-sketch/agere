@@ -4,7 +4,7 @@ import json
 import math
 import re
 
-from ..clinical import ask_context
+from ..clinical import answer_release, ask_context, healthcare_learning
 from . import bound_evidence, chart_citations, primary_findings, store
 
 
@@ -24,6 +24,15 @@ ORDER_SCOPE = ('charted order status cite specific exact original distinguish ta
                'documented medication record order administration given dose actually')
 TEMPORAL = re.compile(r'\b(?:latest|most recent|first|compare|previous|prior|before|after|trend)\b',re.I)
 ICD10 = re.compile(r'\bicd[ -]?10(?:[ -]cm)?\b',re.I)
+RESULT_REQUEST = re.compile(r'\b(?:results?|(?:a|linked|final|diagnostic|attached) reports?)\b', re.I)
+ADMINISTRATION_MEANING = {
+    'completed': 'This record documents a completed administration.',
+    'in-progress': 'This record shows administration in progress. It does not document a completed dose.',
+    'not-done': 'This record documents that the administration was not performed.',
+    'on-hold': 'This record shows the administration on hold. It does not document a completed dose.',
+    'stopped': 'This record shows the administration was stopped. It does not document a completed dose.',
+    'entered-in-error': 'This record was entered in error and cannot establish that the dose was given.',
+}
 
 
 def _label_scope(question, label, terms):
@@ -118,9 +127,15 @@ def received_fhir_resource(question, patient, trace):
     issued = item.get('source_fhir_issued_time')
     common = ('original received dated chart exact cite citation record recorded documented list '
               'show status time date when says say findings finding description verbatim quote report source field value')
-    terms = ('medication administration administered timestamp drug given' if administration else
+    terms = ('medication administration administered timestamp drug given dose confirm confirms establish '
+             'completed completion still in progress performed shows show' if administration else
              'diagnostic report radiology radiograph x ray imaging study order request specimen '
-             'final conclusion impression issued published examination effective collection collected')
+             'final conclusion impression issued published examination effective collection collected '
+             'establish establishes confirms confirm result results linked attached associated have')
+    # A user can describe an airway specimen culture at the broader respiratory level.
+    if kind == 'ServiceRequest' and RESULT_REQUEST.search(wording) and re.search(
+            r'\b(?:endotracheal|tracheal) aspirate\b.*\bculture\b', label or '', re.I):
+        terms += ' respiratory'
     source_words = re.findall(r'[a-z]+', f'{label or ""} {conclusion or ""}'.lower())
     if not primary_findings.covers(wording, ' '.join((common, terms, *source_words))):
         return None
@@ -133,7 +148,8 @@ def received_fhir_resource(question, patient, trace):
     fields = [(field, value) for field, value in values if value is not None]
     heading = f'{label or kind} was recorded as {status}.'
     if event:
-        clock = {'MedicationAdministration': 'Administration time', 'DiagnosticReport': 'Effective time',
+        clock = {'MedicationAdministration': ('Administration time' if status == 'completed' else 'Recorded effective time'),
+                 'DiagnosticReport': 'Effective time',
                  'ImagingStudy': 'Study started', 'ServiceRequest': 'Order authored', 'Specimen': 'Specimen collected'}[kind]
         heading += f' {clock}: {event}.'
     if issued:
@@ -156,8 +172,68 @@ def received_fhir_resource(question, patient, trace):
     result['answer']['sources'] = [rid]
     result['record_citations'] = {'findings': [{'finding': heading, 'citations': list(range(1, len(citations) + 1))}],
                                   'sources': citations}
+    if administration:
+        interpretation = ADMINISTRATION_MEANING.get(status, 'The recorded status does not confirm a completed dose.')
+        result['answer']['headline'] += ' ' + interpretation
+        healthcare_learning.record_application(result, 'research-fhir-medication-events',
+                                                'Used the original administration status to assess completion.')
+    elif kind == 'ServiceRequest' and RESULT_REQUEST.search(wording):
+        _linked_reports(result, patient, reference)
+    if result['answer']['status'] == 'answered':
+        answer_release.bind_computation(question, result, route, [patient])
+    else:
+        result['planner_receipt'].pop('verified_output', None)
     trace.append({'component': route, 'record_id': rid, 'outcome': 'verified'})
     return result
+
+
+def _linked_reports(result, patient, request_reference):
+    """Use original report-to-order references for result questions."""
+    sql = """SELECT r.record_id,r.event_date,json_extract(r.payload,'$.source_fhir_reference') source_id,
+                    json_extract(r.payload,'$.source_fhir_status') status,
+                    json_extract(r.payload,'$.conclusion') conclusion
+             FROM record r WHERE r.patient_id=:patient AND r.stream='diagnostic_test_reports'
+               AND EXISTS (SELECT 1 FROM json_each(r.payload,'$.source_fhir_links.basedOn') j WHERE j.value=:order)
+             ORDER BY r.event_date,r.record_id LIMIT 101"""
+    params = {'patient': patient, 'order': request_reference}
+    with closing(store.connect(cohort=[patient])) as db:
+        rows = primary_findings.read(db, sql, params, [patient])
+    answer = result['answer']
+    if len(rows) > 100:
+        answer['status'] = 'partial'
+        answer['missing'] = ['More than 100 linked reports matched. Narrow the report scope to review the results.']
+        return
+    healthcare_learning.record_application(result, 'research-fhir-service-request-result',
+                                            'Checked the status of reports explicitly linked to the original order.')
+    if not rows:
+        answer['headline'] += ' The received chart has no linked diagnostic report for this order. A final result is not confirmed.'
+        return
+    citations = result['record_citations']
+    for rid, day, source, status, conclusion in rows:
+        status = status or 'unspecified'
+        evidence = [('source_fhir_status', status)]
+        # Unset status cannot be presented as a literal field value. Cite the
+        # exact source identity when the record lacks a status.
+        if status == 'unspecified':
+            evidence = [('source_fhir_reference', source or rid)]
+        if conclusion:
+            evidence.append(('conclusion', conclusion))
+        numbers = []
+        for field, value in evidence:
+            n = len(citations['sources']) + 1
+            numbers.append(n)
+            citations['sources'].append({'number': n, 'record_id': rid, 'source_id': source or rid, 'date': day,
+                                         'title': 'Linked diagnostic report', 'field': field, 'excerpt': value})
+        finding = f'The linked diagnostic report {source or rid} has recorded status {status}.'
+        if status in ('final', 'amended', 'corrected', 'appended') and conclusion:
+            finding += f' Original conclusion: “{conclusion}”'
+        citations['findings'].append({'finding': finding, 'citations': numbers})
+        answer['headline'] += ' ' + finding + ' ' + ' '.join(f'[{n}]' for n in numbers)
+        answer['sources'].append(rid)
+    if not any(status in ('final', 'amended', 'corrected', 'appended') for _, _, _, status, _ in rows):
+        answer['headline'] += ' These reports do not confirm a final result.'
+    answer['evidence_tables'].append(primary_findings.table('Linked original diagnostic reports',
+        ('Record ID', 'Date', 'Original source', 'Status'), (row[:4] for row in rows)))
 
 
 def immunization_inventory(question, patient, trace):

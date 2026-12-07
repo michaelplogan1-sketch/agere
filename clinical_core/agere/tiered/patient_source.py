@@ -8,7 +8,7 @@ from subprocess import TimeoutExpired
 from contextlib import closing
 
 from ..clinical import ask_context
-from . import app, chart_citations, chart_series, models, patient_fields, patient_parts
+from . import app, chart_citations, chart_series, knowledge, models, patient_fields, patient_parts
 
 
 GUIDE = """Answer a patient's question from the single authorized chart. The catalog is computed from this chart.
@@ -234,6 +234,8 @@ def answer(question, patient, path):
             db.execute("SELECT key FROM "+fn+"('[]')").fetchall()
         allowed.update(('json_each','json_tree'))
         packet = {'question': question, 'chart': catalog, 'executed': reads}
+        if context := knowledge.reader_note(question):
+            packet['interpretation_context'] = context
         if parts := patient_parts.checklist(question):
             packet['requested_parts'] = parts
         seen = set()
