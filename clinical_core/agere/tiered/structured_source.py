@@ -4,10 +4,13 @@ from contextlib import closing
 from datetime import date
 import json
 import os
+from pathlib import Path
 import re
+import sqlite3
 
 from sqlglot import exp, parse_one
 
+from ...contracts import digest
 from ..clinical import ask_context
 from ..clinical.request_language import NUMBER_WORDS
 from . import bound_evidence, models, native_counts, primary_findings, recipes, scoped_analytics, store, structured_workflows, warehouse_gpt
@@ -662,13 +665,13 @@ def dispensing_cohort_counts(question, db, codes, classes):
     return deliver(question,sql,params,*result) if result else None
 
 
-def current_cohort_measurement(question, db, codes):
+def current_cohort_measurement_plan(question, codes, *, threshold_only=False):
     scope = CODE.sub('',question.casefold())
     scope = re.sub(r'\busable (\w+) testing\b',r'current usable \1 testing',scope)
     scope = re.sub(r'\bexceeded (?=\d)', 'above ', scope)
     scope = re.sub(r'\bcohort size\b', 'cohort denominator', scope)
     scope = re.sub(r'\b(?:with no|without) such (?:a )?(?:recorded )?result\b', 'with no such result', scope)
-    period = scoped_analytics.calendar_period(question)
+    period = structured_workflows.period(scope)
     measures = [(label,concept) for label,concept in MEASUREMENTS.items() if label in scope]
     threshold = THRESHOLD.search(scope)
     repeated = REPEATED_MEASUREMENT.search(scope)
@@ -679,6 +682,7 @@ def current_cohort_measurement(question, db, codes):
             or len(THRESHOLD.findall(scope))>1
             or len(REPEATED_MEASUREMENT.findall(scope))>1
             or (threshold and repeated)
+            or (threshold_only and (not threshold or not re.search(r'\bexact\b',scope)))
             or (not threshold and not repeated and (not requests_absence or 'final' not in scope))):
         return None
     name,concept = measures[0]
@@ -688,7 +692,7 @@ def current_cohort_measurement(question, db, codes):
                                    'anywhere received calendar cohort denominator denominators number exact nonexcluded '
                                    'corrected amended above below such observations observation eligible tested usable snapshot '
                                    'record people person count counts date dates readings rather least once systolic pressure no testing whose original well '
-                                   'use both distinct report year none total ever include'):
+                                   'use both distinct report year none total ever include full value values'):
         return None
     params = {'code':codes[0].replace('.',''),'start':period[0],'end':period[1],'concept':concept}
     statuses = "AND lower(m.result_status) IN ('final','corrected','amended')" if 'final' in scope else ''
@@ -699,7 +703,6 @@ def current_cohort_measurement(question, db, codes):
         qualified = "AND lower(replace(replace(m.unit,'[',''),']',''))=:unit"
         flag = f'max(m.value {operator} :threshold)'
         output = 'coalesce(sum(matches),0) AS patients_meeting_threshold'
-        lead = f'Counts reflect current usable {name} in the requested period. Threshold is {threshold[0]}.'
     elif repeated:
         days = int(NUMBER_WORDS.get(repeated[1],repeated[1]))
         if days<2:
@@ -707,11 +710,9 @@ def current_cohort_measurement(question, db, codes):
         params['minimum_dates'] = days
         flag = 'count(DISTINCT m.event_date)>=:minimum_dates'
         output = 'coalesce(sum(matches),0) AS patients_meeting_minimum_dates'
-        lead = f'Counts reflect current usable {name} on distinct dates in the requested period.'
     else:
         flag = '0'
         output = '(SELECT count(*) FROM cohort)-count(*) AS patients_without_result'
-        lead = f'Counts reflect current final {name} in the requested period.'
     sql = f"""WITH cohort AS ({EXACT_COHORT}), tested AS (
                 SELECT m.patient_id,{flag} AS matches FROM measurement m JOIN cohort USING(patient_id)
                 WHERE m.result_current=1 AND m.excluded_reason IS NULL AND m.value IS NOT NULL
@@ -720,8 +721,17 @@ def current_cohort_measurement(question, db, codes):
               )
               SELECT (SELECT count(*) FROM cohort) AS eligible_patients,count(*) AS patients_with_result,
                      {output} FROM tested"""
-    result = read(db,sql,params)
-    return deliver(question,sql,params,*result,lead=lead) if result else None
+    operation='chart_cohort_current_measurement_threshold' if threshold else 'chart_cohort_current_measurement'
+    return structured_workflows.Workflow(operation,sql,params)
+
+
+def current_cohort_measurement(question, db, codes):
+    plan=current_cohort_measurement_plan(question,codes)
+    if plan is None:
+        return None
+    result=read(db,plan.sql,plan.params)
+    return deliver(question,plan.sql,plan.params,*result,
+                   lead='Counts use the full exact chart-code cohort and current usable measurements in the requested period.') if result else None
 
 
 def linked_cohort_orders(question, db, codes):
@@ -862,11 +872,10 @@ def use_of_claims(question, db):
                    lead='Counts use the metrics-inclusion flag across the received claim rows.')
 
 
-def received_claim_diagnosis_counts(question, db):
+def received_claim_diagnosis_plan(question):
     q = question.casefold()
     payers = set(re.findall(r'\bwh-payer-[a-z0-9-]+\b', q))
-    period = scoped_analytics.calendar_period(question)
-    if (len(payers)!=1 or not period
+    if (len(payers)!=1
             or not re.search(r'\b(?:received principal diagnosis|principal diagnosis(?: code)? (?:as |was )?received)\b', q)
             or not re.search(r'\b(?:count in metrics|counts_in_metrics)\b', q)
             or not re.search(r'\b(?:services? start(?:s|ing)?|start(?:ing)? services?)\b', q)
@@ -874,13 +883,12 @@ def received_claim_diagnosis_counts(question, db):
             or re.search(r'\b(?:breakdown|group|by (?:claim|principal diagnosis|month|service)|distinct)\b', q)):
         return None
     payer, = payers
-    if not primary_findings.covers(q.replace(payer,''), 'claim claims count counts metrics service services '
+    wording=q.replace(payer,'')
+    period=structured_workflows.period(wording)
+    if not period or not primary_findings.covers(wording, 'claim claims count counts metrics service services '
                                    'starting start starts rows row principal diagnosis code codes received '
                                    'total overall too missing absent without not blank nonblank present split '
                                    'include included qualifying lack lacks separately supplied recorded'):
-        return None
-    fields = {row[1]:row[2].upper() for row in db.execute('PRAGMA table_info(payer_claim)')}
-    if fields.get('principal_diagnosis_received') != 'TEXT':
         return None
     params = {'payer':payer.upper(), 'start':period[0], 'end':period[1]}
     sql = """WITH scoped_claims AS (
@@ -892,9 +900,21 @@ def received_claim_diagnosis_counts(question, db):
                     count(*)-count(received_code) AS claims_without_received_principal_diagnosis,
                     count(*) AS total_claims
              FROM scoped_claims"""
-    result = read(db,sql,params)
-    return deliver(question,sql,params,*result,
+    return structured_workflows.Workflow('received_claim_principal_diagnosis_counts',sql,params)
+
+
+def received_claim_diagnosis_counts(question, db):
+    plan=received_claim_diagnosis_plan(question)
+    if plan is None or not received_claim_code_source(db):
+        return None
+    result=read(db,plan.sql,plan.params)
+    return deliver(question,plan.sql,plan.params,*result,
                    lead='Counts use the original principal diagnosis code received on each included claim.') if result else None
+
+
+def received_claim_code_source(db):
+    columns={row[1]:row[2].upper() for row in db.execute('PRAGMA table_info(payer_claim)')}
+    return columns.get('principal_diagnosis_received')=='TEXT'
 
 
 
@@ -1015,6 +1035,8 @@ def proposal(sql, tables, codes):
 
 
 def native_workflow(question, db, *, plan=None, cohort=None):
+    from ..clinical import evaluation
+    from . import bottles, ledger
     from .received_transactions import MONTHLY_PHARMACY
     plan = plan or structured_workflows.compile_question(question)
     if plan is None:
@@ -1022,19 +1044,47 @@ def native_workflow(question, db, *, plan=None, cohort=None):
     monthly_pharmacy = plan.name == MONTHLY_PHARMACY
     if monthly_pharmacy and plan.params['end'] > store.as_of(db):
         return None
+    if plan.name=='received_claim_principal_diagnosis_counts' and not received_claim_code_source(db):
+        return None
+    source=store.path().resolve()
+    if not isinstance(db,sqlite3.Connection):
+        owns_source=False
+    else:
+        connected=next((name for _,schema,name in db.execute('PRAGMA database_list') if schema=='main'),'')
+        owns_source=bool(connected and Path(connected).resolve()==source)
+    rebindable = (cohort is None and plan.name in (
+        'scheduled_kept_and_no_show','chart_cohort_current_measurement_threshold',
+        'principal_inpatient_recorded_disposition','inpatient_stay_length_breakdown',
+        'received_claim_principal_diagnosis_counts'))
+    enabled = rebindable and owns_source and os.environ.get('AGERE_BOTTLED','on')=='on'
+    canonical = None
+    hit = None
+    if enabled:
+        # The typed compiler must produce the same plan and grain for a new
+        # question. Only literals it bound are re-used as SQL parameters.
+        canonical = 'warehouse rollup '+digest([plan.name,plan.sql])+' '+ ' '.join(
+            f'{key} {value}' for key,value in plan.params.items())
+        book=bottles.Bottles()
+        with closing(book.db):
+            hit=book.match(canonical,statuses=('validated_native',),native_workflow=plan)
+    recipe,bound=hit if hit else ({'sql':plan.sql},plan.params)
     try:
-        result = read(db,plan.sql,plan.params,cohort)
+        result = read(db,recipe['sql'],bound,cohort)
     except store.RecipeError:
         return None
     if not result:
         return None
     columns, rows = result
-    checked = recipes.validate(question,plan.sql,plan.params,columns,rows,grain=plan.grain,db=db,
+    checked = recipes.validate(question,recipe['sql'],bound,columns,rows,grain=plan.grain,db=db,
                                nullable=plan.nullable)
     if not checked['ok']:
         return None
     lead = ('Counts use recorded dispensing, including qualifying pharmacy and payer records.'
             if plan.name=='medication_year_overlap' else 'The requested results are in the table.')
+    if plan.name=='received_claim_principal_diagnosis_counts':
+        lead='Counts use the original principal diagnosis code received on each included claim.'
+    elif plan.name=='chart_cohort_current_measurement_threshold':
+        lead='Counts use the full exact chart-code cohort and current usable measurements in the requested period.'
     unmet = []
     if monthly_pharmacy:
         lead = ('The table shows net payer-paid pharmacy dollars and transaction counts by event month. '
@@ -1047,19 +1097,42 @@ def native_workflow(question, db, *, plan=None, cohort=None):
         value = rows[0][0]
         label = columns[0].replace('_',' ')
         lead = f'The count is {value:,}.' if label=='count' else f'{value:,} {label}.'
-    answer = deliver(question,plan.sql,plan.params,columns,rows,lead=lead,cohort=cohort,unmet=unmet)
+    answer = deliver(question,recipe['sql'],bound,columns,rows,lead=lead,cohort=cohort,unmet=unmet)
     if answer is None:
         return None
     from . import linked_lifecycles
     linked_lifecycles.cite(answer['answer'],plan.name,columns,rows)
     receipt = answer['planner_receipt']
-    receipt['steps'] = [{'tier':'native_sql','component':'native_sql','outcome':'validated',
+    receipt['steps'] = [{'tier':'bottles' if hit else 'native_sql','component':'native_sql','outcome':'validated',
                          'workflow':plan.name,'usd':0.0}]
     receipt['validation'] = checked
-    from ..clinical import evaluation
-    from . import bottles, ledger
-    if cohort is None and not monthly_pharmacy and not evaluation.active() and not ledger.hosted():
-        source = str(store.path().resolve())
+    if hit:
+        receipt['final_tier']=answer['tiered_core']['final_tier']='bottles'
+        receipt['recipe']['bottle_id']=recipe['id']
+    if enabled and not evaluation.active() and not ledger.hosted():
+        book=bottles.Bottles()
+        with closing(book.db):
+            if hit:
+                book.used(recipe['id'],question,bound)
+            else:
+                specs={key:{'type':'unit' if key=='unit' else 'int' if type(value) is int
+                            else 'number' if type(value) is float else 'text',
+                            'value':value} for key,value in plan.params.items()}
+                # Unique canonical placeholders are used even when two dates
+                # or counts in one execution happen to have the same value.
+                specs={key:{**spec,'value':index+1 if spec['type']=='int' else index+1.5
+                            if spec['type']=='number' else f'slot-{index+1}-value'}
+                       for index,(key,spec) in enumerate(specs.items())}
+                template='warehouse rollup '+digest([plan.name,plan.sql])+' '+ ' '.join(
+                    f'{key} {spec["value"]}' for key,spec in specs.items())
+                bid,_=book.add(template,{'sql':plan.sql,'params':specs,'rebind':tuple(specs),'grain':list(plan.grain)},
+                    checked,{'question':template,'original_question':question,'model':'native_sql',
+                     'native_workflow':plan.name,'native_workflow_source':str(source)},
+                    status='validated_native')
+                if bid is not None:
+                    receipt['saved_bottle']=bid
+    if owns_source and not rebindable and cohort is None and not monthly_pharmacy and not evaluation.active() and not ledger.hosted():
+        source = str(source)
         spec = {key:{'type':'int' if type(value) is int else 'number' if type(value) is float else 'text','value':value}
                 for key,value in plan.params.items()}
         # A promoted plan can rebind dates and entities only when the same

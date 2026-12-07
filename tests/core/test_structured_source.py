@@ -1,9 +1,12 @@
 import sqlite3
+import tempfile
 import unittest
+from contextlib import closing
+from pathlib import Path
 from unittest.mock import patch
 
 from clinical_core.agere.clinical import population_scope
-from clinical_core.agere.tiered import structured_source as source
+from clinical_core.agere.tiered import bottles, structured_source as source
 
 
 class StructuredSource(unittest.TestCase):
@@ -240,6 +243,35 @@ class StructuredSource(unittest.TestCase):
                     'such result above 5.0 mmol/L? Use current observations and report both denominators.')
         result = source.current_cohort_measurement(question,db,('I12.9',))
         self.assertEqual(result['answer']['evidence_tables'][0]['rows'],[[3,2,1]])
+
+    def test_native_measurement_bottle_rebinds_the_lab_unit_and_threshold(self):
+        with tempfile.TemporaryDirectory() as root:
+            database = Path(root) / 'semantic.sqlite3'
+            with closing(sqlite3.connect(database)) as db:
+                db.executescript("""
+                    CREATE TABLE meta(key,value);
+                    INSERT INTO meta VALUES ('version','test'),('source_digest','test-source');
+                    CREATE TABLE condition(patient_id,icd10);
+                    INSERT INTO condition VALUES ('a','I50.32'),('b','I50.32');
+                    CREATE TABLE measurement(patient_id,value,unit,result_current,excluded_reason,event_date,concept);
+                    INSERT INTO measurement VALUES ('a',5.1,'mmol/L',1,NULL,'2027-04-02','potassium'),
+                        ('b',1.4,'mg/dL',1,NULL,'2028-05-03','creatinine');
+                """)
+                question = ('For the exact I50.32 chart diagnosis cohort, how many distinct patients had any current '
+                            'usable potassium in 2027, and how many had a current usable value above 5.0 mmol/L? '
+                            'Give the full cohort denominator.')
+                next_question = question.replace('potassium','creatinine').replace('2027','2028').replace('5.0 mmol/L','1.7 mg/dL')
+                with (
+                    patch.object(source.store,'path',return_value=database),
+                    patch.object(source.store,'schema_version',return_value='test'),
+                    patch('clinical_core.agere.clinical.evaluation.active',return_value=False),
+                    bottles.bind(Path(root) / 'bottles.sqlite3'),
+                ):
+                    cold = source.native_workflow(question,db)
+                    warm = source.native_workflow(next_question,db)
+        self.assertEqual(warm['planner_receipt']['recipe']['bottle_id'],cold['planner_receipt']['saved_bottle'])
+        self.assertEqual(warm['planner_receipt']['final_tier'],'bottles')
+        self.assertEqual(warm['answer']['evidence_tables'][0]['rows'],[[2,1,0]])
 
     def test_order_totals_use_the_mapped_class_and_order_grain(self):
         db = sqlite3.connect(':memory:')

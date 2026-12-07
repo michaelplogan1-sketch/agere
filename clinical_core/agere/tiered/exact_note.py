@@ -277,6 +277,65 @@ def quoted_sentence(note, quote):
             'missing':[]}
 
 
+def original_topic_findings(question, note):
+    """Require a separately grounded statement for each requested note topic."""
+    requested=re.search(r'\b(?:what did .*? (?:record|document|say)|what was (?:recorded|documented)) '
+                        r'about ([\w -]{3,65}) and ([\w -]{3,65})\?',question,re.I)
+    if not requested or not explicitly_named(question) or MULTIPLE_NOTES.search(question):
+        return None
+    remainder=DIRECT_NOTE_ID.sub('',question[:requested.start()]+question[requested.end():])
+    if not primary_findings.covers(remainder,'original dated note portal reply message pharmacist clinician recorded encounter cite exact citation source'):
+        return None
+    spans=note_sentences.split(note['text'])
+    selected=[]
+    for topic in requested.groups():
+        words=set(re.findall(r'[a-z0-9]{3,}',topic.casefold()))-{'the','and','with','about'}
+        if not words:
+            return None
+        matching=[span for span in spans if words<=set(re.findall(r'[a-z0-9]{3,}',span.casefold()))
+                  and 8<=len(span)<=600 and span.endswith(('.','!','?'))]
+        if not matching:
+            # A numbered plan item can name a problem in the first sentence
+            # and record the action in the next one.
+            for line in note['text'].splitlines():
+                line=line.strip()
+                if not re.match(r'^\d{1,2}\.\s',line) or len(line)>600:
+                    continue
+                normalized=line.casefold().replace('outpt','outpatient').replace('w/u','workup')
+                if words<=set(re.findall(r'[a-z0-9]{3,}',normalized)):
+                    matching.append(line)
+        if len(matching)!=1:
+            return None
+        if matching[0] not in selected:
+            selected.append(matching[0])
+    return {'findings':[finding for span in selected for finding in quoted_sentence(note,span)['findings']], 'missing':[]}
+
+
+def portal_followup(question, note):
+    """Preserve the complete marked plan and follow-up from a named portal reply."""
+    if not (explicitly_named(question) and re.search(r'\bportal (?:message )?reply\b',question,re.I)
+            and re.search(r'\bportal (?:message )?reply\b',note.get('title') or '',re.I)
+            and re.search(r'\bfollow[ -]up (?:steps|instructions|actions)\b',question,re.I)
+            and primary_findings.covers(DIRECT_NOTE_ID.sub('',question),
+                  'original note portal message reply follow up instructions steps actions clinician document documented cite exact citation')):
+        return None
+    text=note['text']
+    heading=re.search(r'^\s*(?:assessment and )?plan:\s*$',text,re.I|re.M)
+    ending=re.search(r'^\s*follow[ -]up:\s*$',text,re.I|re.M)
+    if not heading or not ending or heading.end()>=ending.start():
+        return None
+    plan=text[heading.end():ending.start()]
+    first=re.search(r'^\s*1\.[ \t]+',plan,re.M)
+    if first:
+        plan=plan[first.start():]
+    follow=text[ending.end():].strip().split('\n\n',1)[0]
+    follow=re.split(r'\bSigned\s+\d{1,2}:\d{2}',follow,maxsplit=1,flags=re.I)[0].strip()
+    spans=[line.strip() for line in plan.splitlines() if line.strip()]+[follow]
+    if not 2<=len(spans)<=20 or any(not 4<=len(span)<=600 for span in spans):
+        return None
+    return {'findings':[finding for span in spans for finding in quoted_sentence(note,span)['findings']], 'missing':[]}
+
+
 def literal_finding(question, note):
     """Recover the statement around a unique, explicitly requested source word."""
     wording = LITERAL_FINDING.search(question)
@@ -358,6 +417,10 @@ def answer(question, patient=None, chart=None, trace=None):
     stages = trace if trace is not None else []
     stages.append({'component':'scoped_sql','candidate_notes':len(notes)})
     if len(notes)==1 and explicitly_named(question):
+        topics=original_topic_findings(question,notes[0]) or portal_followup(question,notes[0])
+        if topics:
+            stages.append({'component':'native_original_note_coverage'})
+            return deliver(question,patient,chart,reads,topics,stages,warehouse)
         sentence = literal_sentence(question, notes[0])
         if sentence:
             stages.append({'component':'native_original_quote'})

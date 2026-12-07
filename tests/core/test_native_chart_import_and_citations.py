@@ -13,6 +13,26 @@ from clinical_core.agere.tiered import chart_citations, exact_note, latest_obser
 
 
 class NativeChartImportAndCitationsTest(unittest.TestCase):
+    def test_coordinated_note_topics_keep_each_original_finding(self):
+        note={'record_id':'original','text':'Furosemide remains on the active list. An older duplicate bottle was set aside.'}
+        question=('In the original June 12, 2023 note DocumentReference/pharm, what did the pharmacist record about the '
+                  'active furosemide and the older duplicate bottle? Cite the exact note.')
+        answer=exact_note.original_topic_findings(question,note)
+        self.assertEqual([x['sources'][0]['quote'] for x in answer['findings']],
+                         ['Furosemide remains on the active list.','An older duplicate bottle was set aside.'])
+        self.assertIsNone(exact_note.original_topic_findings(question,{**note,'text':'Furosemide remains on the active list.'}))
+
+    def test_portal_followup_preserves_numbered_plan_and_signed_followup(self):
+        note={'record_id':'original','title':'Patient Portal Message Reply',
+              'text':('Plan:\n1. Hypertension: Follow the pending ABPM result.\n'
+                      '2. Anemia: Outpt w/u w/ PCP.\n\nFollow-up:\n'
+                      'Call in one week. Signed 20:47.\n\nClinician signature')}
+        question=('In original portal reply DocumentReference/example, what follow-up steps did the clinician document? '
+                  'Cite the exact note.')
+        answer=exact_note.portal_followup(question,note)
+        self.assertEqual([x['sources'][0]['quote'] for x in answer['findings']],
+                         ['1. Hypertension: Follow the pending ABPM result.','2. Anemia: Outpt w/u w/ PCP.','Call in one week.'])
+
     def test_sepsis_uses_the_condition_linked_to_the_dated_inpatient_encounter(self):
         question=('What sepsis diagnosis and ICD-10-CM code were recorded for my 2035-03-06 inpatient encounter? '
                   'Use the charted diagnosis and cite the exact condition record.')

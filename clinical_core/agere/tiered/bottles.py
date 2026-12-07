@@ -21,6 +21,7 @@ DEFAULT = 'artifacts/agere-tiered-core/bottles.sqlite3'
 _REQUEST_PATH = ContextVar('agere_tiered_bottles', default=None)
 SLOT = {'year': r'20\d{2}', 'month': r'20\d{2}-(?:0[1-9]|1[0-2])', 'int': r'\d{1,6}',
         'number': r'\d+(?:\.\d+)?', 'text': r'[a-z0-9][a-z0-9 _\-]{0,60}',
+        'unit': r'[a-z0-9%][a-z0-9%./ _\-]{0,60}',
         'instant': r'\d{4}-\d{2}-\d{2}t\d{2}:\d{2}:\d{2}z'}
 
 
