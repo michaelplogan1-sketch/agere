@@ -1,0 +1,356 @@
+"""Compose independently checked chart and claims operations on one bound subject."""
+from contextlib import closing
+from dataclasses import dataclass
+from datetime import date
+import json
+import os
+import re
+import sqlite3
+from time import monotonic
+
+from .. import phi_route
+from ..clinical import system_one
+from . import VERSION, models, store
+
+
+ID = r'[a-z][a-z0-9_]*(?:-[a-z0-9_]+)+'
+DAY = r'\d{4}-\d{2}-\d{2}'
+PERSON = re.compile(rf'\b(?:patient|member)\s+({ID})\b', re.I)
+CUTOFF = re.compile(rf'\b(?:available (?:by|through|as of)|by|as of)\s+({DAY})\b', re.I)
+WINDOW = re.compile(rf'\b({DAY})\s+(?:through|to|and)\s+({DAY})\b', re.I)
+EXTRAS = re.compile(r'\b(?:no|not|without|only|except|overlap\w*|excluding|exclude|why|predict\w*|next|average|group by)\b', re.I)
+INDEPENDENCE = re.compile(r'\b(?:a header in the window is not a direct link to the referral|does not establish a direct link)\b', re.I)
+ADJUDICATION = re.compile(r'\badjudication status\b', re.I)
+COMMON = ('chart confirm reconcile including cut off cutoff documented reported list exact original source records '
+          'record ids id found compare compares two across separately received signed net direct cite use using '
+          'linked keep separate clinical establish evidence both claim line')
+
+
+@dataclass(frozen=True)
+class Operation:
+    name: str
+    description: str
+    streams: tuple
+    columns: tuple
+    sql: str
+    anchor: bool = False
+
+
+REFERRAL = Operation('referral_completion', 'Specialty and dated completed update tied to this referral.',
+    ('referrals', 'referral_status_updates'), ('Referral', 'Completed update', 'Specialty', 'Completed visit date'),
+    """SELECT a.record_id,u.record_id,json_extract(a.payload,'$.specialty'),
+              json_extract(u.payload,'$.completed_encounter_date')
+       FROM record a JOIN record u ON u.patient_id=a.patient_id
+       WHERE a.record_id=:anchor AND a.patient_id=:patient AND a.stream='referrals'
+         AND u.stream='referral_status_updates'
+         AND (json_extract(u.payload,'$.referral_record_id')=a.record_id OR
+              (json_extract(u.payload,'$.referral_record_id') IS NULL
+               AND json_extract(u.payload,'$.referral_id')=json_extract(a.payload,'$.referral_id')
+               AND (SELECT count(*) FROM record r WHERE r.patient_id=a.patient_id AND r.stream='referrals'
+                    AND r.available_date<=:cutoff
+                    AND json_extract(r.payload,'$.referral_id')=json_extract(a.payload,'$.referral_id'))=1))
+         AND json_extract(u.payload,'$.status')='completed'
+         AND json_extract(u.payload,'$.completed_encounter_date')<=:cutoff
+         AND a.available_date<=:cutoff AND u.available_date<=:cutoff
+       ORDER BY u.event_date,u.record_id""", True)
+
+LAB = Operation('corrected_observation', 'Original and corrected observations, each with its recorded value and unit.',
+    ('labs',), ('Original observation', 'Corrected observation', 'Original value', 'Original unit',
+                 'Corrected value', 'Corrected unit'),
+    """SELECT o.record_id,c.record_id,json_extract(o.payload,'$.value'),json_extract(o.payload,'$.unit'),
+              json_extract(c.payload,'$.value'),json_extract(c.payload,'$.unit')
+       FROM record c JOIN record o ON o.record_id=json_extract(c.payload,'$.replaces_result_record_id')
+       WHERE c.record_id=:anchor AND c.patient_id=:patient AND o.patient_id=c.patient_id
+         AND c.stream='labs' AND o.stream='labs' AND o.record_id<>c.record_id
+         AND json_extract(c.payload,'$.result_status')='corrected'
+         AND lower(json_extract(o.payload,'$.name'))=lower(json_extract(c.payload,'$.name'))
+         AND lower(json_extract(c.payload,'$.name'))='egfr'
+         AND o.available_date<=c.available_date AND c.available_date<=:cutoff""", True)
+
+HEADERS = Operation('claim_headers_in_window', 'Count received medical claim headers by service start and show recorded statuses.',
+    ('payer_medical_claims',), ('Claim header', 'Service start', 'Recorded status'),
+    """SELECT record_id,json_extract(payload,'$.service_from'),json_extract(payload,'$.claim_status')
+       FROM record WHERE patient_id=:patient AND stream='payer_medical_claims'
+         AND available_date<=:cutoff AND json_extract(payload,'$.service_from') BETWEEN :start AND :end
+       ORDER BY 2,1""")
+
+LINES = Operation('claim_lines_in_window', 'Count received medical claim lines for the supplied CPTs by service date.',
+    ('payer_medical_claim_lines',), ('Claim line', 'Service date', 'CPT'),
+    """SELECT record_id,json_extract(payload,'$.service_date'),json_extract(payload,'$.procedure_code')
+       FROM record WHERE patient_id=:patient AND stream='payer_medical_claim_lines'
+         AND available_date<=:cutoff AND json_extract(payload,'$.service_date') BETWEEN :start AND :end
+         AND json_extract(payload,'$.procedure_code') IN (SELECT value FROM json_each(:codes))
+       ORDER BY 2,1""")
+
+ORDER = Operation('medication_order', 'Medication name on the exact order.',
+    ('medication_orders',), ('Medication order', 'Medication'),
+    """SELECT record_id,json_extract(payload,'$.medication_name') FROM record
+       WHERE patient_id=:patient AND record_id=:anchor AND stream='medication_orders'
+         AND available_date<=:cutoff""", True)
+
+DISPENSE = Operation('dispensing_events', 'Recorded dispensing events for the exact order and fill.',
+    ('pharmacy_dispenses',), ('Dispensing record', 'Event date', 'Dispensing status'),
+    """SELECT record_id,event_date,json_extract(payload,'$.status') FROM record
+       WHERE patient_id=:patient AND stream='pharmacy_dispenses' AND available_date<=:cutoff
+         AND json_extract(payload,'$.medication_order_record_id')=:anchor
+         AND json_extract(payload,'$.fill_id')=:fill ORDER BY event_date,record_id""")
+
+TRANSACTIONS = Operation('pharmacy_transactions', 'Recorded payer transactions and signed payment deltas for the exact order and fill.',
+    ('pharmacy_claim_transactions',), ('Transaction record', 'Event date', 'Transaction status', 'Signed payer-paid cents'),
+    """SELECT record_id,event_date,json_extract(payload,'$.transaction_status'),
+              json_extract(payload,'$.payer_paid_delta_cents') FROM record
+       WHERE patient_id=:patient AND stream='pharmacy_claim_transactions' AND available_date<=:cutoff
+         AND json_extract(payload,'$.medication_order_record_id')=:anchor
+         AND json_extract(payload,'$.claim_id')=:fill ORDER BY event_date,record_id""")
+
+
+@dataclass(frozen=True)
+class ChartCapability:
+    operations: tuple
+    anchor: str
+    required_language: str
+    vocabulary: str
+
+
+CHART_CAPABILITIES = (
+    ChartCapability((REFERRAL,), rf'\breferral\s+(?:record\s+)?({ID})\b',
+                    r'\bcompleted\b', 'referral specialty completed completion visit update'),
+    ChartCapability((LAB,), rf'\b(?:correction|corrected (?:observation|result))\s+(?:at\s+)?(?:record\s+)?({ID})\b',
+                    r'\begfr\b', 'egfr laboratory lab result correction corrected observation values value units unit'),
+    ChartCapability((ORDER, DISPENSE, TRANSACTIONS), rf'\b(?:medication\s+)?order\s+(?:record\s+)?({ID})\b',
+                    r'\b(?:payer|pharmacy)\b.*\btransactions?\b',
+                    'medication order fill identifier dispensing dispensed pharmacy transaction transactions paid cents delta deltas sum reversals reversal events'),
+)
+CLAIMS_VOCABULARY = ('ehr service date dates headers header claim claims payer medical status statuses '
+                     'window source sources link establishes available recorded count matching cpt cpts '
+                     'procedure code codes lines billing')
+
+
+def unique(pattern, question):
+    items = set(re.findall(pattern, question, re.I))
+    return next(iter(items)) if len(items) == 1 else None
+
+
+def plan(question, as_of):
+    patient = unique(PERSON.pattern, question)
+    cutoff = unique(CUTOFF.pattern, question)
+    coverage_question = INDEPENDENCE.sub('', question)
+    if not patient or not cutoff or EXTRAS.search(coverage_question):
+        return None
+    matches = [(capability, record) for capability in CHART_CAPABILITIES
+               if re.search(capability.required_language, question, re.I | re.S)
+               and (record := unique(capability.anchor, question))]
+    if len(matches) != 1:
+        return None
+    capability, anchor = matches[0]
+    operations = capability.operations
+    bindings = dict(patient=patient, anchor=anchor, cutoff=cutoff)
+    if operations[0] is ORDER:
+        fill = unique(rf'\bfill\s+(?:identifier\s+|id\s+)?({ID})\b', question)
+        if not fill or not re.search(r'\bdispens\w*\b', question, re.I):
+            return None
+        bindings['fill'] = fill
+    headers = bool(re.search(r'\bclaim headers?\b', question, re.I))
+    lines = bool(re.search(r'\bclaim lines?\b', question, re.I))
+    if headers and lines or (not headers and not lines and operations[0] is not ORDER):
+        return None
+    if headers or lines:
+        window = unique(WINDOW.pattern, question)
+        if not window:
+            return None
+        bindings['start'], bindings['end'] = window
+        operations = (*operations, HEADERS if headers else LINES)
+    if lines:
+        cpts = sorted(set(re.findall(r'\b\d{5}\b', question)))
+        if not cpts or not re.search(r'\bcpts?\b', question, re.I):
+            return None
+        bindings['codes'] = json.dumps(cpts)
+    calendar = re.findall(DAY, question)
+    if set(calendar) != {bindings[x] for x in ('start', 'end', 'cutoff') if x in bindings}:
+        return None
+    if (any(date.fromisoformat(day).isoformat() != day for day in calendar)
+            or cutoff > as_of or not bindings.get('start', cutoff) <= bindings.get('end', cutoff) <= cutoff):
+        return None
+    literals = [value for key, value in bindings.items() if key != 'codes']
+    literals.extend(json.loads(bindings.get('codes', '[]')))
+    for value in literals:
+        coverage_question = coverage_question.replace(value, ' ')
+    if re.search(r'\d', coverage_question):
+        return None
+    vocabulary = f'{COMMON} {CLAIMS_VOCABULARY} {capability.vocabulary}'
+    grammar = ("a an the my me i them it their that those this they were was is are did do does had "
+               "have has what which who how many when any all each for from after before prior last "
+               "earlier during on of in to with between as and or at by then through end per up but "
+               "also if there be so these actually instead rather than about one something being "
+               "ever never number give show say please some separately first new its into until "
+               "get got may where person people patient patients member s")
+    covered = set(re.findall(r'[a-z]+', coverage_question.lower())) <= set((grammar+' '+vocabulary).split())
+    return operations, bindings, not covered
+
+
+def confirm(question, operations, bindings, ledger):
+    """Ask for fit of this concrete plan, never permission to widen its inputs."""
+    fields = {'coverage': {'type': 'choice',
+        'instructions': 'Does this bounded plan cover every requested result, source relationship, filter and scope? '
+                        'Select uncovered if it misses any qualifier or the question is ambiguous.',
+        'criteria': {'complete': 'The plan satisfies the entire request.',
+                     'uncovered': 'At least one requested result, condition or scope is unsupported.',
+                     'unknown': 'The wording or proposed operations leave coverage uncertain.'}}}
+    field, accepted = 'coverage', 'complete'
+    # When one term is the only unresolved part, ask that one judgment. The
+    # ordered chart and claims operations were already bound without the model.
+    known_form = ADJUDICATION.sub('claim status', question)
+    if (HEADERS in operations and known_form != question
+            and plan(known_form, bindings['cutoff']) == (operations, bindings, False)):
+        field, accepted = 'claim_status_meaning', 'recorded_status'
+        fields = {field: {'type': 'choice',
+            'instructions': 'What claims status evidence does the user request when they ask for each header’s adjudication status?',
+            'criteria': {'recorded_status': 'The adjudication disposition recorded on each received header, such as paid or denied.',
+                         'adjudication_history': 'The adjudication events, changes in disposition, or separate details about processing.',
+                         'unknown': 'The user’s intended status evidence cannot be determined.'}}}
+    plan_text = json.dumps({'bindings': bindings, 'operations': [op.description for op in operations]})
+    state = [{'id': 'proposed-plan', 'text': plan_text}]
+    result = system_one.judge_fields(question, fields, state, as_of=bindings['cutoff'], ledger=ledger,
+                                     threshold=models.s1_threshold('exact_fit'))
+    decision = result['judgments'][field]
+    steps = []
+    for step in result['steps']:
+        cost = step.get('cost_usd')
+        cached = bool(step.get('cache_hit'))
+        priced = cost is not None
+        steps.append({'tier': 'system1', 'check': field, 'model': step['provider'],
+                      'usd': cost or 0.0, 'priced': priced, 'cache_hit': cached,
+                      'paid_calls': int(not cached and (bool(cost) or step['status'] in ('answered', 'partial'))),
+                      'outcome': step['status'], 'request_hash': step.get('request_hash'),
+                      'label': decision.get('label'), 'confidence': decision.get('probability'),
+                      **({'error': step['error']} if step.get('error') else {})})
+    return bool(decision.get('decided_by') and decision.get('label') == accepted), steps
+
+
+def observation(db, operation, bindings):
+    if any(not db.execute('SELECT 1 FROM record WHERE stream=? LIMIT 1', (stream,)).fetchone()
+           for stream in operation.streams):
+        return None, 'Source stream unavailable'
+    try:
+        rows = db.execute(operation.sql, bindings).fetchmany(2001)
+        if len(rows) > 2000:
+            return None, 'Complete source results could not be read within the request limits'
+    except sqlite3.Error:
+        return None, 'Complete source results could not be read within the request limits'
+    if operation.anchor and not rows:
+        return None, 'No available exact source binding'
+    if any(any(value is None or value == '' for value in row) for row in rows):
+        return rows, 'At least one requested source value is missing'
+    if operation is REFERRAL and len({row[-1] for row in rows}) > 1:
+        return rows, 'Multiple completed visit dates are documented'
+    if operation is TRANSACTIONS and any(type(row[-1]) is not int for row in rows):
+        return rows, 'A recorded payment delta is not an integer number of cents'
+    return rows, None
+
+
+def summarize(operation, rows, problem):
+    suffix = f' {problem}.' if problem else ''
+    if rows is None:
+        return operation.description + suffix
+    if operation is REFERRAL and rows and not problem:
+        return f'The referral records specialty {rows[0][2]} and a completed visit on {rows[0][3]}.'
+    if operation is LAB and rows and not problem:
+        return f'Original eGFR was {rows[0][2]} {rows[0][3]}. Corrected eGFR was {rows[0][4]} {rows[0][5]}.'
+    if operation is ORDER and rows and not problem:
+        return f'The order is for {rows[0][1]}.'
+    if operation in (LINES, HEADERS):
+        labels = ', '.join(dict.fromkeys(str(row[-1]) for row in rows if row[-1] is not None))
+        level = 'claim lines' if operation is LINES else 'claim headers'
+        qualifier = ' Matching CPTs: ' if operation is LINES else ' Recorded statuses: '
+        return f'{len(rows)} received payer medical {level} in the requested window.' + (qualifier + labels + '.' if labels else '') + suffix
+    if operation is DISPENSE:
+        statuses = ', '.join(dict.fromkeys(str(row[-1]) for row in rows if row[-1] is not None))
+        return (f'Dispensing events record {statuses}.' if statuses else 'No dispensing event was found for this fill.') + suffix
+    if operation is TRANSACTIONS:
+        if problem:
+            return 'Payer transaction evidence is available.' + suffix
+        if not rows:
+            return 'No payer transaction was found for this fill. Net payer payment is unconfirmed.'
+        statuses = ', '.join(dict.fromkeys(row[2] for row in rows))
+        return f'Payer transaction statuses are {statuses}. Net payer-paid cents are {sum(row[-1] for row in rows)}.'
+    return operation.description + suffix
+
+
+def eligible(question):
+    return (os.environ.get('AGERE_SYNTHETIC_SOURCE_COMPOSITION') == 'on'
+            and not phi_route.phi_flagged() and PERSON.search(question) is not None
+            and re.search(r'\b(?:claims?|payer)\b', question, re.I) is not None)
+
+
+def candidate(question):
+    if not eligible(question):
+        return False
+    try:
+        return plan(question, '9999-12-31') is not None
+    except ValueError:
+        return False
+
+
+def answer(question, s1_ledger=None, steps=None):
+    """Execute admitted operations once and retain checked evidence independently."""
+    started = monotonic()
+    if not eligible(question):
+        return None
+    if store.mapping():
+        return None  # These operations need the canonical received record contract.
+    steps = steps if steps is not None else []
+    try:
+        with closing(store.connect()) as db:
+            proposed = plan(question, store.as_of(db))
+            if not proposed:
+                return None
+            operations, bindings, needs_judgment = proposed
+            anchor_rows, anchor_problem = observation(db, operations[0], bindings)
+            if anchor_rows is None:
+                return None
+            if needs_judgment:
+                approved, judgment = confirm(question, operations, bindings, s1_ledger)
+                steps.extend(judgment)
+                if not approved:
+                    return None
+            evidence, findings, citations, uncovered, trace = [], [], [], [], []
+            for index, op in enumerate(operations):
+                records, problem = (anchor_rows, anchor_problem) if not index else observation(db, op, bindings)
+                if problem:
+                    uncovered.append(f'{op.description} {problem}.')
+                if records is not None:
+                    evidence.append({'title':op.description, 'columns':list(op.columns), 'rows':[list(row) for row in records]})
+                    for row in records:
+                        citations.extend(row[:2] if op in (REFERRAL, LAB) else row[:1])
+                findings.append(summarize(op, records, problem))
+                trace.append({'operation': op.name, 'component': 'native_sql', 'rows': len(records or ()),
+                              'coverage': 'unresolved' if problem else 'checked', 'streams': list(op.streams)})
+    except (ValueError, OverflowError, sqlite3.Error, store.RecipeError):
+        return None
+    if operations[-1] in (HEADERS, LINES):
+        findings.append('The claims window compares clinical and billing evidence. It does not establish a direct link.')
+    headline = ' '.join(findings)
+    calls = sum(step['paid_calls'] for step in steps)
+    usd = sum(step['usd'] for step in steps)
+    status = 'partial' if uncovered else 'answered'
+    tier = 'source_composition'
+    original_ids = list(dict.fromkeys(citations))
+    displayed = [{'operation':block['title'], 'record':row[0],
+                  'evidence':', '.join(f'{field}: {value}' for field, value in zip(block['columns'][1:],row[1:]))}
+                 for block in evidence for row in block['rows']]
+    answer = {'status':status, 'answer_type':'table', 'headline':headline,
+              'table':displayed,
+              'evidence_tables':evidence, 'show_evidence_with_answer':True, 'facts':{},
+              'sources':original_ids, 'missing':uncovered, 'limitations':[],
+              'grounding':['Read-only operations shared the exact patient, original records and availability cutoff.']}
+    return {'question':question, 'route':'tiered_core', 'answer':answer, 'results':[], 'workflow':[],
+            'new_paid_api_calls':calls,
+            'graph':{'interpretation':question, 'coverage':'partial' if uncovered else 'supported_observation',
+                     'unmet_requirements':uncovered, 'nodes':[{'id':row['operation'], **row} for row in trace]},
+            'planner_receipt':{'route':'tiered_core', 'version':VERSION, 'final_tier':tier, 'steps':steps,
+                               'new_paid_api_calls':calls, 'known_api_estimate_usd':usd, 'api_cost_known':True,
+                               'frontier_called':False, 'capabilities':trace, 'source_bindings':bindings,
+                               'validation':{'ok':not uncovered,'checks':[
+                                   {'name':row['operation'],'ok':row['coverage']=='checked'} for row in trace]}},
+            'planning_economics':{'new_api_estimate_usd':usd, 'known_api_estimate_usd':usd, 'total_cost_known':True},
+            'tiered_core':{'final_tier':tier, 'seconds':monotonic()-started, 'escalations':[]}}
