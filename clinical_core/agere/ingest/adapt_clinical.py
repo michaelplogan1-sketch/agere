@@ -65,6 +65,9 @@ VOLATILE = {'record_id', 'version_seq', 'supersedes_record_id', 'replaces_result
             'patient_id', 'identity_link_basis'}
 PROBLEM_LIST_STREAM = 'conditions'
 FHIR_NATIVE_PRACTICES = {'WHN-PRACTICE-CA-5', 'WHN-PRACTICE-LA-0', 'WHN-PRACTICE-NY-5', 'WHN-PRACTICE-VA-0'}
+FHIR_EVIDENCE_STREAMS = {'diagnosticreport': 'diagnostic_test_reports', 'imagingstudy': 'imaging_studies',
+                         'medicationadministration': 'medication_administrations', 'servicerequest': 'service_requests',
+                         'specimen': 'laboratory_specimens'}
 VENDOR_PRIORITY = ('epic', 'athena', 'ecw', 'fhir', 'hl7')
 
 _REPORT: dict = {}
@@ -1808,15 +1811,17 @@ class _Run:
                 enc = _ref(res.get('encounter'))
                 if enc and 'encounter-diagnosis' in cat and icd not in self.FENC[(folder, enc)]:
                     self.FENC[(folder, enc)].append(icd)
-        for rt, fn in (('encounter', self._fhir_encounter), ('condition', self._fhir_condition), ('observation', self._fhir_observation),
+        adapters = (('encounter', self._fhir_encounter), ('condition', self._fhir_condition), ('observation', self._fhir_observation),
                        ('medicationrequest', self._fhir_medreq), ('documentreference', self._fhir_docref), ('appointment', self._fhir_appt),
-                       ('allergyintolerance', self._fhir_allergy), ('immunization', self._fhir_imm)):
+                       ('allergyintolerance', self._fhir_allergy), ('immunization', self._fhir_imm))
+        for rt, fn in (*adapters, *((kind, self._fhir_related_evidence) for kind in FHIR_EVIDENCE_STREAMS)):
             table = f'fhir_{rt}'
             if table not in self.tables:
                 self.missing.add(table)
                 continue
             stream_of = {'encounter': 'encounters', 'condition': PROBLEM_LIST_STREAM, 'observation': 'labs', 'medicationrequest': 'medication_orders',
-                         'documentreference': 'notes', 'appointment': 'appointments', 'allergyintolerance': 'allergies', 'immunization': 'immunizations'}[rt]
+                         'documentreference': 'notes', 'appointment': 'appointments', 'allergyintolerance': 'allergies', 'immunization': 'immunizations',
+                         **FHIR_EVIDENCE_STREAMS}[rt]
             by_stream, vitals = defaultdict(lambda: defaultdict(list)), defaultdict(list)
             vendor_dup = set()  # (folder, rt, id) of FHIR appointments with a version that duplicates a vendor record
             for r in self.rows(table, stream=stream_of):
@@ -1850,7 +1855,10 @@ class _Run:
                 if stream == 'vitals':
                     vitals[(folder, pid, extra)].append((o, res.get('id'), rec, r))
                     continue
-                by_stream[stream][(folder, rt, res.get('id'))].append((o, rec, True))  # copies are compared to every version
+                key = (folder, rt, res.get('id'))
+                if rt in FHIR_EVIDENCE_STREAMS:
+                    key = (*key, pid)
+                by_stream[stream][key].append((o, rec, True))  # copies are compared to every version
             for k in vendor_dup & set(by_stream.get('appointments', {})):
                 self.drop('fhir_duplicate_of_vendor_record', 'appointments', len(by_stream['appointments'].pop(k)))
             for stream, cands in by_stream.items():
@@ -1862,6 +1870,54 @@ class _Run:
     def _fhir_base(self, stream, r, res, folder, pid, mrn, keys, table, event=None, recorded=None, encounter=None, signed=None):
         return self.base(stream, r, table, vendor='fhir', instance=folder, org=folder, keys=keys, source_patient_id=mrn or pid,
                          encounter_id=f'fhir:{folder}:{encounter}' if encounter else None, event=event, recorded=recorded, signed=signed)
+
+    def _fhir_related_evidence(self, r, res, folder, pid, mrn, keys, presence=True):
+        kind, identifier = res.get('resourceType'), res.get('id')
+        if not pid or not kind or not identifier:
+            return None
+        stream = FHIR_EVIDENCE_STREAMS.get(kind.lower())
+        if not stream:
+            return None
+        encounter = _ref(res.get('encounter') or (res.get('context') if kind == 'MedicationAdministration' else None))
+        event = res.get('effectiveDateTime') or (res.get('effectivePeriod') or {}).get('start')
+        if kind == 'ImagingStudy':
+            event = res.get('started')
+        elif kind == 'ServiceRequest':
+            event = res.get('authoredOn')
+        elif kind == 'Specimen':
+            collection = res.get('collection') or {}
+            event = collection.get('collectedDateTime') or (collection.get('collectedPeriod') or {}).get('start')
+        issued = res.get('issued') if kind == 'DiagnosticReport' else res.get('receivedTime') if kind == 'Specimen' else None
+        updated = (res.get('meta') or {}).get('lastUpdated')
+        rec = self._fhir_base(stream, r, res, folder, pid, mrn, keys, 'fhir_' + kind.lower(),
+                              event=event, recorded=issued or updated, encounter=encounter)
+        links = {}
+        for field in ('basedOn', 'result', 'imagingStudy', 'specimen', 'request', 'partOf', 'encounter', 'context'):
+            values = res.get(field) or []
+            values = [values] if isinstance(values, dict) else values
+            references = [item['reference'] for item in values if isinstance(item, dict)
+                          and isinstance(item.get('reference'), str) and item['reference']]
+            if references:
+                links[field] = list(dict.fromkeys(references))
+        concept = res.get('code') or res.get('type') or {}
+        label = concept.get('text') or next((entry.get('display') for entry in concept.get('coding', [])
+                                             if entry.get('display')), None)
+        rec.update(source_fhir_reference=kind + '/' + identifier, source_fhir_status=res.get('status'),
+                   source_fhir_event_time=event, source_fhir_issued_time=issued, source_fhir_links=links,
+                   source_fhir_version=(res.get('meta') or {}).get('versionId'),
+                   status=res.get('status'), name=label or res.get('description'))
+        if kind == 'DiagnosticReport':
+            rec.update(conclusion=res.get('conclusion'), text=res.get('conclusion'), report_status=res.get('status'))
+        elif kind == 'MedicationAdministration':
+            drug = res.get('medicationCodeableConcept') or {}
+            dosage = res.get('dosage') or {}
+            dose, route = dosage.get('dose') or {}, dosage.get('route') or {}
+            rec.update(medication_name=drug.get('text') or next((entry['display'] for entry in drug.get('coding', [])
+                       if entry.get('display')), None) or (res.get('medicationReference') or {}).get('display'),
+                       administration_status=res.get('status'), dose=dose.get('value'),
+                       dose_unit=dose.get('unit') or dose.get('code'), route=route.get('text'),
+                       source_fhir_dosage=dosage, administration_period=res.get('effectivePeriod'))
+        return stream, rec, None
 
     def _fhir_encounter(self, r, res, folder, pid, mrn, keys, presence=True):
         start = (res.get('period') or {}).get('start')
@@ -2168,7 +2224,10 @@ class _Run:
         rec = self._fhir_base('immunizations', r, res, folder, pid, mrn, keys, 'fhir_immunization', event=res.get('occurrenceDateTime'),
                               recorded=res.get('recorded'), encounter=_ref(res.get('encounter')))
         rec.update({'vaccine': (vc.get('text') or '').lower() or None, 'cvx_code': cvx,
-                    'administration_status': res.get('status') if res.get('primarySource', True) else 'historical'})
+                    'administration_status': res.get('status') if res.get('primarySource', True) else 'historical',
+                    'source_fhir_reference': 'Immunization/' + res['id'] if res.get('id') else None,
+                    'source_fhir_status': res.get('status'),
+                    'source_fhir_event_time': res.get('occurrenceDateTime')})
         return 'immunizations', rec, None
 
     def _fhir_presence(self, folder, res):

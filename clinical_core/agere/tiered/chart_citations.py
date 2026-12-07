@@ -29,9 +29,10 @@ DISCHARGE_SUMMARY = re.compile(r'\bdischarge[ _-]+summary\b', re.I)
 
 
 def requested(question):
-    resource = r'notes?|orders?|records?|documents?|observations?'
+    resource = r'notes?|orders?|records?|documents?|observations?|reports?|administrations?|stud(?:y|ies)|specimens?'
     return bool(re.search(r"\b(?:cite|citations?|source\s+references?)\b[^.!?\n]{0,140}"
-                          r"\b(?:"+resource+r"\b|(?:DocumentReference|Observation|MedicationRequest|DiagnosticReport)/[a-z0-9.-])"
+                          r"\b(?:"+resource+r"\b|(?:DocumentReference|Observation|MedicationRequest|DiagnosticReport|"
+                          r"MedicationAdministration|ImagingStudy|ServiceRequest|Specimen)/[a-z0-9.-])"
                           r"|\b(?:"+resource+r")\s+(?:citations?|source references?)\b", question, re.I))
 
 
@@ -110,8 +111,8 @@ def bind(chart, patient, result, reads):
                 if not excerpt:
                     break
                 label = (payload.get('title') or payload.get('note_type') or payload.get('medication_name')
-                         or payload.get('drug_name') or stream.replace('_', ' '))
-                source_id = (payload.get('source_document_id') or payload.get('note_id')
+                         or payload.get('drug_name') or payload.get('name') or stream.replace('_', ' '))
+                source_id = (payload.get('source_fhir_reference') or payload.get('source_document_id') or payload.get('note_id')
                              or payload.get('prescription_id') or payload.get('id') or rid)
                 sources.append({'record_id': rid, 'date': date or recorded, 'title': label, 'source_id': source_id,
                                 'file': payload.get('source_document_file'), 'field': field, 'excerpt': excerpt})

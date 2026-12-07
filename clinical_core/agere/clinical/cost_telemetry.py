@@ -159,6 +159,10 @@ def high_water(path):
         return 0
 
 
+def _ledger_tables(db):
+    return {name for name, in db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")}
+
+
 def review_verdict(text):
     """'failed' / 'passed' for a judge reply ({'equivalent', 'issues'}), None for any other reply."""
     import re
@@ -237,7 +241,10 @@ def attempts_since(path, hw, question_id):
     out = []
     with _ro(path) as db:
         db.execute('BEGIN')  # Read reservations and their ownership from the same snapshot.
-        tagged = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE name='call_questions'")}
+        tables = _ledger_tables(db)
+        if not tables:
+            return []  # An allocated but uninitialized ledger cannot contain attempts.
+        tagged = 'call_questions' in tables
         rows = db.execute('SELECT rowid,id,provider,model,status,response,error,seconds FROM calls WHERE rowid>? ORDER BY rowid', (hw,)).fetchall()
         owners, reuses = {}, []
         if tagged:
@@ -335,7 +342,10 @@ class Probe:
         self.accounting_complete=True
         if Path(self.ledger_path).exists():
             try:
-                with _ro(self.ledger_path) as db:db.execute('SELECT rowid FROM calls LIMIT 1').fetchall()
+                with _ro(self.ledger_path) as db:
+                    db.execute('BEGIN')
+                    if _ledger_tables(db):
+                        db.execute('SELECT rowid FROM calls LIMIT 1').fetchall()
             except (sqlite3.Error,ValueError,OSError):self.accounting_complete=False
         self._token = CURRENT.set(self.question_id)
         self.owner = _Owner(self.question_id, self.ledger_path)

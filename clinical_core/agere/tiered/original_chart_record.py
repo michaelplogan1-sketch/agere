@@ -1,5 +1,6 @@
 """Read a scalar value or order status from one explicitly named original chart resource."""
 from contextlib import closing
+import json
 import math
 import re
 
@@ -9,6 +10,8 @@ from . import bound_evidence, chart_citations, primary_findings, store
 
 REFERENCE = re.compile(
     r'(?<![\w/.-])((?:Observation|MedicationRequest)/[a-z0-9](?:[a-z0-9.-]{0,62}[a-z0-9])?|AGR-[a-f0-9]{24})(?![\w/-]|\.[a-z0-9])',re.I)
+FHIR_REFERENCE = re.compile(r'(?<![\w/.-])((?:DiagnosticReport|MedicationAdministration|ImagingStudy|ServiceRequest|Specimen)'
+                            r'/[a-z0-9](?:[a-z0-9.-]{0,62}[a-z0-9])?)(?![\w/-]|\.[\w.-])', re.I)
 OBSERVATION_ID = """coalesce(json_extract(payload,'$.source_observation_id'),
     CASE WHEN json_extract(payload,'$.resourceType')='Observation' THEN 'Observation/'||json_extract(payload,'$.id') END)"""
 ORDER_ID = """coalesce(json_extract(payload,'$.source_medication_request_id'),
@@ -87,7 +90,122 @@ def inpatient_sepsis(question, patient, trace):
     return result
 
 
+def received_fhir_resource(question, patient, trace):
+    """Read recorded fields from one explicitly named FHIR resource."""
+    references = set(FHIR_REFERENCE.findall(question))
+    wording = FHIR_REFERENCE.sub('', question)
+    dates, _ = bound_evidence.dates_in(wording)
+    if len(references) != 1 or REFERENCE.search(wording) or len(dates) > 1 or TEMPORAL.search(wording):
+        return None
+    reference, = references
+    kind = reference.split('/', 1)[0]
+    sql = """SELECT record_id,event_date,payload FROM record WHERE patient_id=:patient
+             AND json_extract(payload,'$.source_fhir_reference')=:ref
+             AND (:day IS NULL OR event_date=:day) LIMIT 2"""
+    params = {'patient': patient, 'ref': reference, 'day': next(iter(dates), None)}
+    with closing(store.connect(cohort=[patient])) as db:
+        rows = db.execute(sql, params).fetchall()
+    if len(rows) != 1:
+        return None
+    rid, date, body = rows[0]
+    item = json.loads(body)
+    administration = kind == 'MedicationAdministration'
+    conclusion = item.get('conclusion')
+    label_field = 'medication_name' if administration else 'name'
+    label = item.get(label_field)
+    status = item.get('source_fhir_status')
+    event = item.get('source_fhir_event_time')
+    issued = item.get('source_fhir_issued_time')
+    common = ('original received dated chart exact cite citation record recorded documented list '
+              'show status time date when says say findings finding description verbatim quote report source field value')
+    terms = ('medication administration administered timestamp drug given' if administration else
+             'diagnostic report radiology radiograph x ray imaging study order request specimen '
+             'final conclusion impression issued published examination effective collection collected')
+    source_words = re.findall(r'[a-z]+', f'{label or ""} {conclusion or ""}'.lower())
+    if not primary_findings.covers(wording, ' '.join((common, terms, *source_words))):
+        return None
+    if not status or (administration and not label):
+        return None
+    if kind == 'DiagnosticReport' and not conclusion and not re.search(r'\b(?:status|issued|time|date)\b', wording, re.I):
+        return None
+    values = [(label_field, label), ('source_fhir_status', status), ('source_fhir_event_time', event),
+              ('source_fhir_issued_time', issued), ('conclusion', conclusion)]
+    fields = [(field, value) for field, value in values if value is not None]
+    heading = f'{label or kind} was recorded as {status}.'
+    if event:
+        clock = {'MedicationAdministration': 'Administration time', 'DiagnosticReport': 'Effective time',
+                 'ImagingStudy': 'Study started', 'ServiceRequest': 'Order authored', 'Specimen': 'Specimen collected'}[kind]
+        heading += f' {clock}: {event}.'
+    if issued:
+        heading += f' Issued: {issued}.'
+    if conclusion:
+        heading += f' Original conclusion: “{conclusion}”'
+    missing = []
+    if administration and not event and re.search(r'\b(?:when|time|timestamp|date)\b', wording, re.I):
+        missing.append('The original administration record does not state an administration time.')
+    source_rows = [(rid, reference, field, value) for field, value in fields]
+    ask_context.query_result(sql, params, ['record_id','event_date','payload'], [list(rows[0])], [patient])
+    route = 'original_fhir_record'
+    citations = [{'number': index, 'record_id': rid, 'source_id': reference, 'date': date,
+                  'title': label or kind, 'field': field, 'excerpt': str(value)}
+                 for index, (field, value) in enumerate(fields, 1)]
+    markers = ' '.join(f'[{entry["number"]}]' for entry in citations)
+    result = primary_findings.deliver(question, [patient], route, {}, None, f'{heading} {markers}',
+        [primary_findings.table('Original FHIR evidence', ('record_id','source_id','field','value'), source_rows)],
+        'Read the original FHIR field values in the selected chart.', unmet=missing)
+    result['answer']['sources'] = [rid]
+    result['record_citations'] = {'findings': [{'finding': heading, 'citations': list(range(1, len(citations) + 1))}],
+                                  'sources': citations}
+    trace.append({'component': route, 'record_id': rid, 'outcome': 'verified'})
+    return result
+
+
+def immunization_inventory(question, patient, trace):
+    """Return received immunization records and their dates without interpretation."""
+    if not (re.search(r'\b(?:immunization|vaccination) records?\b', question, re.I)
+            and primary_findings.covers(question, 'received chart contain record records immunization vaccination '
+                  'count list exact original date dates documented cite reference source vaccine vaccines')):
+        return None
+    sql = """SELECT record_id,coalesce(json_extract(payload,'$.source_fhir_reference'),record_id) AS source_id,
+             json_extract(payload,'$.vaccine') AS vaccine, event_date,
+             json_extract(payload,'$.administration_status') AS recorded_status
+             FROM record WHERE patient_id=:patient AND stream='immunizations'
+             ORDER BY event_date,record_id LIMIT 201"""
+    parameters = {'patient': patient}
+    with closing(store.connect(cohort=[patient])) as db:
+        cursor = db.execute(sql, parameters)
+        columns = [field[0] for field in cursor.description]
+        rows = cursor.fetchall()
+    if len(rows) > 200:
+        return None
+    ask_context.query_result(sql, parameters, columns, [list(row) for row in rows], [patient])
+    route = 'original_immunization_inventory'
+    headline = f'The received chart contains {len(rows)} immunization {"record" if len(rows) == 1 else "records"}.'
+    if dated := [date for _, _, _, date, _ in rows if date]:
+        headline += ' Recorded dates: ' + ', '.join(dated) + '.'
+    undated = sum(date is None for _, _, _, date, _ in rows)
+    if undated:
+        headline += f' {undated} of those records lack an event date.'
+    trace.append({'component': route, 'record_ids': [row[0] for row in rows], 'outcome': 'verified'})
+    result = primary_findings.deliver(question, [patient], route, None, None, headline,
+        [primary_findings.table('Original immunization records', columns, rows)],
+        'Counted and listed the immunization records in the selected chart.')
+    result['answer']['sources'] = [row[0] for row in rows]
+    if chart_citations.requested(question):
+        result['record_citations'] = {'sources': [
+            {'number': number, 'record_id': rid, 'source_id': source, 'date': date, 'title': vaccine or 'Immunization',
+             'field': 'event_date', 'excerpt': date}
+            for number, (rid, source, vaccine, date, _) in enumerate(rows, 1) if date],
+            'findings': [{'finding': headline, 'citations': [n for n, row in enumerate(rows, 1) if row[3]]}]}
+    return result
+
+
 def answer(question,patient,trace):
+    if FHIR_REFERENCE.search(question) and chart_citations.requested(question):
+        return received_fhir_resource(question, patient, trace)
+    inventory = immunization_inventory(question, patient, trace)
+    if inventory is not None:
+        return inventory
     refs = set(REFERENCE.findall(question))
     wording = REFERENCE.sub('',question)
     dates,_ = bound_evidence.dates_in(wording)
