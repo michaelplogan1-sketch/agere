@@ -190,8 +190,15 @@ def answer(question, cohort=None, why=None, may_ask=False, seconds=None, *, char
     or None when the model produced no answer inside the limits."""
     started = time.monotonic()
     limit = MAX_SECONDS if seconds is None else max(0.0, min(MAX_SECONDS, float(seconds)))  # the question's remaining time budget
-    from ..clinical import ask_context
+    from ..clinical import ask_context, evidence_contract
     from . import chart_native, bound_evidence, evidence_delivery, structured_source
+    contract = (ask_context.current() or {}).get('evidence_contract')
+    if contract:
+        cohort = evidence_contract.fallback_cohort(contract, store.path(), question, cohort)
+        if cohort and len(cohort)==1:
+            issues = ask_context.bind_execution_scope('read_only_analyst', patient=cohort[0])
+            if issues:
+                return None
     measurement_only = bool(chart_code and structured_source.scope(question)[0]==('measurement',))
     personal = cohort is not None and len(cohort) == 1 and any(
         item['kind'] == 'selected_patient_chart' for item in ask_context.scoped_observations(cohort))

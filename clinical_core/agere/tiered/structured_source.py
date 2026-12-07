@@ -219,6 +219,10 @@ def native_claim_remittance(question):
                 or not db.execute("SELECT 1 FROM sqlite_master WHERE name='payer_adjudication'").fetchone()):
             return None
         patient=people[0]['patient_id']
+        issues=ask_context.bind_execution_scope('claim_remittance',patient=patient,cutoff=cutoff,
+                                                service_date=service,evidence_grain='adjudication')
+        if issues:
+            return None
         sql='''SELECT record_id,claim_status,available_date,paid_cents FROM payer_adjudication
                WHERE patient_id=:patient AND payer_claim_id=:claim AND service_from=:service AND available_date<=:cutoff
                ORDER BY available_date,sequence,record_id'''

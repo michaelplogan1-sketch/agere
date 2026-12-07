@@ -24,6 +24,9 @@ def request(stack, question, saved=None, *, source=None):
     state = deepcopy(saved) if saved else {
         'original_question': question, 'source': source, 'observations': [], 'intents': [],
     }
+    from . import evidence_contract
+    if 'evidence_contract' not in state:
+        state['evidence_contract'] = evidence_contract.build(state['original_question'], state['source'])
     token = _ACTIVE.set(state)
     try:
         yield state
@@ -85,6 +88,20 @@ def completed_query(sql, params, cohort):
     return None
 
 
+def bind_execution_scope(operation, **scope):
+    # Validate the typed executable scope before a route reads its sources.
+    from . import evidence_contract
+    contract=(current() or {}).get('evidence_contract')
+    if not contract:
+        return []
+    fields={key:scope.get(key) for key in ('patient','start','end','cutoff')}
+    issues=evidence_contract.check_scope(contract, **fields)
+    if not issues:
+        remember('bound_execution_scope',{'operation':operation,**scope},
+                 cohort=[fields['patient']] if fields['patient'] else None)
+    return issues
+
+
 def evidence_checklist(operation, scope, items, *, cohort=None, source_versions=None):
     """Publish the same finding-level state to the answer, readers and continuation."""
     state = current() or {}
@@ -100,6 +117,7 @@ def evidence_checklist(operation, scope, items, *, cohort=None, source_versions=
         'operation':operation,
         'scope':scope,
         'source_digest':(state.get('source') or {}).get('source_digest'),
+        'evidence_contract_id':(state.get('evidence_contract') or {}).get('id'),
         'items':bound,
     }
     remember('evidence_checklist',packet,cohort=cohort)
@@ -141,6 +159,7 @@ def model_context(cohort, *, omit_complete_queries=False):
                              for k,v in e['params'].items()}}
         view.append({**obs,'evidence':e})
     payload = {'original_question':state['original_question'], 'snapshot':state['source'],
+               'evidence_contract':state.get('evidence_contract'),
                'intent_replies':state['intents'], 'prior_observations':view}
     return ('Original request and server-observed evidence for this investigation. Answer the active question. '
             'Keep scoped confirmed checklist findings and investigate the open items. '

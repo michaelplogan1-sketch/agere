@@ -1481,7 +1481,7 @@ def _finish_compose(stack,body,question,conv,resolution,result,probe,t0,hosted_c
                                  'answer_rows':len(answer.get('table') or [])}, cohort=ids)
         result.setdefault('planner_receipt', {})['ask_context'] = context
     from . import answer_release
-    result = answer_release.finalize(question, result, context)
+    result = answer_release.finalize(question, result, context, record_database=Path(stack.path)/'semantic.sqlite3')
     awaiting=clarification.pending(result)
     if awaiting:
         if conv is False:conv=check_id(None)
