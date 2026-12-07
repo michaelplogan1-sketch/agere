@@ -179,7 +179,11 @@ def _turn(state):
     """One model turn: the small model first, the frontier model when the small model's turn fails a check or it is unsure.
     -> (turn, steps) or (None, steps)."""
     context = _context(state['question'])
+    from ..clinical import ask_context
     user, steps = _prompt(state, context), []
+    handoff = ask_context.model_context(state.get('cohort'))
+    if handoff:
+        user += '\n' + handoff
     for model in (models.SLM, models.LLM):
         try:
             text, step = models._claude(model, SYSTEM, user, timeout=120)
@@ -230,11 +234,11 @@ def _next(state):
     return {'action': 'ask', 'ask': state['pending']['asked'], 'options': options, 'state': state, 'steps': steps}
 
 
-def begin(question, readings, why=None):
+def begin(question, readings, why=None, *, cohort=None):
     """readings: [{'id','label','question'}] the stack found; why: what the stack found that needs the person (shown to the
     model). -> a turn, or None (fall back to the one-card question)."""
     if not enabled(): return None
-    state = {'schema': 'agere-clarify-conversation/1', 'question': question, 'person': PERSON.get(), 'defaults': defaults(), 'why': why,
+    state = {'schema': 'agere-clarify-conversation/1', 'question': question, 'person': PERSON.get(), 'cohort': list(cohort) if cohort is not None else None, 'defaults': defaults(), 'why': why,
              'readings': [{'id': r['id'], 'label': r['label'], 'question': r['question']} for r in readings], 'exchanges': [], 'steps': []}
     return _next(state)
 

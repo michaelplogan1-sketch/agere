@@ -1,4 +1,4 @@
-"""Reviewed healthcare facts and question-driven, scoped correction memory.
+"""Source-bound healthcare facts and question-driven, scoped correction memory.
 
 The existing knowledge corpus supplies explicitly opted-in facts. Exact matching
 checks the stored reviewed assertion, not a new live source fetch, the user's
@@ -11,19 +11,49 @@ import sqlite3
 import time
 from collections import Counter
 from contextlib import closing
+from functools import lru_cache
 from pathlib import Path
 from urllib.parse import urlparse
 
 from . import vbc_knowledge
 
 VERSION = 'healthcare-learning/1'
-DOMAINS = ('cms_models', 'ma_measures', 'population_health')
+DOMAINS = ('cms_models', 'ma_measures', 'population_health', 'administration', 'billing', 'quality_measures', 'social_needs',
+           'clinical_guidance', 'clinical_evidence', 'interoperability', 'research_methods', 'model_research')
 ROOT = Path(__file__).resolve().parents[3]
 PRIMARY_HOSTS = ('cms.gov', 'ahrq.gov', 'cdc.gov', 'healthit.gov')
+PUBLIC_REFERENCE = re.compile(
+    r'\b(?:according to|as documented in|published|public(?:ly)? (?:source|guidance|reference|specification)|'
+    r'cite (?:the |an? )?(?:exact |original |official )?(?:sources?|references?|specifications?)|'
+    r'(?:give|include|provide) (?:the |an? )?(?:exact |original |official )?(?:sources?|references?)|'
+    r'(?:give|include|provide) [^.!?]{1,90}\band (?:its |the )?sources?|'
+    r'(?:guidance|standard|specification|study|benchmark|documentation) (?:require|define|recommend|say)\w*)\b', re.I)
+REQUEST_FOR_DATA = re.compile(
+    r'\b(?:\d{4}-\d{2}-\d{2}|how many|which (?:patients|members)|'
+    r'(?:my|our|this) (?:population|panel|cohort|warehouse|dataset)|'
+    r'(?:what (?:was|is|were|are)|find|retrieve|look up) (?:my|our|this patient(?:\x27s)?)|'
+    r'(?:show|report|list|count|calculate|compute) (?:me )?(?:the )?(?:my|our|this patient(?:\x27s)?)|'
+    r'(?:for|among) (?:our|these) (?:patients|members|beneficiaries))\b', re.I)
+RESEARCH_ROLES = frozenset({'issuing_guidance', 'public_specification', 'education', 'methods', 'primary_study',
+                            'implementation', 'model_card', 'dataset', 'license', 'draft'})
+LESSON_SCHEMA = """CREATE TABLE IF NOT EXISTS healthcare_lessons(id TEXT PRIMARY KEY,payload TEXT NOT NULL);
+    CREATE TRIGGER IF NOT EXISTS healthcare_lessons_no_update BEFORE UPDATE ON healthcare_lessons
+    BEGIN SELECT RAISE(ABORT,'Fact lessons are append-only'); END;
+    CREATE TRIGGER IF NOT EXISTS healthcare_lessons_no_delete BEFORE DELETE ON healthcare_lessons
+    BEGIN SELECT RAISE(ABORT,'Fact lessons are append-only'); END;"""
 TOPICS = {
     'cms_models': r'\bcms\b|\bcmmi\b|\baco reach\b|\b(?:guide|access|team|lead) model\b',
     'ma_measures': r'\bmedicare advantage\b|\b(?:ma|part [cd]) measures?\b|\bstar ratings?\b|\bhedis\b|\b(?:cbp|pdc|ked)\b',
     'population_health': r'\bpopulation health\b|\bprevalence\b|\bincidence\b|\bperson[- ]time\b|\bpqi\b|\bcare gaps?\b|\brisk stratification\b|\bhealth equit',
+    'administration': r'\bprior authori[sz]ation\b|\bcms[- ]0057[- ]f\b',
+    'billing': r'\bncci\b|\bclaim reversals?\b|\bbilling edits?\b',
+    'quality_measures': r'\becqms?\b|\bcms165\b',
+    'social_needs': r'\b(?:sdoh|hrsn)\b|\bsocial (?:needs|determinants)\b',
+    'clinical_guidance': r'\b(?:clinical guideline|recommendation|kdigo|uspstf|beers criteria|foamed)\b',
+    'clinical_evidence': r'\b(?:medication statement|assertion|medication reconciliation|citation)\b',
+    'interoperability': r'\b(?:fhir|cql|omop|umls|meds)\b',
+    'research_methods': r'\b(?:target trial|calibration|causal inference|tripod|probast)\b',
+    'model_research': r'\b(?:medgemma|medalign|ehrshot|medhelm|medrag|reranker)\b',
 }
 
 
@@ -37,14 +67,24 @@ def _digest(value):
 
 def catalog(directory=None):
     """No implicit promotion of the old corpus or approximate engine definitions."""
+    corpus = tuple(vbc_knowledge.corpus_files(directory))
+    linked = sorted(path for kind in ('programs', 'measures') for path in (ROOT / 'config/agere' / kind).glob('*.json'))
+    fingerprint = tuple((str(path), path.stat().st_mtime_ns) for path in (*corpus, *linked))
+    return _catalog(str(directory) if directory is not None else None, fingerprint).copy()
+
+
+@lru_cache(maxsize=6)
+def _catalog(directory, fingerprint):
     out = {}
     for entry in vbc_knowledge.load(directory):
         meta = entry.get('learning')
         if not meta: continue
         scope = meta['scope']
-        if meta.get('review_status') != 'primary_source_reviewed' or scope['domain'] not in DOMAINS:
+        status = meta.get('review_status')
+        if status not in ('primary_source_reviewed', 'research_source_summary') or scope['domain'] not in DOMAINS:
             raise ValueError('Unsupported healthcare learning review or domain')
-        if not scope.get('entity') or not scope.get('version') or scope['year_basis'] not in ('performance_year', 'star_year', 'reference_version'):
+        if not scope.get('entity') or not scope.get('version') or scope['year_basis'] not in (
+                'performance_year', 'measurement_year', 'effective_year', 'star_year', 'reference_version'):
             raise ValueError('Healthcare fact requires an entity, version and typed year basis')
         if scope['year_basis'] != 'reference_version' and type(scope.get('year')) is not int:
             raise ValueError('Policy facts require an explicit year')
@@ -57,10 +97,13 @@ def catalog(directory=None):
                 if type(index) is not int or not 0 <= index < len(entry['citations']): raise ValueError('Invalid source reference')
                 source = entry['citations'][index]
                 url = urlparse(source['url']); host = url.hostname or ''
-                if url.scheme != 'https' or not any(host == h or host.endswith('.' + h) for h in PRIMARY_HOSTS):
-                    raise ValueError('Learning facts require an official primary source')
-                if source.get('source_type') != 'government' or not source.get('section'):
-                    raise ValueError('Learning sources require an inspected section')
+                if url.scheme != 'https' or not source.get('section'):
+                    raise ValueError('Learning sources require HTTPS and a source location')
+                if status == 'primary_source_reviewed' and (source.get('source_type') != 'government'
+                        or not any(host == h or host.endswith('.' + h) for h in PRIMARY_HOSTS)):
+                    raise ValueError('Government policy facts require an official primary source')
+                if status == 'research_source_summary' and source.get('role') not in RESEARCH_ROLES:
+                    raise ValueError('Research source summaries require an explicit source role')
         # Bind source assertions AND linked operational definitions. An engine
         # definition edit invalidates reuse even when the external fact is stable.
         dependencies = {}
@@ -68,12 +111,19 @@ def catalog(directory=None):
             if kind not in ('programs', 'measures') or not re.fullmatch(r'[a-z0-9_]+', ident): raise ValueError('Invalid catalog link')
             dependencies[kind + '/' + ident] = json.loads((ROOT/'config/agere'/kind/(ident+'.json')).read_text())
         clean = {k: v for k, v in entry.items() if not k.startswith('_')}
-        out[entry['id']] = {**clean, 'source_digest': _digest([clean, dependencies])}
+        fact_content = {**clean, 'learning': {key: value for key, value in meta.items() if key != 'teach'}}
+        out[entry['id']] = {**clean, 'source_digest': _digest([fact_content, dependencies])}
     return out
 
 
+def _titled(entry, question):
+    title = ' '.join(re.findall(r'\w+', entry.get('title', '').casefold()))
+    words = ' '.join(re.findall(r'\w+', question.casefold()))
+    return len(title.split()) >= 3 and f' {title} ' in f' {words} '
+
+
 def _named(entry, question):
-    return any(re.search(p, question, re.I) for p in entry['learning']['aliases'])
+    return _titled(entry, question) or any(re.search(p, question, re.I) for p in entry['learning']['aliases'])
 
 
 def applicability(entry, question):
@@ -88,6 +138,9 @@ def applicability(entry, question):
     if not years: return 'unspecified'
     if basis == 'performance_year':
         if re.search(r'\b(?:measurement|rating|payment) year\b|\bstar ratings?\b', question, re.I): return 'ambiguous'
+        return 'exact' if years == {scope['year']} else 'mismatch'
+    if basis in ('measurement_year', 'effective_year'):
+        if re.search(r'\b(?:performance|rating|payment) year\b|\bstar ratings?\b', question, re.I): return 'ambiguous'
         return 'exact' if years == {scope['year']} else 'mismatch'
     # A date alone does not establish whether it is a measurement or rating year.
     labels = {
@@ -114,6 +167,20 @@ def matching(question, *, exact=True, entries=None):
     return [e for e in candidates(question, entries) if applicability(e, question) in (('exact',) if exact else ('exact', 'unspecified'))]
 
 
+def public_research(question, entries=None):
+    """Resolve explicit reference questions against the catalog before considering local data."""
+    from .patient_ids import names_a_patient
+
+    if not PUBLIC_REFERENCE.search(question) or REQUEST_FOR_DATA.search(question) or names_a_patient(question):
+        return []
+    entries = catalog() if entries is None else entries
+    matches = [e for e in candidates(question, entries)
+               if e['learning']['review_status'] == 'research_source_summary'
+               and applicability(e, question) == 'exact']
+    titled = [e for e in matches if _titled(e, question)]
+    return titled or matches
+
+
 def rule_options(question):
     out = []
     for e in matching(question):
@@ -127,6 +194,47 @@ def rule_options(question):
                 'display_value': display, 'source_digest': e['source_digest'],
                 'sources': [e['citations'][i] for i in spec['sources']]})
     return out
+
+
+def recipe_dependencies(question):
+    """Bind reusable plans to exact applicable source records."""
+    return {entry['id']: entry['source_digest'] for entry in matching(question)}
+
+
+def reader_context(question):
+    """Offer only bounded interpretation hints for a record reader."""
+    relevant = [entry for entry in matching(question) if entry['learning'].get('reader_context')]
+    return [{'title': entry['title'], 'context': entry['learning']['reader_context'],
+             'source_digest': entry['source_digest']} for entry in relevant[:2]]
+
+
+def teach(path):
+    """Persist an edition-bound research fact bottle per field, without manufacturing user feedback."""
+    from . import learning
+
+    entries = [entry for entry in catalog().values() if entry['learning'].get('teach')]
+    prepared = []
+    for entry in entries:
+        meta = entry['learning']
+        scope = meta['scope']
+        examples = entry['questions']
+        if not all(applicability(entry, question) == 'exact' for question in examples):
+            raise ValueError(f"Research teaching questions do not bind to {entry['id']}")
+        for field, spec in meta['fields'].items():
+            rule = {'scope': scope, 'entry_id': entry['id'], 'field': field, 'value': entry['facts'][field],
+                    'source_digest': entry['source_digest']}
+            payload = {'schema': VERSION, **rule, 'correction_id': 0, 'question': examples[0],
+                       'scope_aliases': meta['aliases'], 'scope_generic': meta.get('generic', False),
+                       'sources': [entry['citations'][i] for i in spec['sources']],
+                       'last_verified': entry['last_verified'], 'origin': 'research_catalog',
+                       'authority': 'source_bound_summary', 'verification': 'catalog_scope_and_version_check',
+                       'created': time.time()}
+            prepared.append((_digest(['research_catalog', rule]), _json(payload)))
+    with closing(learning._db(path)) as db, db:
+        db.executescript(LESSON_SCHEMA)
+        before = db.total_changes
+        db.executemany('INSERT OR IGNORE INTO healthcare_lessons VALUES(?,?)', prepared)
+        return {'entries': len(entries), 'fact_bottles': len(prepared), 'inserted': db.total_changes - before}
 
 
 def verify_rule(path, correction_id, rule):
@@ -154,11 +262,7 @@ def verify_rule(path, correction_id, rule):
             'authority': 'exact_match_to_reviewed_stored_fact; free_text_feedback_not_verified',
             'verification': 'deterministic_fact_scope_and_version_check', 'created': time.time()}
         ident = _digest([correction_id, rule])
-        db.executescript('''CREATE TABLE IF NOT EXISTS healthcare_lessons(id TEXT PRIMARY KEY,payload TEXT NOT NULL);
-            CREATE TRIGGER IF NOT EXISTS healthcare_lessons_no_update BEFORE UPDATE ON healthcare_lessons
-            BEGIN SELECT RAISE(ABORT,'Fact lessons are append-only'); END;
-            CREATE TRIGGER IF NOT EXISTS healthcare_lessons_no_delete BEFORE DELETE ON healthcare_lessons
-            BEGIN SELECT RAISE(ABORT,'Fact lessons are append-only'); END;''')
+        db.executescript(LESSON_SCHEMA)
         db.execute('INSERT OR IGNORE INTO healthcare_lessons VALUES(?,?)', (ident, _json(payload)))
     return {'id': ident, 'status': 'verified_rule', 'field': field,
         'effect': 'Fact checked against its reviewed source, scope and version. Later matching questions reuse it; your explanation remains feedback.'}
@@ -183,7 +287,7 @@ def lessons(path):
         elif any(cid > lesson['correction_id'] and applicability(entry, q) in ('exact', 'unspecified', 'ambiguous') for cid,q,_,_ in corrections):
             status = 'suspended_by_new_correction'
         out.append({'id': ident, **lesson, 'status': status})
-    return sorted(out, key=lambda r: r['created'], reverse=True)
+    return sorted(out, key=lambda r: (r['correction_id'], r['created']), reverse=True)
 
 
 def context(path, question):
@@ -218,10 +322,14 @@ def feedback_context(path, question):
 
 
 def knowledge_context(question):
+    from ..tiered import knowledge
+
     entries = catalog()
-    return {'facts': [{'id': e['id'], 'scope': e['learning']['scope'], 'applicability': applicability(e, question),
+    clinical = knowledge.references(question)
+    return {**({'clinical_references': clinical} if clinical else {}),
+            'facts': [{'id': e['id'], 'scope': e['learning']['scope'], 'applicability': applicability(e, question),
                       'facts': e['facts'], 'citations': e['citations'], 'source_digest': e['source_digest'],
-                      'limitations': e['learning']['limitations']} for e in matching(question, exact=False, entries=entries)],
+                      'limitations': e['learning'].get('limitations', '')} for e in matching(question, exact=False, entries=entries)],
             'unresolved_scope': [e['id'] for e in candidates(question, entries) if applicability(e, question) in ('mismatch', 'ambiguous')],
             'policy': 'Use exact scoped facts only. Unspecified year requires disclosure and clarification before applying policy. '
                       'Reference versions are methods, not patient measurement years. Approximate measures do not establish certified HEDIS or contract Stars. '

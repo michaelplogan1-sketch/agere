@@ -143,7 +143,7 @@ def policy_identity():
                      'decision_context.py', 'source_scope.py', 'literal_check.py', 'claim_count_policy.py', 'sql_read_roles.py', 'age.py', 'request_vocabulary.py', 'request_shapes.py', 'local_request_worker.py', 'local_prompt.py',
                      'concepts.py', 'drug_classes.py', 'nl2sql.py', 'workflow_contract.py', 'request_discovery.py', 'general_analysis.py', 'dose.py', 'clinical_definitions.py',
                      'analysis_evidence.py', 'request_program.py', 'answer_dependencies.py', 'procedural_memory.py', 'clinical_inputs.py',
-                     'conversation.py', 'clarification.py', 'answer_format.py', 'paraphrase.py', 'local_normalizer.py', 'data_domains.py', 'question_input.py', 'learning.py', 'economics_learning.py', 'healthcare_learning.py', 'vbc_knowledge.py', 'programs.py', 'contract_strategy.py',
+                     'conversation.py', 'clarification.py', 'record_lookup.py', 'answer_format.py', 'paraphrase.py', 'local_normalizer.py', 'data_domains.py', 'question_input.py', 'learning.py', 'economics_learning.py', 'healthcare_learning.py', 'vbc_knowledge.py', 'programs.py', 'contract_strategy.py',
                      'metrics.py', 'metric_families.py', 'measures.py', 'risk_adjustment.py', 'vbc.py',
                      'analyst_acceptance.py', 'spec_fill.py', 'spec_verify.py', 'spec_readback.py', 'spec_path.py', 'spec_exec.py',
                      'chart_reader.py', 'chart_intents.py', 'chart_queries.py', 'chart_reader_op.py', 'chart_notes.py',
@@ -1130,10 +1130,11 @@ def start_spec_early(stack, catalog, question, population):
     # attempts. Speculative spec generation would charge a competing planner
     # even when the selected route answers without it.
     if os.environ.get('AGERE_NONFRONTIER_FIRST') in ('on', 'adaptive'): return
-    from . import spec_path, spec_fill, patient_ids
+    from . import spec_path, spec_fill, patient_ids, transitions_of_care
     from .proposers import FREE_ONLY, claude_available
     if FREE_ONLY.get() or not getattr(stack, 'allow_live', False) or not spec_path.enabled(stack) or not claude_available(): return
     if model_policy_escalating() or patient_ids.names_a_patient(question): return
+    if population is None and transitions_of_care.is_plan_command(question): return
     spec_fill.start_early(stack, catalog, question, population=population)
 
 
@@ -1142,9 +1143,105 @@ def model_policy_escalating():
     return model_policy.escalating()
 
 
-def compose(stack, question, *, population=None, parent=None, model=None, planning='auto'):
+def try_sepsis(stack, question):
+    """Bind a fully parsed sepsis request to the registered native measure."""
+    if os.environ.get('AGERE_TIERED_CORE') != 'on' or os.environ.get('AGERE_TIERED_SEPSIS_READMISSIONS') != 'on':
+        return None
+    from contextlib import closing
+    from functools import partial
+    from ..deliverables.answer_context import source_identity
+    from ..tiered import app, sepsis_readmission as operator, store
+
+    scope = operator.requested_scope(question)
+    if scope is None:
+        return None
+    validate_question(question)
+    app._budget(fresh=True)
+    path = getattr(stack, 'path', None)
+    source = source_identity(path) if path is not None else None
+    token = store.DB_OVERRIDE.set(Path(path) / 'semantic.sqlite3') if path is not None else None
+    steps = []
+    ledger = getattr(getattr(stack, 'ledger', None), 'path', None) or os.environ.get('AGERE_TIERED_S1_LEDGER')
+    reviewer = partial(operator.interpret_passage, steps=steps, ledger=ledger,
+                       allow_live=getattr(stack, 'allow_live', False), remaining=app._budget)
+    try:
+        if store.mapping() or store.foreign():
+            raise ValueError('This measure requires the received native ADT and linked evidence tables.')
+        crosswalk = None
+        mapping_problem = None
+        with closing(store.connect()) as db:
+            as_of = store.as_of(db)
+            first, last = operator._period(scope.period, as_of)
+            facility_id, _ = operator._facility(db, scope.facility)
+            if scope.investigation and path is not None:
+                try:
+                    crosswalk = operator.facility_crosswalk(path, store.data_version(db))
+                except ValueError as exc:
+                    mapping_problem = str(exc)
+        request = {
+            'facility_id': facility_id, 'index_discharge_period': [first, last],
+            'return_window_days': 30, 'return_facility_scope': 'contributing_network',
+            'count_unit': 'people' if scope.count_people else 'return_stays',
+            'review_charts': scope.investigation or scope.facility is None,
+            'investigate': scope.investigation,
+            'command_center': scope.command_center,
+        }
+        if crosswalk:
+            request['facility_crosswalk'] = request_plan.fingerprint(crosswalk)
+        if scope.investigation:
+            request['transition_attribution_revision'] = operator.ATTRIBUTION_VERSION
+            request['admission_rationale_revision'] = operator.ADMISSION_RATIONALE_VERSION
+        if scope.lab_concept:
+            request['return_lab'] = {'concept':scope.lab_concept,'binding':'linked_current_inpatient_result/1'}
+        body = {'kind':'registered_operator', 'version':operator.MEASURE_VERSION,
+                'operator':operator.RECIPE,'original_question':question,'request':request,
+                'bindings':[{'kind':'period','quote':scope.period,'path':'index_discharge_period'},
+                            *([{'kind':'facility','quote':scope.facility,'path':'facility_id'}] if scope.facility else [])],
+                'source_identity': {'source_digest':source['source_digest'], 'version':source['semantic_version'],
+                                    'as_of':source['as_of']} if source else {'as_of':as_of}}
+        contract = {**body, 'id':request_plan.fingerprint(body)}
+        request_plan.assert_sealed(contract)
+        params = contract['request']
+        bound = operator.Scope(' through '.join(params['index_discharge_period']), params['facility_id'],
+                               investigation=params['investigate'], command_center=params['command_center'],
+                               count_people=params['count_unit']=='people',
+                               lab_concept=(params.get('return_lab') or {}).get('concept'))
+        report = operator.run(scope=bound, reviewer=reviewer if params['investigate'] else None,
+                              detailed=params['review_charts'], reconcile=params['investigate'],
+                              crosswalk=crosswalk, mapping_problem=mapping_problem)
+        if source and source_identity(path) != source:
+            raise ValueError('Warehouse changed during sepsis analysis. Run the request against the new snapshot.')
+    except ValueError as exc:
+        return app._not_answered(question, str(exc))
+    finally:
+        if token is not None:
+            store.DB_OVERRIDE.reset(token)
+    result = operator.ask_result(question, report, app.VERSION, steps=steps,
+                                 command_center=params['command_center'], source=source)
+    result.update(route='shared_planner', request_contract=contract, clinical_execution_authorized=False)
+    result['planner_receipt'].update(route='shared_planner', request_contract=contract,
+        interpretation={'interpreter':'registered_operator','review':'fully_consumed_grammar',
+                        'family':operator.RECIPE,'execution_accepted':True})
+    result['graph']['nodes'][0]['parameters'] = {'contract_id':contract['id']}
+    return result
+
+
+def compose(stack, question, *, population=None, parent=None, model=None, planning='auto', registered_chart=None):
     """Answer one question under its decision context (decision_context.py): living patients, latest labs, the governed condition
     evidence and one 12-month rule are enforced in every query this question runs, and the answer carries the receipt."""
+    if registered_chart is not None:
+        # The chart viewer verifies the registry and immutable snapshot before dispatch.
+        # The shared planner preserves that binding instead of resolving a name in the warehouse.
+        from . import registered_discharge
+        if day := registered_discharge.requested_date(question):
+            chart, patient, snapshot, trace = registered_chart
+            trace.append({'component':'shared_planner','patient_id':patient,'chart_sha256':snapshot,
+                          'requested_output':'exact_dated_discharge_medication_citations','discharge_date':day})
+            return registered_discharge.answer(question,chart,patient,day,trace)
+        return None
+    if population is None and parent is None and model is None and planning == 'auto':
+        if (result := try_sepsis(stack, question)) is not None:
+            return result
     from . import decision_context
     try: as_of = stack.retriever.meta['snapshot']['as_of']
     except (AttributeError, KeyError, TypeError): as_of = None  # a stand-in stack without a snapshot

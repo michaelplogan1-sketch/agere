@@ -17,6 +17,7 @@ import os
 import shutil
 import sys
 import time
+from contextlib import closing
 from collections import Counter
 from pathlib import Path
 
@@ -204,8 +205,9 @@ def agree_on_subsets(first_sql, first_params, second_sql, second_params, seed):
     for cohort in patient_subsets(seed):
         db = store.connect(cohort)
         try:
-            a, b = store.run(first_sql, first_params, db)[1], store.run(second_sql, second_params, db)[1]
-            same = evaluate.correct(a, b) and evaluate.correct(b, a)
+            first, second = store.run(first_sql,first_params,db),store.run(second_sql,second_params,db)
+            a,b = evaluate.paired_query_evidence(first,first_sql,first_params,second,second_sql,second_params)
+            same = Counter(a)==Counter(b)
         except store.RecipeError as exc:
             same = False; a = b = []
             detail.append({'patients': len(cohort), 'same': False, 'error': str(exc)[:120]}); continue
@@ -224,11 +226,19 @@ def audit(limit=None):
     todo = [b for b in bottles.full() if b['status'] == 'promoted' and not b.get('read') and (b.get('provenance') or {}).get('question')][:limit]
     for bottle in todo:
         question = bottle['provenance']['question']
+        author = bottle['provenance'].get('model')
+        reviewer = next((model for model in (models.SLM,models.LLM) if model!=author),None)
+        if reviewer is None:
+            out['independent reviewer unavailable'] += 1
+            continue
         try:
             hit = bottles.match(question, statuses=('promoted',))
             if not hit or hit[0]['id'] != bottle['id']: out['question no longer selects this recipe'] += 1; continue
             first = store.run(bottle['sql'], hit[1], db)[1]
-            second, step = models.llm_recipe(question, model=models.SLM)
+            second, step = models.llm_recipe(question, model=reviewer, examples=[])
+            if step.get('model')!=reviewer:
+                out['independent reviewer identity unavailable'] += 1
+                continue
             if second is None or second.get('read'): out['second model wrote no query'] += 1; continue
             params = {k: (int(v['value']) if v.get('type') == 'int' else str(v.get('value'))) for k, v in second['params'].items()}
             rows = store.run(second['sql'], params, db)[1]
@@ -249,52 +259,91 @@ def audit(limit=None):
     return dict(out)
 
 
-def confirm(limit=None, main=False):
-    """Each provisional recipe is checked by a different model writing its own query for the same question.
-    Equal rows (order and column names ignored) -> 'confirmed'. A reading plan is not confirmed this way and stays provisional.
-    main=True checks the app's own store instead of the run's: a confirmed recipe stays provisional there, marked for the gate."""
-    _keys(); _preload()
-    bottles, db, out = bottle_store.Bottles(None if main else BOTTLES), store.connect(), Counter()
-    for bottle in [b for b in bottles.full() if b['status'] == 'provisional'][:limit]:
-        prov = bottle.get('provenance') or {}
-        question = prov.get('question')
-        if prov.get('second_model') or prov.get('confirmed_by_second_model') or not question: continue
-        verdict, usd = 'unconfirmed: no second query', 0.0
-        if bottle.get('read'):
-            verdict = 'unconfirmed: reading plans are not checked by a second query'
-        else:
+def _independent_review(reviewer, bottle, question, first, bindings, db):
+    second, step = models.llm_recipe(question, model=reviewer, examples=[])
+    usd = step.get('usd') or 0.0
+    if step.get('model') != reviewer:
+        return 'unconfirmed: reviewer identity unavailable', None, usd
+    if second is None:
+        return 'unconfirmed: the second model wrote no query', None, usd
+    params = {k: (int(v['value']) if v.get('type') == 'int' else str(v.get('value')))
+              for k, v in second['params'].items()}
+    actual = store.run(second['sql'], params, db)
+    a, b = evaluate.paired_query_evidence(first, bottle['sql'], bindings, actual, second['sql'], params)
+    evidence = {'sql':second['sql'], 'params':params, 'read':second.get('read')}
+    if not a:
+        return 'unconfirmed: empty source result', evidence, usd
+    if bottle['read'] != second.get('read') or (bottle['read'] and bindings != params) or Counter(a) != Counter(b):
+        return 'unconfirmed: the second query returned different rows', evidence, usd
+    if os.environ.get('AGERE_TIERED_GATE_SUBSETS', 'on') == 'on':
+        held, evidence['subsets'] = agree_on_subsets(bottle['sql'], bindings, second['sql'], params, question)
+        if not held:
+            return 'unconfirmed: queries differ on a patient subset', evidence, usd
+    if (bottle.get('provenance') or {}).get('structured_workflow') and not bottle['read']:
+        from . import upkeep
+        if upkeep.equivalence_enabled():
+            changed = upkeep.bounded(bottle['sql'], bottle['params'], bindings, second['sql'], {'second_params':params})
+            evidence['changed_input_check'] = changed
+            if changed['verdict'].startswith('differ'):
+                return 'unconfirmed: queries differ on changed inputs or missing values', evidence, usd
+    return 'confirmed', evidence, usd
+
+
+def confirm(limit=None, main=False, only=None):
+    """An independent author reproduces the teaching result before changed-scope promotion tests."""
+    _keys()
+    _preload()
+    out = Counter()
+    library = bottle_store.Bottles(None if main else BOTTLES)
+    with closing(library.db), closing(store.connect()) as db:
+        candidates = [b for b in library.full() if b['status']=='provisional' and (only is None or b['id'] in only)]
+        for bottle in candidates[:limit]:
+            prov = bottle['provenance']
+            question, author = prov.get('question'), prov.get('model')
+            key = bottle['review_key']
+            if not author or not question or (prov.get('second_model') or {}).get('recipe_sha256') == key:
+                continue
+            reviewers = list(dict.fromkeys(model for model in (models.SLM, models.LLM) if model != author))
+            if not prov.get('structured_workflow'):
+                reviewers = reviewers[:1]
+            if not reviewers:
+                continue
+            hit = library.match(question, statuses=('provisional',))
+            if not hit or hit[0]['id'] != bottle['id']:
+                continue
             try:
-                hit = bottles.match(question, statuses=('provisional',))
-                first = store.run(bottle['sql'], hit[1] if hit else {}, db)[1]
-                second, step = models.llm_recipe(question, model=models.SLM)
-                usd = step.get('usd', 0.0)
-                if second is None or second.get('read'):
-                    verdict = 'unconfirmed: the second model wrote no query'
-                else:
-                    params = {k: (int(v['value']) if v.get('type') == 'int' else str(v.get('value'))) for k, v in second['params'].items()}
-                    rows = store.run(second['sql'], params, db)[1]
-                    same = evaluate.correct(first, rows) and evaluate.correct(rows, first)
-                    verdict = 'confirmed' if same and first else 'unconfirmed: the second query returned different rows' if first else 'unconfirmed: empty result'
-                    if verdict == 'confirmed' and os.environ.get('AGERE_TIERED_GATE_SUBSETS', 'on') == 'on':
-                        # Same rows on the full data is not enough: the two queries must also agree inside several subsets of patients.
-                        held, detail = agree_on_subsets(bottle['sql'], hit[1] if hit else {}, second['sql'], params, question)
-                        prov = {**prov, 'second_query': {'sql': second['sql'], 'params': params, 'subsets': detail}}
-                        if not held: verdict = 'unconfirmed: the two queries agree on the full data but differ on a subset of patients'
-            except Exception as exc:
-                if 'limit' in str(exc).lower():
-                    print('stopped on a usage limit', flush=True); break
-                verdict = f'unconfirmed: {type(exc).__name__}'
-        bottles.db.execute('UPDATE bottle SET provenance_json=? WHERE id=?',
-                           (json.dumps({**prov, 'second_model': {'model': models.SLM, 'verdict': verdict, 'usd': usd}}), bottle['id']))
-        bottles.db.commit()
-        if verdict == 'confirmed' and main:
-            bottles.db.execute('UPDATE bottle SET provenance_json=? WHERE id=?', (json.dumps({**prov, 'second_model': {'model': models.SLM, 'verdict': verdict, 'usd': usd},
-                                                                                              'confirmed_by_second_model': True}), bottle['id']))
-            bottles.db.commit()
-        elif verdict == 'confirmed':
-            bottles.set_status(bottle['id'], 'confirmed', 'a second model wrote its own query for the question and it returned the same rows')
-        out[verdict.split(':')[0]] += 1
-        print(f"{bottle['id']} {verdict} | {bottle['template'][:110]}", flush=True)
+                first = store.run(bottle['sql'], hit[1], db)
+            except store.RecipeError:
+                out['invalid_teaching_sql'] += 1
+                continue
+            from . import linked_lifecycle_review
+            workflow = prov.get('structured_workflow')
+            if workflow in linked_lifecycle_review.KINDS:
+                review = linked_lifecycle_review.check(workflow,hit[1],first)
+                accepted = bool(review and library.record_linked_source_review(bottle['id'],key,review))
+                out['confirmed' if accepted else 'source audit mismatch'] += 1
+                continue
+            attempts, second_query = [], None
+            for reviewer in reviewers:
+                try:
+                    verdict, second_query, usd = _independent_review(reviewer,bottle,question,first,hit[1],db)
+                except Exception as exc:
+                    if models.is_limit(exc):
+                        print('stopped on a usage limit', flush=True)
+                        return dict(out)
+                    verdict, second_query, usd = f'unconfirmed: {type(exc).__name__}', None, 0.0
+                attempts.append({'model':reviewer,'verdict':verdict,'usd':usd,'query':second_query})
+                if verdict == 'confirmed':
+                    break
+            record = {'model':reviewer,'verdict':verdict,'usd':sum(a['usd'] for a in attempts),'attempts':attempts}
+            if not library.record_review(bottle['id'],key,record,second_query):
+                out['changed_while_reviewing'] += 1
+                continue
+            if verdict == 'confirmed' and not main:
+                library.set_status(bottle['id'],'confirmed','Independent query reproduced the source result.',
+                                   expected_key=key,expected_status='provisional')
+            out[verdict.split(':')[0]] += 1
+            print(f"{bottle['id']} {verdict} | {bottle['template'][:110]}", flush=True)
     return dict(out)
 
 
@@ -304,7 +353,7 @@ def merge():
     for b in source.full():
         if b['status'] != 'confirmed': continue
         prov = b.get('provenance') or {}
-        recipe = {'sql': b['sql'], 'params': {n: {**p, 'value': None} for n, p in b['params'].items()}, 'grain': b.get('grain') or [], 'question_template': b['template']}
+        recipe = {'sql': b['sql'], 'params': {n: {**p, 'value': None} for n, p in b['params'].items()}, 'grain': b.get('grain') or [], 'question_template': b['template'], 'read':b.get('read')}
         hit = source.match(prov.get('question', ''), statuses=('confirmed',))
         if not hit: out['skipped: original question no longer matches'] += 1; continue
         if hit[0]['id'] != b['id']: out['skipped: the question matches another saved recipe first'] += 1; continue   # its slots are not this recipe's slots

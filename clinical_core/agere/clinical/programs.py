@@ -83,6 +83,14 @@ def validate_program(doc):
             if not isinstance(leaf, dict):
                 errs.append(f'{where}{path} is not a parameter leaf'); continue
             ids = leaf.get('citations') or []
+            by_year=leaf.get('citations_by_year')
+            if by_year is not None:
+                if (not isinstance(by_year,dict) or set(by_year)!={str(y) for y in doc['years']} or
+                        any(not isinstance(values,list) or not values or any(not isinstance(cid,str) for cid in values)
+                            for values in by_year.values())):
+                    errs.append(f'{where}{path} needs citations for every covered year')
+                else:
+                    ids=[*ids,*(cid for values in by_year.values() for cid in values)]
             if not ids: errs.append(f'{where}{path} has no citation')
             for cid in ids:
                 if cid not in cites: errs.append(f'{where}{path} cites unknown {cid}')
@@ -234,7 +242,8 @@ def sources(resolution, names=None):
     seen, out = set(), []
     for name, leaf in resolution['parameters'].items():
         if names is not None and name not in names: continue
-        for cid in leaf['citations']:
+        ids=leaf.get('citations_by_year',{}).get(str(resolution['year']),leaf.get('citations',[]))
+        for cid in ids:
             if cid in seen: continue
             seen.add(cid)
             c = cites[cid]

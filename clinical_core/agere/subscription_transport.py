@@ -19,6 +19,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+from pathlib import Path
 import threading
 import urllib.request
 from urllib.parse import urlsplit
@@ -206,7 +207,7 @@ def _tool_call(text, tools):
     return None
 
 
-def run_cli(model, system, user, timeout=None, *, max_tokens=None, effort=None, json_schema=None, user_blocks=None):
+def run_cli(model, system, user, timeout=None, *, max_tokens=None, effort=None, json_schema=None, user_blocks=None, patient_records_session=None, investigation_session=None):
     """-> the CLI's JSON result (dict). Raises RuntimeError on a CLI or authentication failure.
 
     user_blocks (text blocks equal to `user` when concatenated) are sent as one stream-json user message, so a block's
@@ -236,6 +237,30 @@ def run_cli(model, system, user, timeout=None, *, max_tokens=None, effort=None, 
         f.write(system); path = f.name
     cmd = [cli_path(), '-p', '--model', model, '--system-prompt-file', path, '--output-format', 'json', '--tools', '',
            '--strict-mcp-config', '--no-session-persistence']
+    cwd = None
+    if investigation_session is not None:
+        from .tiered.investigation_tools import TOOLS
+        import sys
+        directory=Path(investigation_session).resolve(strict=True)
+        if patient_records_session is not None or not directory.is_dir() or directory.stat().st_mode & 0o077:
+            raise ValueError('Investigation requires a private request directory')
+        cwd=str(directory)
+        server={'command':sys.executable,'args':['-m','clinical_core.agere.tiered.investigation_tools',cwd],
+                'env':{'PYTHONPATH':str(Path(__file__).resolve().parents[2]),'PYTHONDONTWRITEBYTECODE':'1'}}
+        cmd.extend(['--mcp-config',json.dumps({'mcpServers':{'records':server}}),'--allowedTools',
+                    *['mcp__records__'+tool['name'] for tool in TOOLS]])
+    elif patient_records_session is not None:
+        # Only this built-in, source-registered tool can enter a patient chart session.
+        import sys
+        request = Path(patient_records_session).resolve(strict=True)
+        if request.name != 'session.json' or not request.is_file():
+            raise ValueError('Invalid chart session')
+        cwd = str(request.parent)
+        server = {'command':sys.executable,'args':['-m','clinical_core.agere.tiered.patient_records_tool',str(request)],
+                  'env':{'PYTHONPATH':str(Path(__file__).resolve().parents[2]),'PYTHONDONTWRITEBYTECODE':'1'}}
+        cmd.extend(['--mcp-config',json.dumps({'mcpServers':{'chart':server}}),'--allowedTools','mcp__chart__read'])
+    elif os.environ.get('AGERE_SUBSCRIPTION_WORKER_MODE') == 'isolated':
+        cmd.append('--safe-mode')
     if user_blocks is not None:
         if ''.join(b['text'] for b in user_blocks) != user:
             raise ValueError('Prefix-cache blocks must reproduce the prompt exactly')
@@ -244,7 +269,7 @@ def run_cli(model, system, user, timeout=None, *, max_tokens=None, effort=None, 
         user = json.dumps({'type': 'user', 'message': {'role': 'user', 'content': user_blocks}}) + '\n'
     if json_schema is not None:cmd+=['--json-schema',json.dumps(json_schema)]
     try:
-        done = subprocess.run(cmd, input=user, capture_output=True, text=True, timeout=timeout, env=env)
+        done = subprocess.run(cmd, input=user, capture_output=True, text=True, timeout=timeout, env=env, cwd=cwd)
     except subprocess.TimeoutExpired as exc:
         partial=exc.stdout or ''
         if isinstance(partial,bytes):partial=partial.decode('utf-8',errors='replace')
@@ -455,13 +480,16 @@ def respond(body, *, timeout=None):
         if wrapped_decision and isinstance(structured,dict)and set(structured)=={'decision'}:
             structured=structured['decision']
         text=json.dumps(structured,ensure_ascii=False)
-    reported_usage = out.get('usage') or {}
+    from .economics import subscription_usage
+    reported_usage = subscription_usage(model,out)
     usage = {k: reported_usage.get(k) for k in ('input_tokens', 'output_tokens')}
     usage.update({k:reported_usage.get(k,0)for k in ('cache_creation_input_tokens','cache_read_input_tokens')})
     if 'cache_creation' in reported_usage:
         # Preserve reported cache TTLs for pricing. Never turn a one-hour write
         # into a cheaper five-minute write by dropping the provider breakdown.
         usage['cache_creation'] = reported_usage['cache_creation']
+    for name in ('subscription_list_price','subscription_aggregate'):
+        if name in reported_usage: usage[name]=reported_usage[name]
     truncated = out.get('stop_reason') == 'max_tokens'
     calls = [] if truncated else _tool_calls(text, allowed_tools(body.get('tools'),body.get('tool_choice')))
     if calls:

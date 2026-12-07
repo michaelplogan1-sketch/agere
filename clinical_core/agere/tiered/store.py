@@ -9,6 +9,7 @@ A customer's warehouse rarely has this layer's tables. Two ways to run on one (A
 """
 import json
 import collections
+from contextlib import contextmanager
 import contextvars
 import os
 import re
@@ -21,12 +22,14 @@ DEFAULT_DB = 'artifacts/agere-full-stack-rerun-2026-10-30/focused/runtime/stack/
 # Tables a recipe may read. `document` is a catalog view over notes, readable scans and exchange documents; document
 # text itself is never selectable by a recipe: it is fetched by texts() for the reading tier only.
 TABLES = ('document', 'note_fact', 'note_therapy_change', 'therapy_barrier', 'utilization_event', 'stay', 'stay_episode', 'appointment', 'visit', 'fill',
-          'hospital_visit', 'payer_claim', 'claim', 'patient', 'concept_patient', 'member_month', 'measurement', 'measurement_latest', 'immunization', 'death',
+          'hospital_visit', 'inpatient_transition', 'visit_group', 'adt_visit', 'returned_fill', 'payer_pharmacy_claim',
+          'clinical_note', 'payer_claim', 'claim', 'patient', 'concept_patient', 'member_month', 'measurement', 'measurement_latest', 'immunization', 'death',
+          'problem_list_entry', 'medication_list_entry', 'pharmacy_claim_event',
           'organization', 'clinician', 'enrollment_span', 'condition', 'encounter', 'prescription', 'allergy_entry', 'smoking_status', 'social_need',
           'wellness_visit', 'cancer_screening', 'medication_administration', 'encounter_location', 'encounter_diagnosis', 'procedure_event', 'risk_score', 'patient_hcc', 'aco_contract', 'measure_readiness', 'measure_requirement', 'own_organization')
 # Governed views: definitions the semantic layer computes once, so a query reads them instead of re-deriving them. Each is
 # created on every connection over the (possibly mapped or cohort-restricted) tables it reads.
-GOVERNED = ('stay_episode', 'hospital_visit', 'risk_score', 'patient_hcc', 'aco_contract', 'measure_readiness', 'measure_requirement', 'measure_alias', 'own_organization')   # the last three: aco.py
+GOVERNED = ('stay_episode', 'hospital_visit', 'inpatient_transition', 'risk_score', 'patient_hcc', 'aco_contract', 'measure_readiness', 'measure_requirement', 'measure_alias', 'own_organization')
 SECONDS = 20.0
 
 
@@ -44,6 +47,20 @@ def path():
 _SCOPED = collections.OrderedDict()
 MAX_WAREHOUSES = 16
 _scope_lock = threading.Lock()
+
+
+@contextmanager
+def bind_stack(path):
+    """Use the warehouse attached to the current Ask request."""
+    database = Path(path) / 'semantic.sqlite3' if path is not None else None
+    if DB_OVERRIDE.get() is not None or database is None or not database.is_file():
+        yield
+        return
+    token = DB_OVERRIDE.set(database)
+    try:
+        yield
+    finally:
+        DB_OVERRIDE.reset(token)
 
 
 def _stamp(p):
@@ -110,16 +127,46 @@ def tables(db=None):
         finally:
             if own: db.close()
     from . import customer
-    return TABLES + tuple(customer.view_names())   # the customer's definition views are read like the layer's tables
+    links = ('claim_result_link',) if os.environ.get('AGERE_TIERED_RECORD_LOOKUP') == 'on' else ()
+    return TABLES + links + tuple(customer.view_names())   # the customer's definition views are read like the layer's tables
 
 
 # Tables whose rows belong to one patient. Restricting these restricts every recipe: the document catalog is built
 # from the three document tables, so it is restricted with them.
-PATIENT_TABLES = tuple(t for t in TABLES if t not in ('document', 'organization', 'clinician') + GOVERNED) + ('clinical_note', 'scanned_document', 'hie_document', 'visit_group')
+PATIENT_TABLES = tuple(t for t in TABLES if t not in ('document', 'organization', 'clinician') + GOVERNED) + (
+    'scanned_document', 'hie_document', 'retired_source_record')
 MAX_COHORT = 5000
 
 
-def connect(cohort=None):
+def _install_link_lookup(db, cohort):
+    """Read a single received identifier omitted by a normalized projection."""
+    location = path().resolve().as_uri() + '?mode=ro'
+    subjects = None if cohort is None else frozenset(map(str, cohort))
+    source = None
+
+    def scalar(record_id, patient_id, field, *, clinical=False):
+        nonlocal source
+        if subjects is not None and patient_id not in subjects:
+            return None
+        from .clinical_evidence import SOURCE_FIELDS
+        if not isinstance(field,str):
+            return None
+        if clinical and field not in SOURCE_FIELDS:
+            return None
+        if not clinical and not re.fullmatch(r'[a-z][a-z0-9_]{0,62}_(?:id|npi)', field):
+            return None
+        if source is None:
+            source = sqlite3.connect(location, uri=True)
+        row = source.execute("""SELECT json_extract(payload, ?) FROM record
+                                WHERE record_id=? AND patient_id=? AND json_valid(payload)""",
+                             ('$.' + field, record_id, patient_id)).fetchone()
+        return row[0] if row and isinstance(row[0], (str,int,float) if clinical else (str,int)) and len(str(row[0]))<=160 else None
+
+    db.create_function('source_link_value', 3, scalar, deterministic=True)
+    db.create_function('clinical_field', 3, lambda r,p,f:scalar(r,p,f,clinical=True), deterministic=True)
+
+
+def connect(cohort=None, *, native_chart=False):
     """cohort: patient ids. When given, every patient table on this connection holds only those patients' rows
     (a temporary view of the same name over the real table), so any recipe runs inside the cohort with no change
     to its SQL and no model involved."""
@@ -137,32 +184,87 @@ def connect(cohort=None):
             db.execute(f'CREATE TEMP VIEW "{table}" AS {body}')
         if 'meta' not in m['views']:
             db.execute("CREATE TEMP VIEW meta(key, value) AS VALUES ('version', ?), ('as_of', ?)".replace('?', "'%s'") % (m['semantic_layer'].replace("'", ''), str(m.get('as_of', '')).replace("'", '')))
-        if {'clinical_note', 'scanned_document', 'hie_document'} <= set(m['views']): db.execute(DOCUMENT_VIEW)
+        if {'clinical_note', 'scanned_document', 'hie_document'} <= set(m['views']): db.execute(_document_view(db))
     elif not foreign():
         present = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type IN ('table', 'view')")}
+        if 'record' in present and os.environ.get('AGERE_TIERED_RECORD_LOOKUP') == 'on':
+            _install_link_lookup(db, cohort)
         if cohort is not None:
             for table in PATIENT_TABLES:
                 if table in present:   # a source without this table (a FHIR import has no notes) simply lacks it
                     db.execute(f'CREATE TEMP VIEW {table} AS SELECT * FROM main.{table} WHERE patient_id IN (SELECT patient_id FROM cohort)')
-        if {'clinical_note', 'scanned_document', 'hie_document'} <= present: db.execute(DOCUMENT_VIEW)
+            if {'prescription_fill','prescription','record'} <= present:
+                # Link rows have no patient_id. Both source endpoints must belong
+                # to the selected person before a chart can inspect the link.
+                db.execute("""CREATE TEMP VIEW prescription_fill AS
+                    SELECT l.* FROM main.prescription_fill l WHERE EXISTS (
+                      SELECT 1 FROM prescription o JOIN main.record f ON f.patient_id=o.patient_id
+                      AND f.record_id=l.fill_record_id WHERE o.record_id=l.order_record_id)""")
+        if {'clinical_note', 'scanned_document', 'hie_document'} <= present: db.execute(_document_view(db))
+        if (os.environ.get('AGERE_TIERED_RECORD_LOOKUP') == 'on'
+                and {'link', 'payer_claim', 'measurement'} <= present):
+            from ..clinical.safety_data import CLAIM_RESULT_LINK_SQL
+            db.execute('CREATE TEMP VIEW claim_result_link AS ' + CLAIM_RESULT_LINK_SQL)
     if not foreign():
         have = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type IN ('table', 'view') UNION SELECT name FROM sqlite_temp_master WHERE type = 'view'")}
         if 'stay' in have and 'stay_episode' not in have: db.execute('CREATE TEMP VIEW stay_episode AS ' + _stay_episode())
         if 'visit_group' in have and 'hospital_visit' not in have: db.execute('CREATE TEMP VIEW hospital_visit AS ' + HOSPITAL_VISIT)
-        from . import aco, readiness
+        if 'visit_group' in have and 'inpatient_transition' not in have and not m:
+            db.execute('CREATE TEMP VIEW inpatient_transition AS ' + INPATIENT_TRANSITION)
+        from . import aco, readiness, source_measurements
+        from . import visit_followup
+        visit_followup.install(db)
+        source_measurements.install(db)
         aco.install(db, cohort)
         readiness.install(db)
         install_own_facilities(db)
+        from . import warehouse_gpt, clinical_evidence
+        if (not m and 'record' in have and os.environ.get('AGERE_TIERED_RECORD_LOOKUP') == 'on'
+                and warehouse_gpt.subscription_planner(first_line=True)):
+            clinical_evidence.install(db)
+            aco.install_attribution(db, have)
         from . import customer
         customer.install(db)   # the customer's own certified definitions, as views (onboarding)
+    if native_chart:
+        from . import chart_native
+        chart_native.install(db,cohort)
     db.execute('PRAGMA query_only=ON')
     return db
 
+
+INPATIENT_TRANSITION = """SELECT idx.visit_group_id, idx.patient_id, idx.organization_id,
+    idx.start_date, idx.end_date AS discharge_date, idx.disposition, idx.principal_icd10,
+    (SELECT min(n.start_date) FROM visit_group n WHERE n.patient_id=idx.patient_id
+       AND n.has_inpatient=1 AND n.start_date>idx.end_date) AS next_inpatient_date
+    FROM visit_group idx WHERE idx.has_inpatient=1 AND idx.discharge_known=1"""
 
 DOCUMENT_VIEW = """CREATE TEMP VIEW document AS
 SELECT record_id, patient_id, 'clinical_note' AS source, note_type AS document_type, event_date, organization_id, text_chars FROM clinical_note
 UNION ALL SELECT record_id, patient_id, 'scanned_document', document_type, event_date, NULL, text_chars FROM scanned_document WHERE readable = 1
 UNION ALL SELECT record_id, patient_id, 'hie_document', document_type, event_date, author_organization_id, text_chars FROM hie_document"""
+
+# Who sent each document, how it arrived and its title (scale_v3: four questions about faxes from a named sender could not be
+# selected, because the view held no sender; the LLM alone read them from the raw table). A source without a column gives NULL.
+DOCUMENT_EXTRA = {'clinical_note': {'sender': 'organization_id', 'received_via': None, 'title': None},
+                  'scanned_document': {'sender': 'sending_facility', 'received_via': 'received_via', 'title': 'document_title'},
+                  'hie_document': {'sender': 'author_organization_id', 'received_via': 'delivery_channel', 'title': None}}
+
+
+def _document_view(db):
+    """DOCUMENT_VIEW with sender, received_via and title added from whatever columns each source has."""
+    def cols(t):
+        try:
+            return {r[1] for r in db.execute(f'PRAGMA table_info("{t}")')}
+        except sqlite3.DatabaseError:
+            return set()
+    parts = []
+    for line in DOCUMENT_VIEW.split('\n')[1:]:
+        table = next(t for t in DOCUMENT_EXTRA if f'FROM {t}' in line)
+        have = cols(table)
+        named = line.startswith('SELECT')   # the first branch of the union names the columns
+        extra = ', '.join(f'{c if c and c in have else "NULL"}' + (f' AS {name}' if named else '') for name, c in DOCUMENT_EXTRA[table].items())
+        parts.append(line.replace(' FROM ' + table, ', ' + extra + ' FROM ' + table, 1))
+    return DOCUMENT_VIEW.split('\n')[0] + '\n' + '\n'.join(parts)
 
 
 def _stay_episode():
@@ -266,6 +368,16 @@ def _portable(sql, cohort=None):
     the view exists only on this module's connections. With a cohort, the patient ids and the restricted tables are
     inlined the same way, so the saved SQL returns the cohort's result and not the whole population's."""
     text = sql.strip().rstrip(';')
+    from .aco import ATTRIBUTION_VIEWS, CLAIM_LINEAGE_SQL
+    if re.search(r'(?i)\bask_claim_predecessor\b',text):
+        text = 'WITH ask_claim_predecessor AS (' + CLAIM_LINEAGE_SQL + ') SELECT * FROM (' + text + ')'
+    attribution = [name for name in ATTRIBUTION_VIEWS if re.search(rf'(?i)\b{name}\b',text)]
+    if attribution:
+        names = dict.fromkeys(['ask_member_period', *attribution])
+        declarations = ', '.join(f'{n} AS ({ATTRIBUTION_VIEWS[n]})' for n in names)
+        # A nested WITH preserves recursive and user-defined CTEs and lets the
+        # ordinary scope expansion below restrict the original patient tables.
+        text = 'WITH '+declarations+' SELECT * FROM ('+text+')'
     m = mapping()
     if m:   # on a mapped warehouse the semantic-layer tables a query reads are inlined from the mapping, in mapping order
         reads = lambda s, name: re.search(rf'(?i)(?<![.\w]){name}\b(?!_)', s)
@@ -290,19 +402,21 @@ def _portable(sql, cohort=None):
     uses_documents = bool(re.search(r'(?i)\bdocument\b(?!_)', text))
     episodes = bool(re.search(r'(?i)\bstay_episode\b', text))
     visits = bool(re.search(r'(?i)\bhospital_visit\b', text))
+    transitions = bool(re.search(r'(?i)\binpatient_transition\b', text))
     ctes = []
     if cohort is not None:
         ids = sorted({str(p) for p in cohort})
         values = 'VALUES ' + ', '.join("('" + p.replace("'", "''") + "')" for p in ids) if ids else 'SELECT NULL WHERE 0'
         ctes.append(f'cohort(patient_id) AS ({values})')
         for table in PATIENT_TABLES:
-            if re.search(rf'(?i)\b{table}\b(?!_)', text) or (uses_documents and table in ('clinical_note', 'scanned_document', 'hie_document')) or (episodes and table == 'stay'):
+            if re.search(rf'(?i)\b{table}\b(?!_)', text) or (uses_documents and table in ('clinical_note', 'scanned_document', 'hie_document')) or (episodes and table == 'stay') or ((visits or transitions) and table == 'visit_group'):
                 ctes.append(f'{table} AS (SELECT * FROM main.{table} WHERE patient_id IN (SELECT patient_id FROM cohort))')
     if uses_documents: ctes.append('document AS (' + DOCUMENT_VIEW.split(' AS\n', 1)[1] + ')')
     if episodes: ctes.append('stay_episode AS (' + _stay_episode() + ')')
     if visits:
-        if cohort is not None: ctes.append('visit_group AS (SELECT * FROM main.visit_group WHERE patient_id IN (SELECT patient_id FROM cohort))')
         ctes.append('hospital_visit AS (' + HOSPITAL_VISIT + ')')
+    if transitions:
+        ctes.append('inpatient_transition AS (' + INPATIENT_TRANSITION + ')')
     if not ctes: return text
     if re.match(r'(?is)^\s*with\s+recursive\b', text): raise RecipeError('A recursive recipe cannot be saved with a cohort or the document catalog')
     if re.match(r'(?is)^\s*with\b', text):
@@ -311,17 +425,79 @@ def _portable(sql, cohort=None):
 
 
 def texts(record_ids, db):
-    """Document text for the reading tier. -> {record_id: {'text', 'event_date', 'source'}}. Only catalogued documents."""
+    """Read requested documents through the sources present on this scoped connection."""
     out, ids = {}, list(dict.fromkeys(record_ids))
-    for i in range(0, len(ids), 400):
-        chunk = ids[i:i + 400]
-        marks = ','.join('?' * len(chunk))
-        for rid, source, day, text in db.execute(
-                f"SELECT d.record_id, d.source, d.event_date, COALESCE(t.text, json_extract(r.payload, '$.text')) FROM document d "
-                f"LEFT JOIN scanned_document_text t ON t.record_id = d.record_id AND d.source = 'scanned_document' "
-                f"LEFT JOIN record r ON r.record_id = d.record_id AND d.source <> 'scanned_document' WHERE d.record_id IN ({marks})", chunk):
-            out[rid] = {'text': text or '', 'event_date': day, 'source': source}
+    if not ids:
+        return out
+    def fields(table):
+        return {r[1] for r in db.execute('PRAGMA table_info('+table+')')}
+    original = fields('record')
+    if {'source','event_date','record_id'} <= fields('document'):
+        joins,values=[],[]
+        if {'record_id','text'} <= fields('scanned_document_text'):
+            joins.append("LEFT JOIN scanned_document_text t ON t.record_id=d.record_id AND d.source='scanned_document'")
+            values.append('t.text')
+        if {'record_id','payload'} <= original:
+            joins.append("LEFT JOIN record r ON r.record_id=d.record_id AND d.source<>'scanned_document'")
+            values.append("CASE WHEN json_valid(r.payload) THEN json_extract(r.payload,'$.text') END")
+        if values:
+            body=values[0] if len(values)==1 else 'coalesce('+','.join(values)+')'
+            for i in range(0,len(ids),400):
+                chunk=ids[i:i+400];marks=','.join('?' for _ in chunk)
+                sql=f'SELECT d.record_id,d.source,d.event_date,{body} FROM document d '+ ' '.join(joins)+f' WHERE d.record_id IN ({marks})'
+                for rid,source,day,text in db.execute(sql,chunk):
+                    out[rid]={'text':text or '','event_date':day,'source':source}
+    from . import chart_native
+    if chart_native.active(db):
+        missing=[rid for rid in ids if rid not in out]
+        out.update(chart_native.passages(db,missing))
+    elif {'patient_id','record_id','stream','event_date','payload'}<=original and os.environ.get('AGERE_TIERED_RECORD_LOOKUP') == 'on' and not mapping() and not foreign():
+        # Some received narratives (telephone messages, care management contacts)
+        # have original text but no normalized document row. Read only requested IDs.
+        scoped = db.execute("SELECT 1 FROM sqlite_temp_master WHERE name='cohort'").fetchone()
+        restriction = ' AND patient_id IN (SELECT patient_id FROM cohort)' if scoped else ''
+        missing = [rid for rid in ids if rid not in out]
+        for i in range(0, len(missing), 400):
+            chunk = missing[i:i+400]
+            marks = ','.join('?' * len(chunk))
+            rows = db.execute(f"""SELECT record_id,stream,event_date,json_extract(payload,'$.text') FROM record
+                WHERE record_id IN ({marks}) AND stream NOT IN ('scanned_documents','notes','hie_documents')
+                AND json_type(payload,'$.text')='text' {restriction}""", chunk)
+            for rid,stream,day,body in rows:
+                out[rid] = {'source':stream,'event_date':day,'text':body,'native_narrative':True}
     return out
+
+
+def note_visit_dates(ids, db, cutoff):
+    """Return only unambiguous dates from an explicit same-patient encounter link."""
+    if not ids:
+        return {}
+    tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master UNION SELECT name FROM sqlite_temp_master")}
+    if not {'visit', 'clinical_note'} <= tables:
+        return {}
+    found = {}
+    for offset in range(0, len(ids), 200):
+        batch = ids[offset:offset+200]
+        marks = ','.join('?' for _ in batch)
+        sql = f"""SELECT n.record_id,min(v.event_date) FROM clinical_note n JOIN visit v
+             ON v.patient_id=n.patient_id AND v.encounter_id=n.encounter_id
+             WHERE n.record_id IN ({marks}) AND n.available_date<=? AND v.available_date<=?
+             AND v.event_date<=? GROUP BY n.record_id HAVING count(DISTINCT v.event_date)=1"""
+        found.update(db.execute(sql, (*batch, cutoff, cutoff, cutoff)))
+    return found
+
+
+def signed_note_window(db, patient, start, end, as_of):
+    """Received clinician-signed local notes within a patient-specific window."""
+    columns, rows = run("""
+        SELECT record_id, patient_id, event_date, encounter_id, signed_date, author_credential
+        FROM clinical_note
+        WHERE patient_id=:patient AND event_date BETWEEN :start AND :end AND available_date<=:as_of
+          AND lower(trim(note_status))='signed' AND signed_date BETWEEN event_date AND :as_of
+          AND trim(author_id) <> '' AND upper(trim(author_credential)) IN ('MD','DO','PA','PA-C','NP','MBBS')
+        ORDER BY event_date,record_id
+    """, {'patient':patient,'start':start,'end':end,'as_of':as_of}, db)
+    return [dict(zip(columns, row)) for row in rows]
 
 
 def schema_version(db=None):
@@ -387,9 +563,61 @@ def schema_text(db=None):
             except sqlite3.Error:   # a view whose sources this warehouse lacks
                 return []
         shown = [(t, columns(t)) for t in tables(db)]
-        return '\n'.join(f"{t}({', '.join(cols)})" for t, cols in shown if cols)   # a table this warehouse does not have is not shown
+        text = '\n'.join(f"{t}({', '.join(cols)})" for t, cols in shown if cols)   # a table this warehouse does not have is not shown
+        if any(t == 'claim_result_link' and cols for t, cols in shown):
+            text += ('\nclaim_result_link is the received explicit relationship. Join claim_record_id to payer_claim.record_id '
+                     'and result_record_id to measurement.record_id. Apply claim and result versions and dates separately.')
+        return text
     finally:
         if own: db.close()
+
+
+# Tables beneath the semantic layer that hold text or bookkeeping, never shown as source tables.
+NOT_SOURCE = {'record', 'scanned_document_text', 'meta', 'link', 'current_record', 'normalization_check', 'cohort'}
+
+
+def source_schema_text(db=None):
+    """The warehouse's own tables that the semantic layer does not show (ADT visits with patient class, payer adjudication
+    history, pharmacy claim events, ...), names and columns only. A customer's certified definition is written in terms of
+    these facts (scale_v4: both Agere and the LLM-alone arm were shown only the layer, so neither could compute definitions
+    written on ADT patient class, first adjudication or raw pharmacy claims). Document text tables and bookkeeping are left out."""
+    own = db is None
+    db = db or connect()
+    try:
+        shown = set(tables(db))
+        names = [r[0] for r in db.execute("SELECT name FROM main.sqlite_master WHERE type IN ('table', 'view') ORDER BY name")]
+        out = []
+        for t in names:
+            if t in shown or t in NOT_SOURCE or t.startswith('sqlite_') or re.search(r'truth|label|generator|hidden|answer_key', t, re.I): continue
+            cols = [c[1] for c in db.execute(f'PRAGMA main.table_info("{t}")')]
+            if cols: out.append(f"{t}({', '.join(cols)})")
+        return '\n'.join(out)
+    finally:
+        if own: db.close()
+
+
+SOURCE_NOTE = """
+
+SOURCE TABLES. Beneath the tables above, the warehouse's own tables (query them the same way; names and columns only):
+%s
+The tables above (stays merged into episodes, hospital visits, own facilities, claim flags) follow Agere's built-in
+definitions. When this health system's certified definition defines a measure in terms of source facts (an ADT visit's
+patient class, a claim's first adjudication, pharmacy claim events, a disposition), compute it from these source tables
+exactly as the definition says; where the certified definition and a built-in one differ, the certified one wins.
+Source tables can hold other organizations' records: "our" hospitals, practices and patients are this health system's own
+facilities as the tables above define them, so check which organizations a source table covers before counting from it."""
+
+
+def data_view_text(db=None, cohort=None):
+    """The one view of the data every LLM path is given: the analyst, the takeover and the LLM-alone comparison arm see the
+    same tables (2026-11-18: a stack that contains the LLM can only lose to it when its own LLM sees less). Inside a patient
+    group only the layer's tables are restricted to it, so source tables are not offered there."""
+    text = schema_text(db)
+    if cohort is None:
+        source = source_schema_text(db)
+        if source: text += SOURCE_NOTE % source
+    from . import layer_audit
+    return text + layer_audit.note()   # built-in tables an onboarding audit found defective, and how to count instead
 
 
 def vocabulary_text(db=None, limit=40):
@@ -422,6 +650,13 @@ def run(sql, params=None, db=None):
     text = sql.strip().rstrip(';')
     if ';' in text or not re.match(r'(?is)^\s*(select|with)\b', text):
         raise RecipeError('A recipe is exactly one SELECT statement')
+    if re.search(r'\bas\s+(?:date|datetime)\s*\)', text, re.I):
+        from sqlglot import exp
+        from . import governed
+        tree = governed._sql_tree(text)
+        if tree is not None and any(cast.to.sql() in ('DATE', 'DATETIME') for cast in tree.find_all(exp.Cast)):
+            raise RecipeError('SQLite CAST AS DATE or DATETIME converts an ISO date to a number. Use date(value), '
+                              'datetime(value) or julianday(value) to retain the requested calendar precision.')
     if re.search(r'(?i)\b(scanned_document_text|payload)\b', text):
         raise RecipeError('A recipe may not select document text; use a reading plan')
     # The words alone are not enough: SELECT * FROM record returns record.payload (buyer review). The database itself refuses

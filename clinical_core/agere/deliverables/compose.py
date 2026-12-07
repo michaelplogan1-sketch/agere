@@ -90,7 +90,7 @@ def _now():
 
 
 # ------------------------------------------------------------------------------------------------------------ senders
-def ledgered_sender(receipts_dir, ledger_path=None):
+def ledgered_sender(receipts_dir, ledger_path=None, *, owner_id=None):
     """send(body) -> (response dict, receipt dict with usage and cost) through the product's budget ledger (context_student.send)."""
     from ..gateway import BudgetLedger, default_ledger_path
     from ..clinical.context_student import send as ledgered
@@ -106,7 +106,11 @@ def ledgered_sender(receipts_dir, ledger_path=None):
     receipts_dir.mkdir(parents=True, exist_ok=True)
 
     def send(body):
-        ledger = BudgetLedger(ledger_path or default_ledger_path())
+        from ..clinical import cost_telemetry
+        path=ledger_path or default_ledger_path()
+        if owner_id and not cost_telemetry.CURRENT.get():
+            path=cost_telemetry.QuestionLedgerPath(path,owner_id)
+        ledger = BudgetLedger(path)
         try:
             from ..model_policy import deliverable
             with deliverable():  # the deliverable composer may use Opus (model_policy)
@@ -129,7 +133,8 @@ class Ledger:
         cost = ((receipt or {}).get('cost_estimate') or {}).get('estimated_usd')
         if receipt and receipt.get('cache_hit'):
             cost = 0.0
-        self.calls.append({'role': role, 'purpose': purpose, 'model': body.get('model'), 'cache_hit': bool((receipt or {}).get('cache_hit')),
+        actual=(raw or {}).get('model') or (receipt or {}).get('model')
+        self.calls.append({'role': role, 'purpose': purpose, 'model': actual, 'requested_model':body.get('model'), 'cache_hit': bool((receipt or {}).get('cache_hit')),
                            'usage': {k: usage.get(k) for k in ('input_tokens', 'output_tokens', 'cache_creation_input_tokens', 'cache_read_input_tokens')},
                            'cost_usd': round(cost, 6) if cost is not None else None, 'request_hash': (receipt or {}).get('request_hash'),
                            'stop_reason': (raw or {}).get('stop_reason')})
@@ -580,7 +585,7 @@ def compose(ws, request=None, audience=None, *, template=None, params=None, live
         raise ValueError('request or template is required')
     if not live:
         raise ValueError('live=False: a free-text deliverable needs the frontier model; pass a template for a model-free deliverable')
-    send = send or ledgered_sender(Path(ws.dir) / 'deliverables' / 'receipts')
+    send = send or ledgered_sender(Path(ws.dir) / 'deliverables' / 'receipts',owner_id=dlv_id)
     planned = [] if ctx.frozen_evidence else (tool_calls if tool_calls is not None else it['tools'])
     for name, args in planned:
         try:
@@ -589,6 +594,28 @@ def compose(ws, request=None, audience=None, *, template=None, params=None, live
             spec.setdefault('tool_errors', []).append({'tool': name, 'args': args, 'error': f'{type(exc).__name__}: {exc}'[:300]})
     spec.update(mode='composed', generation='frontier', frozen_evidence=ctx.frozen_evidence)
     try:
+        if ctx.frozen_evidence:
+            from . import case_brief
+            focused=case_brief.scoped(bundle,request)
+            if focused:
+                # Only the request goes to the model. Code owns every chart value,
+                # source quotation and action boundary in this document type.
+                check=_model_call(send,ledger,'small','case_brief_request_fit',{
+                    'model':SMALL_MODEL,'max_tokens':80,'system':case_brief.CONTRACT,
+                    'messages':[{'role':'user','content':request}]})
+                try:
+                    decision=json.loads(_text(check).strip())
+                    supported=isinstance(decision,dict) and set(decision)=={'fit'} and decision['fit'] is True
+                except (TypeError,ValueError):
+                    supported=False
+                if supported:
+                    view,rid=focused
+                    title='Physician decision brief'
+                    body=case_brief.render(view,rid)
+                    document=runtime.wrap(body,view,title,subtitle='Synthetic chart review')
+                    report=verifymod.verify(document,view)
+                    spec.update(title=title,generation='source_bound',mode='named_patient_brief')
+                    return _finish(ws,spec,view,body,document,report,ledger,ctx,t0,save,repaired=False)
         if not bundle.receipts:
             if ctx.frozen_evidence:
                 raise ValueError('The saved evidence bundle is empty')
@@ -728,7 +755,7 @@ def _deliver(ws, spec, bundle, title, body, ledger, ctx, send, request, audience
                                          verifymod.verify(document, bundle), getattr(ctx, 'validate_dependencies', None))
     body, doc, report = check(body, title)
     models = render_models()
-    writers = [c['model'] for c in ledger.calls if c['role'] == 'frontier']
+    writers = [c['requested_model'] for c in ledger.calls if c['role'] == 'frontier']
     current = writers[-1] if writers else models[0]
     # Each stronger writer sees the failed candidate and the same complete
     # evidence. Infrastructure failures propagate; they never purchase an upgrade.
@@ -813,7 +840,7 @@ def revise(ws, deliverable_id, instruction, *, send=None, save=True, cache=True)
                 spec.setdefault('tool_errors', []).append({'tool': name, 'args': args, 'error': f'{type(exc).__name__}: {exc}'[:300]})
     if spec.get('mode') == 'reference_example' and body is None:
         raise ValueError('reference example has no composed body to revise')
-    send = send or ledgered_sender(Path(ws.dir) / 'deliverables' / 'receipts')
+    send = send or ledgered_sender(Path(ws.dir) / 'deliverables' / 'receipts',owner_id=deliverable_id)
     rev = int(spec.get('revision') or 1) + 1
     prior_costs = spec.get('costs')
     spec.update(revision=rev, revised_at=_now(), revisions=(spec.get('revisions') or []) + [{'revision': rev, 'instruction': instruction, 'at': _now(),

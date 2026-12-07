@@ -1831,6 +1831,10 @@ class Parser(AnalystForms, SdohComposition, ComparisonForms, ClaimFrames, RateFo
 
 
 def parse(catalog, question, *, bound=False):
+    received = _received_encounter_plan(catalog, question)
+    if received is not None:
+        _TERMS.used = (question, [])
+        return received
     parser = Parser(catalog, question, bound=bound)
     plan = parser.parse()
     text = json.dumps(plan, default=str).lower()
@@ -1838,6 +1842,33 @@ def parse(catalog, question, *, bound=False):
     used = [t for t in used if not any(t['span'] != o['span'] and t['span'].lower() in o['span'].lower() for o in used)]
     _TERMS.used = (question, used)
     return plan
+
+
+def _received_encounter_plan(catalog, question):
+    """A typed request for received encounter records or the distinct people they describe."""
+    if not {'patient_id', 'event_date', 'type_concept'} <= set(catalog.tables.get('encounter', ())):
+        return None
+    from .local_compiler import received_encounter_grain
+    text = question.strip()
+    scope = received_encounter_grain(text.lower(), catalog.identity.get('as_of') or '')
+    if not scope:
+        return None
+    match, concept, people = scope
+    measure_quotes = [text[slice(*match.span('measure'))]]
+    if match['grain']:
+        measure_quotes.append(text[slice(*match.span('grain'))])
+    metric = {'kind': 'count_distinct', 'field': 'encounter.patient_id', 'alias': 'patients',
+              'quote': measure_quotes} if people else {
+                  'kind': 'count', 'alias': 'encounter_records', 'quote': measure_quotes}
+    filters = [atom('encounter.event_date', '>=', match['start'], text[match.start('start_word'):match.end('start')]),
+               atom('encounter.event_date', '<=', match['end'], text[match.start('end_word'):match.end('end')])]
+    source_words = text[slice(*match.span('source'))]
+    if concept:
+        filters.append(atom('encounter.type_concept', '=', concept, source_words))
+    note = 'Counts are based on received encounter records and use the inclusive encounter event-date window.'
+    return {'source': {'table': 'encounter', 'quote': source_words}, 'select': [metric],
+            'where': combine('and', filters, text), 'group_by': [], 'order_by': [], 'limit': None,
+            'unresolved': [], 'notes': [note]}
 
 
 _TERMS = threading.local()

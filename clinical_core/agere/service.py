@@ -58,8 +58,14 @@ def answer_feedback(stack,body):
     return learning.record_correction(stack.path,body['question'],body['note'],body.get('expected'),body.get('rule'))
 
 
-def serve(run,port,annotations=None,evidence_queries=None,stack=None,allow_live_stack=False,recovery=None):
+def serve(run,port,annotations=None,evidence_queries=None,stack=None,allow_live_stack=False,recovery=None,exhibit=None,named_exhibits=None):
     if recovery and allow_live_stack:raise ValueError('Restored installations have hosted inference disabled')
+    from html import escape
+    chart_pages={'/my-chart':exhibit} if exhibit else {}
+    chart_pages.update({'/my-chart/'+key:value for key,value in (named_exhibits or {}).items()})
+    chart_posts={'/api'+path+'/ask':source for path,source in chart_pages.items()}
+    chart_follow_through={'/api'+path+'/follow-through':source for path,source in chart_pages.items()}
+    chart_atlases={path.replace('/my-chart','/field-study'):source.atlas for path,source in chart_pages.items()}
     from .local_release import READ_POSTS,recovery_routes,check_local_request
     work_resume = bool(recovery and recovery.get('mode') == 'owned_work_only')
     local_operations = bool(recovery and recovery.get('mode') == 'local_operations')
@@ -179,6 +185,7 @@ def serve(run,port,annotations=None,evidence_queries=None,stack=None,allow_live_
                 self._workspace('POST',urlsplit(self.path).path,body);return
             if connected_stack is None:self.send_error(404,'Connected stack unavailable');return
             execution=None
+            path=urlsplit(self.path).path
             held=ExitStack()
             try:
                 if recovery and urlsplit(self.path).path not in recovery_posts:
@@ -190,6 +197,24 @@ def serve(run,port,annotations=None,evidence_queries=None,stack=None,allow_live_
                 body=json.loads(self.rfile.read(length))
                 if not isinstance(body,dict):raise ValueError('Object body required')
                 path=urlsplit(self.path).path
+                if path.startswith('/api/my-chart/'):
+                    if path in chart_follow_through:
+                        result = chart_follow_through[path].follow_through(body)
+                    elif path not in chart_posts:
+                        self.send_error(404)
+                        return
+                    else:
+                        if path == '/api/my-chart/ask' and len(chart_pages) > 1 and 'chart_source_sha256' not in body:
+                            raise ValueError('The default chart needs a source identity. Reopen your chart or choose its named chart address before asking.')
+                        result = chart_posts[path].ask(body)
+                    raw = json.dumps(result, allow_nan=False).encode()
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'application/json')
+                    self.send_header('Cache-Control', 'no-store')
+                    self.send_header('Content-Length', str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
                 if local_operations:check_local_request(path,body)
                 held.enter_context(request_locks.for_route(path,body))  # per-resource locks (request_locks.py), never one global lock
                 # Cover dispatch-journal start, provider events and finish as well
@@ -341,8 +366,10 @@ def serve(run,port,annotations=None,evidence_queries=None,stack=None,allow_live_
                     from .clinical.proposers import continue_from_artifact
                     from .deliverables import answer_context
                     result=continue_from_artifact(connected_stack,body['context_id'])
+                    from .clinical.answer_release import finalize
+                    result=finalize(result['question'],result,(result.get('planner_receipt') or {}).get('ask_context'))
                     saved=answer_context.capture(connected_stack.path,result['question'],result)
-                    result={'action_context':saved,'status':result['answer']['status'],
+                    result={'action_context':saved,'status':result['answer']['status'],'release_decision':result['release_decision'],
                             'verification':result['answer'].get('verification'),
                             'new_paid_api_calls':result.get('new_paid_api_calls'),
                             'planning_economics':result.get('planning_economics'),
@@ -935,7 +962,7 @@ def serve(run,port,annotations=None,evidence_queries=None,stack=None,allow_live_
             elif parsed.path=='/action-center':
                 if connected_stack is None:self.send_error(404);return
                 from .deliverables.action_center import page
-                raw=page().encode();mime='text/html; charset=utf-8'
+                raw=page(exhibit=bool(exhibit), context=params.get('context',[None])[0]).encode();mime='text/html; charset=utf-8'
             elif parsed.path in ('/api/stack/deliverable-gallery','/api/stack/deliverable-preview'):
                 if connected_stack is None:self.send_error(404);return
                 from .deliverables import gallery
@@ -997,10 +1024,34 @@ def serve(run,port,annotations=None,evidence_queries=None,stack=None,allow_live_
                 except (ValueError,FileNotFoundError) as exc:
                     self.send_response(400);self.send_header('Content-Type','application/json');self.end_headers()
                     self.wfile.write(json.dumps({'error':str(exc)}).encode());return
+            elif parsed.path in chart_atlases:
+                raw=chart_atlases[parsed.path].read_bytes()
+                mime='text/html; charset=utf-8'
+            elif parsed.path in chart_pages:
+                from .application_shell import wrap
+                chart=chart_pages[parsed.path]
+                titles=[entry.title for path,entry in chart_pages.items() if path != '/my-chart']
+                links=''.join(
+                    f'<a href="{escape(path)}" data-context-route="{escape(path)}"'
+                    + (' aria-current="page"' if other is chart else '')
+                    + '>' + escape(other.title + (' · '+path.rsplit('/',1)[-1].title() if titles.count(other.title)>1 else '')) + '</a>'
+                    for path,other in chart_pages.items() if path != '/my-chart')
+                assets=Path(__file__).parent/'assets'
+                template=(assets/'synthetic_chart.html').read_text()
+                chart_page=(template.replace('/* CHART_CSS */',(assets/'clinical_workspace.css').read_text())
+                            .replace('/* CHART_JS */',(assets/'synthetic_chart.js').read_text())
+                            .replace('{{source_links}}',links).replace('{{chart_title}}',escape(chart.title))
+                            .replace('{{chart_identity}}',escape(chart.identity)).replace('{{chart_description}}',escape(chart.description))
+                            .replace('{{chart_example}}',escape(chart.example))
+                            .replace('{{atlas_path}}',parsed.path.replace('/my-chart','/field-study')))
+                raw=wrap(chart_page,active='chart',title='Patient charts',exhibit=True,
+                         context=params.get('context',[None])[0]).encode()
+                mime='text/html; charset=utf-8'
             elif parsed.path=='/ask':
                 if connected_stack is None:self.send_error(404);return
                 from .ask_view import page as ask_page
-                raw=ask_page().encode();mime='text/html; charset=utf-8'
+                raw=ask_page(exhibit=True).encode() if exhibit else ask_page().encode()
+                mime='text/html; charset=utf-8'
             elif parsed.path in ('/api/scorecard','/api/stack/quality'):  # Six Sigma defect rates (answer log) + public error-rate scorecard, JSON
                 from .clinical.quality_scorecard import scorecard as quality_scorecard
                 raw=json.dumps(quality_scorecard(connected_stack.path if connected_stack is not None else None),default=str).encode();mime='application/json'
@@ -1032,11 +1083,11 @@ def serve(run,port,annotations=None,evidence_queries=None,stack=None,allow_live_
             elif parsed.path=='/semantics':
                 if connected_stack is None:self.send_error(404);return
                 from .clinical.semantic_workbench import page
-                raw=page().encode();mime='text/html; charset=utf-8'
+                raw=page(exhibit=bool(exhibit), context=params.get('context',[None])[0]).encode();mime='text/html; charset=utf-8'
             elif parsed.path=='/learn':
                 if connected_stack is None:self.send_error(404);return
                 from .clinical.learning_workbench import page
-                raw=page().encode();mime='text/html; charset=utf-8'
+                raw=page(exhibit=bool(exhibit), context=params.get('context',[None])[0]).encode();mime='text/html; charset=utf-8'
             elif parsed.path in ('/api/stack/typed-learning','/api/stack/typed-learning/item'):
                 if connected_stack is None:self.send_error(404);return
                 from .clinical import typed_distillation
@@ -1048,7 +1099,7 @@ def serve(run,port,annotations=None,evidence_queries=None,stack=None,allow_live_
             elif parsed.path=='/programs':
                 if connected_stack is None:self.send_error(404);return
                 from .clinical.program_workbench import page
-                raw=page().encode();mime='text/html; charset=utf-8'
+                raw=page(exhibit=bool(exhibit), context=params.get('context',[None])[0]).encode();mime='text/html; charset=utf-8'
             elif parsed.path=='/api/stack/work':
                 if connected_stack is None:self.send_error(404);return
                 from .clinical.program_work import list_items,inspect_item

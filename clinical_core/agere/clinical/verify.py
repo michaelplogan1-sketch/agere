@@ -90,15 +90,33 @@ def sanity(question, sql, probe, roster):
     return fatal, warn
 
 
-def signature(result):
-    """What an answer says, independent of column names or row order."""
+def signature(result, *, bind_fields=False):
+    """Compare results, optionally requiring every value to retain its field label."""
     if not isinstance(result, dict): return ('s', str(result)[:2000])
     def norm(v):
         return round(float(v), 4) if isinstance(v, (int, float)) and not isinstance(v, bool) else v
     if 'value' in result: return ('v', norm(result['value']))
     if 'patient_ids' in result: return ('p', tuple(result['patient_ids']))
-    rows = [list(r.values()) if isinstance(r, dict) else list(r) for r in (result.get('rows') or [])]
-    return ('t', tuple(sorted((tuple(sorted((json.dumps(norm(v), default=str) for v in r), key=str)) for r in rows), key=str)))
+    if not bind_fields:
+        rows=[list(r.values()) if isinstance(r,dict) else list(r) for r in (result.get('rows') or [])]
+        return ('t',tuple(sorted(tuple(sorted(json.dumps(norm(v),default=str) for v in row)) for row in rows)))
+    columns=result.get('columns') or []
+    names=[column.casefold().strip() for column in columns] if all(isinstance(column,str) for column in columns) else []
+    if len(names)!=len(set(names)):
+        names=[]
+    rows=[]
+    for row in result.get('rows') or []:
+        values=list(row.values()) if isinstance(row,dict) else list(row)
+        encoded=[json.dumps(norm(v),default=str) for v in values]
+        if len(encoded)==1:
+            rows.append(('',encoded[0]))  # Scalar aliases may be arbitrary.
+            continue
+        labels=[str(key).casefold().strip() for key in row] if isinstance(row,dict) else names
+        if len(labels)==len(encoded) and len(labels)==len(set(labels)):
+            rows.append(tuple(sorted(zip(labels,encoded))))
+        else:
+            rows.append(tuple((str(index),value) for index,value in enumerate(encoded)))
+    return ('t',tuple(sorted(rows,key=str))) if rows else ('t',tuple(sorted(names)))
 
 
 # ---- metric layer (metrics.py): grain / time anchor / window / value set / population / versioning ----------

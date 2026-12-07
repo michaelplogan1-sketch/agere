@@ -12,7 +12,7 @@ from pathlib import Path
 import tempfile
 
 from ...contracts import digest
-from . import baseline_evidence as B, decision_landmarks as D, outcome_learning as L
+from . import appointment_prediction_data as A, baseline_evidence as B, decision_landmarks as D, outcome_learning as L
 
 VERSION = 'prediction-qualification-registry/1'
 LINK = 'prediction-qualification-link.json'
@@ -44,6 +44,8 @@ def prepare(stack, adapter, manifest):
         return B.prepare(stack, {'profile': manifest['profile']['id']}, op)
     if adapter == 'receipt_day':
         return D.prepare(stack, manifest['parameters'])
+    if adapter == 'appointment_receipt':
+        return A.prepare(stack)
     raise ValueError('Unknown prediction qualification adapter')
 
 
@@ -56,6 +58,9 @@ def describe(adapter, manifest):
         return {'adapter': adapter, 'contract': manifest['parameters']['contract'],
                 'parameters': manifest['parameters'], 'profile': manifest['profile']['id'],
                 'title': manifest['contract']['title']}
+    if adapter == 'appointment_receipt':
+        return {'adapter':adapter,'contract':A.CONTRACT,'parameters':{'basis':'first_received_booking'},
+                'profile':A.PROFILE,'title':'Explicit recorded appointment disposition'}
     raise ValueError('Unknown prediction qualification adapter')
 
 

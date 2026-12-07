@@ -86,6 +86,8 @@ def catalog():
     """Complete current named inputs; no implied selection or payer offer."""
     out = []
     for target in sorted(DIRECTORY.glob('*.json')):
+        if json.loads(target.read_text()).get('schema') != 'agere-contract-performance/1':
+            continue
         data, _, binding = load(target.stem)
         root = _input_root()
         versions = []
@@ -536,6 +538,44 @@ def question_parameters(question):
     if re.search(r'(?<![\w.])\d+(?:\.\d+)?(?![\w])', remaining):
         return None
     return {'contract_id': chosen['id'], 'contract_digest': chosen['contract_digest']}
+
+
+def missing_settlement_inputs(question, db):
+    """Actual settlement requires received evidence of payment. Only decide
+    absence for a known clinical/claims-only source; preserve other source paths."""
+    text = str(question).casefold()
+    if not re.search(r'\b(?:contract(?:ual)?|shared[- ]savings)\b', text):
+        return None
+    benchmark = 'benchmark' in text and re.search(r'\b(?:signed|executed|contractual)\b', text)
+    payment = (re.search(r'\b(?:settlement|bonus|incentive payment|shared[- ]savings payment)\b', text)
+               and re.search(r'\b(?:actual|actually|executed|final settlement|was paid|did .{0,30} pay)\b', text))
+    if not (payment or benchmark):
+        return None
+    if re.search(r'\b(?:estimate|hypothetical|simulate|scenario|projected|assum\w*|if)\b', text):
+        return None
+    import sqlite3
+    from ..tiered import store
+    if store.foreign() or store.mapping():
+        return None
+    try:
+        tables = [r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type IN ('table','view')")]
+        if any(re.search('contract|settlement|remittance|bonus|incentive', t, re.I) for t in tables):
+            return None
+        streams = {r[0] for r in db.execute('SELECT DISTINCT stream FROM record LIMIT 65')}
+    except sqlite3.Error:
+        return None
+    clinical_claims = {'conditions', 'adt', 'member_months', 'clinical_notes', 'payer_medical_claims',
+                       'medical_claims', 'labs', 'pharmacy_claims', 'medications', 'encounters'}
+    if not streams or not streams <= clinical_claims or any(not row['authored_synthetic'] for row in catalog()):
+        return None
+    required = []
+    if benchmark:
+        required.extend(['The signed contractual benchmark for the payer and period',
+                         'Applicable contract adjustments used to compare actual spending with that target'])
+    if payment:
+        required.extend(['The executed payer contract for the requested period',
+                         'The final settlement or remittance showing the amount actually paid'])
+    return required
 
 
 def input_request(question):

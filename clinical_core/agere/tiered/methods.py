@@ -17,10 +17,14 @@ When the compiler does not recognise the wording but the question uses the vocab
 
 System One is also asked whether the method the compiler named answers the question (fits); a confident no declines it.
 """
+import json
 import os
 import re
 import threading
 import time
+from pathlib import Path
+
+from . import store
 
 MAX_SECONDS = float(os.environ.get('AGERE_TIERED_METHOD_SECONDS', '60'))
 MAX_ROWS = 500
@@ -30,8 +34,14 @@ NOT_METHODS = {'cohort', 'aggregate', 'sql', 'union', 'intersect', 'difference',
 _PLANS = {}
 
 
-def enabled():
-    return os.environ.get('AGERE_TIERED_METHODS', 'off') == 'on'
+def enabled(stack):
+    """Native methods run on Stack.path; SQL and document routes use the selected store."""
+    stack_path = getattr(stack, 'path', None)
+    if os.environ.get('AGERE_TIERED_METHODS', 'off') != 'on' or stack_path is None or not hasattr(stack, 'run_graph'):
+        return False
+    if os.environ.get('AGERE_TIERED_MAPPING') or store.foreign():
+        return False
+    return store.path().resolve() == (Path(stack_path) / 'semantic.sqlite3').resolve()
 
 
 def _compiled(stack, question):
@@ -51,10 +61,33 @@ def _compiled(stack, question):
 
 def plan(stack, question):
     """Code only. -> (graph, info, method names) when the application's compiler names an analysis method, else None."""
-    if not enabled() or getattr(stack, 'path', None) is None or not hasattr(stack, 'run_graph'): return None
+    if not enabled(stack): return None
     graph, info = _compiled(stack, question)
     named = [n['operation'] for n in (graph or {}).get('nodes') or [] if n['operation'] not in NOT_METHODS]
-    if named and not (graph.get('unmet_requirements') and graph.get('coverage') == 'unsupported'):
+    if named and not graph.get('unmet_requirements'):
+        # A compiler label cannot bind a lab, code, identifier or period. The
+        # executable graph must actually carry explicit clinical constraints.
+        from .scoped_analytics import analytes
+        arguments = json.dumps([(n.get('operation'),n.get('params',n.get('parameters',{})))
+                                for n in graph.get('nodes',[])],sort_keys=True).casefold()
+        literals = re.findall(r'\b(?:[A-TV-Z][0-9][A-Z0-9](?:\.[A-Z0-9]+)?|(?:19|20)\d{2}(?:-\d{2}(?:-\d{2})?)?|WH[A-Z]*-[A-Z0-9-]+)\b',question,re.I)
+        if any(value.casefold() not in arguments for value in literals):
+            return None
+        # A hospital-wide graph can name the right metric without applying the
+        # requested payer-month population. Require its recorded payer binding.
+        if re.search(r'\battribut(?:ed|ion)\b|\benrolled (?:with|in)\b', question, re.I):
+            from contextlib import closing
+            from . import aco
+            with closing(store.connect()) as db:
+                if not db.execute("SELECT 1 FROM sqlite_master WHERE name='member_month'").fetchone():
+                    return None
+                payers=aco.observed_payers(question,db)
+            if not payers or any(p.casefold() not in arguments and
+                                not re.search(r'\b'+re.escape(p.split('-')[-1].casefold())+r'\b',arguments)
+                                for p in payers):
+                return None
+        if any(concept not in arguments for concept in analytes(question)):
+            return None
         return graph, info, list(dict.fromkeys(named))
     return None
 
@@ -64,7 +97,7 @@ def needs(stack, question, bottles=None):
     comparator, a benchmark), or None. The compiler recognised the question and knows exactly what it lacks, so the
     user is told what to add instead of a model guessing the missing figure. Not when a recipe matches the question."""
     from . import recipes
-    if not enabled() or getattr(stack, 'path', None) is None or not hasattr(stack, 'run_graph'): return None
+    if not enabled(stack): return None
     graph, info = _compiled(stack, question)
     wanted = [str(x) for x in info.get('requires_input') or []] if info.get('route') == 'local_requires_input' else []
     if not wanted or recipes.match(question) is not None: return None
@@ -228,7 +261,7 @@ def shortlist(stack, question, k=None, keep=()):
     return kept + [op for op in ranked if op not in kept][:max(0, k - len(kept))]
 
 
-def _system_one(prompt, options, s1_ledger):
+def _system_one(prompt, options, s1_ledger, *, usage=None):
     """-> (label or None, confidence, usd). An outage leaves the answer undecided."""
     from ..clinical import system_one
     from . import models
@@ -238,6 +271,9 @@ def _system_one(prompt, options, s1_ledger):
             out = system_one.choice(prompt, options, [], as_of=time.strftime('%Y-%m-%d'), provider=name, ledger=s1_ledger)
         except Exception:
             continue
+        if usage is not None:
+            usage.append({'provider': name, 'cache_hit': out.get('cache_hit', False),
+                          'status': out.get('status', 'answered')})
         usd += out.get('cost_usd') or 0.0
         label = out.get('label'); p = float((out.get('probabilities') or {}).get(label, 0.0)) if label else 0.0
         if label and p >= models.S1_THRESHOLD: break
@@ -258,7 +294,13 @@ def fits(stack, question, named, s1_ledger=None):
         options = {chosen: (menu['uses'].get(chosen) or chosen.replace('_', ' '))[:400]}
         for op in near: options[op] = menu['uses'].get(op, op.replace('_', ' '))[:400]
         options['none'] = 'None of these methods answers the question, or it asks for a plain count, list or lookup instead.'
-        label, p, usd = _system_one(f'Question: {question}\nWhich one of these analysis methods answers what the question asks?', options, s1_ledger)
+        candidate = plan(stack, question)
+        operations = [(n.get('operation'),n.get('parameters',{})) for n in candidate[0]['nodes']] if candidate else []
+        prompt = (f'Question: {question}\nCompiled operations and actual arguments: {json.dumps(operations)}. '
+                  'Only choose the compiled method if those operations preserve every requested cohort, '
+                  'measure, time window and output. A related general report does not cover a specific '
+                  'lab, subgroup or date range. Choose none when the remaining work needs SQL or source notes.')
+        label, p, usd = _system_one(prompt,options,s1_ledger)
         if label and label not in (chosen, 'none'): other = label
     except Exception:
         label, p, usd = None, 0.0, 0.0
@@ -270,8 +312,7 @@ def fits(stack, question, named, s1_ledger=None):
 def worth_asking(stack, question, bottles=None, redirected=False):
     """Code only: the compiler declined, no recipe matches and no one patient is named: worth one small-model check."""
     from . import recipes
-    if not enabled() or os.environ.get('AGERE_TIERED_METHODS_ASSIST', 'on') != 'on': return False
-    if getattr(stack, 'path', None) is None or not hasattr(stack, 'run_graph'): return False
+    if not enabled(stack) or os.environ.get('AGERE_TIERED_METHODS_ASSIST', 'on') != 'on': return False
     if plan(stack, question) is not None and not redirected: return False
     # AGERE_TIERED_METHODS_ASSIST_GATE=words limits this to questions that use the methods' vocabulary (WORDS). The first
     # routing run (2026-11-14) lost 5 of 28 method questions to that gate, so by default every question the cheap tiers

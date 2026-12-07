@@ -9,6 +9,7 @@ Haiku choose step runs as before. Weights are trained by tools/learned_routing/t
 labels and bound to the encoder identity they were trained with: a different encoder disables the router.
 """
 import json, os, re
+from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
@@ -27,6 +28,7 @@ LEXICAL_SCALE = 0.5  # lexical cues are binary; the embedding is unit length
 SHORTCUT = frozenset([*(op for op in PRODUCT if op not in NOT_ROUTED), 'literal_lookup'])
 
 
+@lru_cache(maxsize=1)
 def _cues():
     from . import local_compiler as lc
     from .analysis_graph import requested_shape
@@ -56,18 +58,13 @@ def _cues():
     ]
 
 
-_CUE_CACHE = []
-
-
 def lexical(question):
-    if not _CUE_CACHE: _CUE_CACHE.extend(_cues())
     low = ' '.join(question.lower().split())
-    return np.array([1.0 if fn(low) else 0.0 for _, fn in _CUE_CACHE], dtype=np.float64)
+    return np.array([1.0 if fn(low) else 0.0 for _, fn in _cues()], dtype=np.float64)
 
 
 def cue_names():
-    if not _CUE_CACHE: _CUE_CACHE.extend(_cues())
-    return [name for name, _ in _CUE_CACHE]
+    return [name for name, _ in _cues()]
 
 
 def features(questions, encoder):

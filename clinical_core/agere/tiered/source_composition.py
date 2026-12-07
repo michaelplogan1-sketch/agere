@@ -4,13 +4,13 @@ from dataclasses import dataclass
 from datetime import date
 import json
 import os
+from pathlib import Path
 import re
 import sqlite3
-from time import monotonic
 
 from .. import phi_route
-from ..clinical import system_one
-from . import VERSION, models, store
+from ..clinical import ask_context, system_one
+from . import models, primary_findings, store
 
 
 ID = r'[a-z][a-z0-9_]*(?:-[a-z0-9_]+)+'
@@ -23,7 +23,7 @@ INDEPENDENCE = re.compile(r'\b(?:a header in the window is not a direct link to 
 ADJUDICATION = re.compile(r'\badjudication status\b', re.I)
 COMMON = ('chart confirm reconcile including cut off cutoff documented reported list exact original source records '
           'record ids id found compare compares two across separately received signed net direct cite use using '
-          'linked keep separate clinical establish evidence both claim line')
+          'linked keep separate clinical establish evidence both claim line report')
 
 
 @dataclass(frozen=True)
@@ -59,7 +59,7 @@ LAB = Operation('corrected_observation', 'Original and corrected observations, e
                  'Corrected value', 'Corrected unit'),
     """SELECT o.record_id,c.record_id,json_extract(o.payload,'$.value'),json_extract(o.payload,'$.unit'),
               json_extract(c.payload,'$.value'),json_extract(c.payload,'$.unit')
-       FROM record c JOIN record o ON o.record_id=json_extract(c.payload,'$.replaces_result_record_id')
+       FROM source_records c JOIN source_records o ON o.record_id=json_extract(c.payload,'$.replaces_result_record_id')
        WHERE c.record_id=:anchor AND c.patient_id=:patient AND o.patient_id=c.patient_id
          AND c.stream='labs' AND o.stream='labs' AND o.record_id<>c.record_id
          AND json_extract(c.payload,'$.result_status')='corrected'
@@ -70,7 +70,7 @@ LAB = Operation('corrected_observation', 'Original and corrected observations, e
 HEADERS = Operation('claim_headers_in_window', 'Count received medical claim headers by service start and show recorded statuses.',
     ('payer_medical_claims',), ('Claim header', 'Service start', 'Recorded status'),
     """SELECT record_id,json_extract(payload,'$.service_from'),json_extract(payload,'$.claim_status')
-       FROM record WHERE patient_id=:patient AND stream='payer_medical_claims'
+       FROM source_records WHERE patient_id=:patient AND stream='payer_medical_claims'
          AND available_date<=:cutoff AND json_extract(payload,'$.service_from') BETWEEN :start AND :end
        ORDER BY 2,1""")
 
@@ -131,6 +131,27 @@ def unique(pattern, question):
     return next(iter(items)) if len(items) == 1 else None
 
 
+def claim_scope(question):
+    """Recognize a bound chart-plus-claims request even when a qualifier is unsupported."""
+    patient = unique(PERSON.pattern, question)
+    cutoff = unique(CUTOFF.pattern, question)
+    window = unique(WINDOW.pattern, question)
+    anchors = [record for capability in CHART_CAPABILITIES[:2]
+               if (record := unique(capability.anchor, question))]
+    if not (patient and cutoff and window and len(anchors) == 1
+            and re.search(r'\b(?:claim headers?|claim lines?|medical claims?)\b', question, re.I)):
+        return None
+    return dict(patient=patient, anchor=anchors[0], cutoff=cutoff, start=window[0], end=window[1])
+
+
+def unresolved_scope(question, bindings, reason):
+    result = primary_findings.deliver(question, [bindings['patient']], 'source_composition', {}, None,
+        'The requested patient and claims period were retained. The requested calculation could not be verified.',
+        [], 'Patient, service dates and availability cutoff stay bound to the original request.', unmet=[reason])
+    result['planner_receipt']['source_bindings'] = bindings
+    return result
+
+
 def plan(question, as_of):
     patient = unique(PERSON.pattern, question)
     cutoff = unique(CUTOFF.pattern, question)
@@ -178,14 +199,7 @@ def plan(question, as_of):
     if re.search(r'\d', coverage_question):
         return None
     vocabulary = f'{COMMON} {CLAIMS_VOCABULARY} {capability.vocabulary}'
-    grammar = ("a an the my me i them it their that those this they were was is are did do does had "
-               "have has what which who how many when any all each for from after before prior last "
-               "earlier during on of in to with between as and or at by then through end per up but "
-               "also if there be so these actually instead rather than about one something being "
-               "ever never number give show say please some separately first new its into until "
-               "get got may where person people patient patients member s")
-    covered = set(re.findall(r'[a-z]+', coverage_question.lower())) <= set((grammar+' '+vocabulary).split())
-    return operations, bindings, not covered
+    return operations, bindings, not primary_findings.covers(coverage_question, vocabulary)
 
 
 def confirm(question, operations, bindings, ledger):
@@ -232,10 +246,15 @@ def observation(db, operation, bindings):
            for stream in operation.streams):
         return None, 'Source stream unavailable'
     try:
-        rows = db.execute(operation.sql, bindings).fetchmany(2001)
-        if len(rows) > 2000:
-            return None, 'Complete source results could not be read within the request limits'
-    except sqlite3.Error:
+        sql = operation.sql
+        if operation in (LAB, HEADERS):
+            columns = 'record_id,patient_id,stream,event_date,available_date,payload'
+            available = f'SELECT {columns} FROM record WHERE patient_id=:patient'
+            if db.execute("SELECT 1 FROM sqlite_master WHERE name='retired_source_record'").fetchone():
+                available += f' UNION ALL SELECT {columns} FROM retired_source_record WHERE patient_id=:patient'
+            sql = f'WITH source_records AS ({available}) ' + sql
+        rows = primary_findings.read(db, sql, bindings)
+    except (OverflowError, sqlite3.Error):
         return None, 'Complete source results could not be read within the request limits'
     if operation.anchor and not rows:
         return None, 'No available exact source binding'
@@ -276,14 +295,12 @@ def summarize(operation, rows, problem):
     return operation.description + suffix
 
 
-def eligible(question):
-    return (os.environ.get('AGERE_SYNTHETIC_SOURCE_COMPOSITION') == 'on'
-            and not phi_route.phi_flagged() and PERSON.search(question) is not None
-            and re.search(r'\b(?:claims?|payer)\b', question, re.I) is not None)
-
-
-def candidate(question):
-    if not eligible(question):
+def opted_in_candidate(question):
+    """Allow the standalone launcher's explicit opt-in on its bound warehouse."""
+    if os.environ.get('AGERE_SYNTHETIC_SOURCE_COMPOSITION') != 'on' or phi_route.phi_flagged():
+        return False
+    configured = Path(os.environ.get('AGERE_TIERED_DB') or store.DEFAULT_DB)
+    if store.path().resolve() != configured.resolve():
         return False
     try:
         return plan(question, '9999-12-31') is not None
@@ -291,66 +308,57 @@ def candidate(question):
         return False
 
 
-def answer(question, s1_ledger=None, steps=None):
+def answer(question, s1_ledger=None, steps=None, *, native_lab_only=False):
     """Execute admitted operations once and retain checked evidence independently."""
-    started = monotonic()
-    if not eligible(question):
+    if phi_route.phi_flagged() or not PERSON.search(question) or not re.search(r'\b(?:claims?|payer)\b', question, re.I):
+        return None
+    scoped = claim_scope(question)
+    if native_lab_only and (not scoped or not re.search(r'\begfr\b', question, re.I)
+                            or not unique(CHART_CAPABILITIES[1].anchor, question)):
         return None
     if store.mapping():
-        return None  # These operations need the canonical received record contract.
+        return (unresolved_scope(question, scoped, 'The received record contract required for this join is unavailable.')
+                if scoped and not native_lab_only else None)
     steps = steps if steps is not None else []
     try:
         with closing(store.connect()) as db:
             proposed = plan(question, store.as_of(db))
             if not proposed:
-                return None
+                if native_lab_only:
+                    return None
+                return unresolved_scope(question, scoped, 'A requested date, evidence grain or qualifier could not be bound.') if scoped else None
             operations, bindings, needs_judgment = proposed
+            if native_lab_only and (operations[0] is not LAB or needs_judgment):
+                return None
             anchor_rows, anchor_problem = observation(db, operations[0], bindings)
             if anchor_rows is None:
-                return None
+                return unresolved_scope(question, scoped, anchor_problem) if scoped else None
             if needs_judgment:
                 approved, judgment = confirm(question, operations, bindings, s1_ledger)
                 steps.extend(judgment)
                 if not approved:
-                    return None
+                    return unresolved_scope(question, scoped, 'An additional requirement could not be verified within the scoped plan.') if scoped else None
             evidence, findings, citations, uncovered, trace = [], [], [], [], []
             for index, op in enumerate(operations):
                 records, problem = (anchor_rows, anchor_problem) if not index else observation(db, op, bindings)
                 if problem:
                     uncovered.append(f'{op.description} {problem}.')
                 if records is not None:
-                    evidence.append({'title':op.description, 'columns':list(op.columns), 'rows':[list(row) for row in records]})
+                    evidence.append(primary_findings.table(op.description, op.columns, records))
                     for row in records:
                         citations.extend(row[:2] if op in (REFERRAL, LAB) else row[:1])
                 findings.append(summarize(op, records, problem))
                 trace.append({'operation': op.name, 'component': 'native_sql', 'rows': len(records or ()),
                               'coverage': 'unresolved' if problem else 'checked', 'streams': list(op.streams)})
     except (ValueError, OverflowError, sqlite3.Error, store.RecipeError):
-        return None
+        return unresolved_scope(question, scoped, 'The available records could not be checked for this scope.') if scoped else None
     if operations[-1] in (HEADERS, LINES):
         findings.append('The claims window compares clinical and billing evidence. It does not establish a direct link.')
-    headline = ' '.join(findings)
-    calls = sum(step['paid_calls'] for step in steps)
-    usd = sum(step['usd'] for step in steps)
-    status = 'partial' if uncovered else 'answered'
-    tier = 'source_composition'
-    original_ids = list(dict.fromkeys(citations))
-    displayed = [{'operation':block['title'], 'record':row[0],
-                  'evidence':', '.join(f'{field}: {value}' for field, value in zip(block['columns'][1:],row[1:]))}
-                 for block in evidence for row in block['rows']]
-    answer = {'status':status, 'answer_type':'table', 'headline':headline,
-              'table':displayed,
-              'evidence_tables':evidence, 'show_evidence_with_answer':True, 'facts':{},
-              'sources':original_ids, 'missing':uncovered, 'limitations':[],
-              'grounding':['Read-only operations shared the exact patient, original records and availability cutoff.']}
-    return {'question':question, 'route':'tiered_core', 'answer':answer, 'results':[], 'workflow':[],
-            'new_paid_api_calls':calls,
-            'graph':{'interpretation':question, 'coverage':'partial' if uncovered else 'supported_observation',
-                     'unmet_requirements':uncovered, 'nodes':[{'id':row['operation'], **row} for row in trace]},
-            'planner_receipt':{'route':'tiered_core', 'version':VERSION, 'final_tier':tier, 'steps':steps,
-                               'new_paid_api_calls':calls, 'known_api_estimate_usd':usd, 'api_cost_known':True,
-                               'frontier_called':False, 'capabilities':trace, 'source_bindings':bindings,
-                               'validation':{'ok':not uncovered,'checks':[
-                                   {'name':row['operation'],'ok':row['coverage']=='checked'} for row in trace]}},
-            'planning_economics':{'new_api_estimate_usd':usd, 'known_api_estimate_usd':usd, 'total_cost_known':True},
-            'tiered_core':{'final_tier':tier, 'seconds':monotonic()-started, 'escalations':[]}}
+    result = primary_findings.deliver(question, None, 'source_composition', {}, None, ' '.join(findings), evidence,
+        'Read-only operations use the same patient and availability cutoff, retaining exact original record identifiers.',
+        unmet=uncovered)
+    result['answer']['sources'] = list(dict.fromkeys(citations))
+    result['planner_receipt'].update(capabilities=trace, source_bindings=bindings)
+    result['graph']['nodes'] = [{'id': row['operation'], **row} for row in trace]
+    ask_context.remember('source_composition', {'operations': trace, 'bindings': bindings})
+    return result

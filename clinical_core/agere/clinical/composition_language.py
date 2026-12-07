@@ -741,6 +741,7 @@ DRUG_SYNONYMS = {
     'ace inhibitor': ['ace_inhibitor'], 'acei': ['ace_inhibitor'], 'angiotensin-converting enzyme inhibitor': ['ace_inhibitor'],
     'angiotensin converting enzyme inhibitor': ['ace_inhibitor'], 'angiotensin receptor blocker': ['arb'],
     'angiotensin ii receptor blocker': ['arb'], 'loop diuretic': ['loop_diuretic'], 'loop diuretics': ['loop_diuretic'],
+    'iv loop treatment': ['loop_diuretic'], 'iv loop therapy': ['loop_diuretic'], 'loop diuresis': ['loop_diuretic'],
     'inhaled steroid': ['inhaled_corticosteroid'], 'ics': ['inhaled_corticosteroid'], 'inhaled corticosteroid': ['inhaled_corticosteroid'],
     'blood thinner': ['anticoagulant'], 'anticoagulant': ['anticoagulant'], 'ppi': ['proton_pump_inhibitor'],
     'proton pump inhibitor': ['proton_pump_inhibitor'], 'dpp-4 inhibitor': ['dpp4_inhibitor'], 'dpp4 inhibitor': ['dpp4_inhibitor'],

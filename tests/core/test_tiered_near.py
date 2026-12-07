@@ -40,6 +40,14 @@ class Near(unittest.TestCase):
         self.assertNotIn(4, [b['id'] for b in near.shortlist('How many deaths were there in 2029?', self.store)])  # a provisional shape is never offered
         self.assertEqual(near.shortlist('zzz qqq', self.store), [])
 
+    def test_only_a_single_word_in_common_does_not_call_the_model(self):
+        saved = Store([shape(5, 'How many distinct appointment IDs were kept at {practice} in {month}?', {})])
+        unrelated = 'At WH-PRACTICE-2, count scheduled appointments ever marked cancelled in September 2029.'
+        related = 'For March 2029, count kept appointment IDs at WH-PRACTICE-5.'
+        with mock.patch.object(methods, '_system_one', side_effect=AssertionError('irrelevant saved shape')):
+            self.assertEqual(near.propose(unrelated, saved)[2][-1]['outcome'], 'no_similar_saved_shape')
+        self.assertEqual([recipe['id'] for recipe in near.shortlist(related, saved)], [5])
+
     def test_slot_values_are_type_checked_and_text_must_come_from_the_question(self):
         q = 'In 2029, how many statin fills were there and for how many patients?'
         self.assertEqual(near.typed(SAVED[0], {'drug_class': 'statin', 'year': '2029'}, q), {'drug_class': 'statin', 'year': '2029'})
@@ -66,9 +74,22 @@ class Near(unittest.TestCase):
 
     def _propose(self, picks, reply='{"drug_class": "statin", "year": "2029"}'):
         picks = iter(picks)
-        with mock.patch.object(methods, '_system_one', lambda prompt, options, ledger: next(picks)), \
+        with mock.patch.object(methods, '_system_one', lambda prompt, options, ledger, **_: next(picks)), \
                 mock.patch.object(models, '_claude', lambda m, s, u: (reply, dict(STEP))):
             return near.propose('In 2029, how many statin fills were there and for how many patients?', self.store)
+
+    def test_reused_system_one_decision_is_not_a_paid_call(self):
+        from clinical_core.agere.clinical import system_one
+        from clinical_core.agere.tiered import app
+        data = {'label':'none','probabilities':{'none':1.0},'cache_hit':True,'cost_usd':0.0}
+        with mock.patch.object(system_one, 'choice', return_value=data):
+            _, _, steps = near.propose('In 2029, how many statin fills were there and for how many patients?', self.store)
+        self.assertTrue(steps[0]['providers'][0]['cache_hit'])
+        self.assertEqual(app._paid_steps(steps), 0)
+
+        with mock.patch.object(system_one, 'choice', return_value={**data,'cache_hit':False,'cost_usd':0.005}):
+            _, _, steps = near.propose('In 2029, how many statin fills were there and for how many patients?', self.store)
+        self.assertEqual(app._paid_steps(steps), 1)
 
     @needs_warehouse
 

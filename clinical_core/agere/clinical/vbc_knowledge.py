@@ -340,11 +340,13 @@ def compose(question, hits):
 
     def ref(e):
         nums = []
-        for c in e['citations'][:3]:
+        limit = 10 if e.get('learning', {}).get('review_status') == 'research_source_summary' else 3
+        for c in e['citations'][:limit]:
             if c['url'] not in cite:
                 cite[c['url']] = len(sources) + 1
                 sources.append({'n': cite[c['url']], 'url': c['url'], 'title': c['title'], 'publisher': c['publisher'],
-                                'date': c.get('date', ''), 'source_type': c['source_type'], 'entry': e['id']})
+                                'date': c.get('date', ''), 'source_type': c['source_type'], 'entry': e['id'],
+                                **({'role': c['role']} if 'role' in c else {})})
             nums.append(cite[c['url']])
         return '[' + ','.join(str(n) for n in nums) + ']'
 
@@ -396,16 +398,35 @@ def synthesize(question, hits, *, allow_live=False, ledger=None, out=None, model
 def execute(params, *, encoder=None, directory=None, allow_live=False, ledger=None, out=None, learning_path=None):
     """Retrieve and compose. Report: hits (entries with scores), composed answer, sources, retrieval method."""
     params = validate(params)
+    from ..tiered import knowledge
+    from .local_compiler import KNOWLEDGE_DATA, KNOWLEDGE_INTENT
+
+    question = params['query']
+    if params['topic'] == 'any' and re.search(KNOWLEDGE_INTENT, question.lower()) and not re.search(KNOWLEDGE_DATA, question.lower()):
+        clinical = knowledge.requested_guideline(question)[:params['top']]
+        if clinical:
+            sources = [source for entry in clinical for source in entry['sources']]
+            education = [source for entry in clinical for source in entry.get('educational_references', [])]
+            answer = '\n\n'.join(entry['summary'] + ' [' + ', '.join(source['citation'] for source in entry['sources']) + ']'
+                                 for entry in clinical)
+            if education:
+                answer += '\n\nFOAMed references: ' + '; '.join(item['title'] + ' (' + item['url'] + ')' for item in education)
+            return {'version': VERSION, 'query': question, 'retrieval': 'reviewed_clinical_guideline', 'answered': True,
+                    'answer': answer, 'sources': sources, 'new_paid_api_calls': 0, 'synthesis': None,
+                    'hits': [], 'clinical_references': clinical,
+                    'corpus': {'entries': len(clinical), 'versions': [entry['content_hash'] for entry in clinical]},
+                    'method': 'Reviewed guideline summary with source citation'}
     idx = index(encoder, directory)
     from . import healthcare_learning
     reviewed = healthcare_learning.catalog(directory)
+    public = healthcare_learning.public_research(question, reviewed)
     named = healthcare_learning.candidates(params['query'], reviewed)
     scope_notes = []
     if named:
         eligible = [e for e in named if healthcare_learning.applicability(e, params['query']) in ('exact', 'unspecified')]
         scope_notes = [{'id': e['id'], 'scope': e['learning']['scope'],
                         'applicability': healthcare_learning.applicability(e, params['query']),
-                        'limitations': e['learning']['limitations']} for e in named]
+                        'limitations': e['learning'].get('limitations', '')} for e in named]
         # Source scope precedes ranking: a highly similar historical entry must
         # never displace the applicable specification or hide a missing year.
         eligible_ids = {e['id'] for e in eligible}
@@ -419,13 +440,24 @@ def execute(params, *, encoder=None, directory=None, allow_live=False, ledger=No
         hits = [h for h in hits if not h['entry'].get('learning')]
     on_topic = bool(hits) and max(h['coverage'] for h in hits) >= MIN_COVERAGE
     found = [h for h in hits if h['score'] >= MIN_SCORE] if on_topic else []
+    if public:
+        ids = {e['id'] for e in public}
+        hits = [h for h in hits if h['entry']['id'] in ids]
+        # Scope, explicit public intent and a reviewed name establish the match.
+        # The lexical score ranks competing entries; it cannot reject a unique reference.
+        if len(hits) == 1:
+            on_topic, found, method = True, hits, 'reviewed_public_reference'
+        else:
+            found = [h for h in found if h['entry']['id'] in ids]
     text, sources = compose(params['query'], found)
     unresolved = any(s['applicability'] in ('mismatch', 'ambiguous') for s in scope_notes)
     if unresolved:
         text = 'The requested year or version is ambiguous or not covered by the reviewed source. Specify the model performance year, Star Ratings year and measurement year, or reference version.'
         found, sources = [], []
     elif found and scope_notes:
-        text += '\n\n' + ' '.join(dict.fromkeys(s['limitations'] for s in scope_notes))
+        limitations = ' '.join(dict.fromkeys(s['limitations'] for s in scope_notes if s['limitations']))
+        if limitations:
+            text += '\n\n' + limitations
         if any(s['applicability'] == 'unspecified' for s in scope_notes):
             text += '\n\nNo applicable year was supplied. The cited edition is background only; specify the year before applying these rules.'
     learned = healthcare_learning.context(learning_path, params['query']) if learning_path else []
@@ -434,8 +466,19 @@ def execute(params, *, encoder=None, directory=None, allow_live=False, ledger=No
         unresolved = True
         text = 'A previously checked source is no longer available in the reviewed catalog. This question needs source revalidation.'
         found, sources = [], []
-    if learned and found:
-        text += '\n\nSource-checked corrections reused: ' + '; '.join(reviewed[r['entry_id']]['learning']['fields'][r['field']]['label'] + ' = ' + json.dumps(r['value'], ensure_ascii=False) for r in learned) + '.'
+    shown = {h['entry']['id'] for h in found}
+    reused = {}
+    corrections = []
+    for row in learned:
+        entry_id, field = row['entry_id'], row['field']
+        if entry_id not in shown:
+            continue
+        reused.setdefault(entry_id, {}).setdefault(field, row['value'])
+        if row.get('origin') != 'research_catalog':
+            spec = reviewed[entry_id]['learning']['fields'][field]
+            corrections.append(spec['label'] + ' = ' + json.dumps(row['value'], ensure_ascii=False))
+    if corrections:
+        text += '\n\nSource-checked corrections reused: ' + '; '.join(corrections) + '.'
     if feedback and found:
         text += '\n\nReported feedback prompted a source recheck. The explanation in that feedback remains unverified.'
     report = {'version': VERSION, 'query': params['query'], 'retrieval': method, 'answered': bool(found),
@@ -445,9 +488,10 @@ def execute(params, *, encoder=None, directory=None, allow_live=False, ledger=No
               'answer': text, 'sources': sources, 'new_paid_api_calls': 0, 'synthesis': None,
               'hits': [{'id': h['entry']['id'], 'topic': h['entry']['topic'], 'title': h['entry'].get('title', h['entry']['id']),
                         'score': h['score'], 'bm25': h['bm25'], 'dense': h['dense'], 'summary': h['entry']['summary'],
-                        'facts': h['entry']['facts'], 'citations': h['entry']['citations'], 'confidence': h['entry']['confidence'],
+                        'facts': {**h['entry']['facts'], **reused.get(h['entry']['id'], {})},
+                        'citations': h['entry']['citations'], 'confidence': h['entry']['confidence'],
                         'last_verified': h['entry']['last_verified'], 'contradictions': h['entry'].get('contradictions') or [],
-                        'coverage': h['coverage'], 'relevant': not unresolved and on_topic and h['score'] >= MIN_SCORE} for h in hits],
+                       'coverage': h['coverage'], 'relevant': not unresolved and on_topic and h in found} for h in hits],
               'method': ('Retrieved cited knowledge entries (' + method + ') and composed the answer extractively from their '
                          'summaries; no model wrote the text.')}
     if found and not scope_notes:

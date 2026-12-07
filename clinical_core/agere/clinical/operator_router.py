@@ -249,8 +249,8 @@ def route(question, as_of, ledger, out, validate, encoder=None, ask=None):
     start = time.perf_counter()
     asking = (lambda **kw: ask(question, as_of, **kw)) if ask is not None else \
         (lambda **kw: _ask(question, as_of, ledger, out, **kw))
-    from . import learned_router
-    learned, learned_info = learned_router.decide(question, encoder) if encoder is not None else (None, None)
+    from . import routing_proposals
+    learned, learned_info = routing_proposals.decide(question, encoder) if encoder is not None else (None, None)
     info = {'router': VERSION, 'calls': []}
     if learned_info: info['learned_router'] = learned_info
     picked = {'name': learned, 'input': {}} if learned is not None else None

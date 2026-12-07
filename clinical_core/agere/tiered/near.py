@@ -19,7 +19,7 @@ import re
 import time
 from collections import Counter
 
-from . import bottles as bottle_store, models
+from . import bottles as bottle_store, knowledge, models
 
 K = 5
 FALLBACK = os.environ.get('AGERE_TIERED_NEAR_FALLBACK', 'off') == 'on'   # off: raised recovery 42->51 of 59 but one of three wrong-match flags in 112 came through it (2026-11-15)   # try the most similar saved shape when the first pick says none
@@ -46,8 +46,11 @@ def _words(text):
 def _index(bottles):
     """Word weights over the promoted saved shapes (code only; rebuilt when the store changes)."""
     blocked = bottles.near_blocked() if hasattr(bottles, 'near_blocked') else set()   # applied to questions they do not fit, twice or more
-    saved = [b for b in bottles.full() if b['status'] == 'promoted' and b['id'] not in blocked]
-    key = (str(bottles.path), len(saved), max((b['id'] for b in saved), default=0), len(blocked))
+    saved = [b for b in bottles.full() if b['status'] == 'promoted' and b['id'] not in blocked
+             and not b.get('provenance',{}).get('native_source')
+             and not b.get('provenance',{}).get('native_workflow_source')
+             and not any('fixed' in param for param in b['params'].values())]
+    key = (str(bottles.path), tuple((b['id'], b.get('review_key')) for b in saved))
     if _INDEX.get('key') == key: return _INDEX
     docs = {b['id']: Counter(_words(b['template'])) for b in saved}
     df = Counter(w for c in docs.values() for w in c)
@@ -65,8 +68,15 @@ def shortlist(question, bottles, k=K):
     ix = _index(bottles)
     q = {w: (1 + math.log(tf)) * ix['idf'].get(w, 0.0) for w, tf in Counter(_words(question)).items()}
     norm = math.sqrt(sum(x * x for x in q.values())) or 1.0
-    score = {bid: sum(x * v.get(w, 0.0) for w, x in q.items()) / (norm * vn) for bid, (v, vn) in ix['vectors'].items()}
-    ranked = sorted((bid for bid in score if score[bid] > 0), key=lambda bid: (-score[bid], bid))[:k]
+    score = {}
+    clinical = knowledge.dependencies(question)
+    for bottle_id, (terms, length) in ix['vectors'].items():
+        if ix['saved'][bottle_id].get('provenance', {}).get('clinical_dependencies', {}) != clinical:
+            continue
+        shared = q.keys() & terms.keys()
+        if len(shared) >= 2:
+            score[bottle_id] = sum(q[word] * terms[word] for word in shared) / (norm * length)
+    ranked = sorted(score, key=lambda bid: (-score[bid], bid))[:k]
     return [ix['saved'][bid] for bid in ranked]
 
 
@@ -125,13 +135,21 @@ def propose(question, bottles, s1_ledger=None):
     def stop(outcome, **extra):
         steps.append({'tier': 'near', 'outcome': outcome, 'tokens': 0, 'usd': 0.0, 'seconds': round(time.monotonic() - started, 2), **extra})
         return None, None, steps
+    def judge(prompt, options):
+        providers = []
+        label, probability, usd = methods._system_one(prompt, options, s1_ledger, usage=providers)
+        paid_calls = sum(not provider['cache_hit'] and provider['status'] != 'prepared' for provider in providers)
+        return label, probability, {'tier': 'near', 'model': 'system_one', 'tokens': 0, 'usd': usd,
+                                    'providers': providers, 'paid_calls': paid_calls}
+
     found = shortlist(question, bottles)
     if not found: return stop('no_similar_saved_shape')
     options = {str(b['id']): b['template'] for b in found}
     options['none'] = NONE
-    label, p, usd = methods._system_one('New question: ' + question + '\nWhich saved question asks exactly the same thing, with only the values in braces different?', options, s1_ledger)
-    steps.append({'tier': 'near', 'model': 'system_one', 'outcome': 'picked' if label and label != 'none' else 'none_picked', 'label': label, 'confidence': round(p, 4),
-                  'tokens': 0, 'usd': usd, 'shortlist': [b['id'] for b in found]})
+    label, p, step = judge('New question: ' + question +
+                           '\nWhich saved question asks exactly the same thing, with only the values in braces different?', options)
+    steps.append({**step, 'outcome': 'picked' if label and label != 'none' else 'none_picked',
+                  'label': label, 'confidence': round(p, 4), 'shortlist': [b['id'] for b in found]})
     # With many similar saved shapes the first pick says "none" too often (8 of 38 rewordings whose shape was in the shortlist,
     # measured 2026-11-14). The most similar shape then goes forward anyway: the small model can still say it does not fit and
     # the exact-fit check still has to pass, so the pick is a shortcut, not the guard.
@@ -155,8 +173,9 @@ def propose(question, bottles, s1_ledger=None):
     if missing: return stop('question_names_something_the_saved_query_does_not_read', bottle_id=bottle['id'], names=missing)
     filled = bottle['template']
     for name, value in params.items(): filled = filled.replace('{' + name + '}', str(value))
-    label, p, usd = methods._system_one('New question: ' + question + '\nSaved question with its values: ' + filled + '\nIs the saved question exactly what the new question asks?', FIT, s1_ledger)
-    steps.append({'tier': 'near', 'model': 'system_one', 'check': 'exact_fit', 'outcome': 'fits' if label == 'exact' else 'not_exact_fit', 'label': label,
-                  'confidence': round(p, 4), 'tokens': 0, 'usd': usd, 'bottle_id': bottle['id'], 'read_as': filled})
+    label, p, step = judge('New question: ' + question + '\nSaved question with its values: ' + filled +
+                           '\nIs the saved question exactly what the new question asks?', FIT)
+    steps.append({**step, 'check': 'exact_fit', 'outcome': 'fits' if label == 'exact' else 'not_exact_fit',
+                  'label': label, 'confidence': round(p, 4), 'bottle_id': bottle['id'], 'read_as': filled})
     if label != 'exact': return stop('saved_shape_is_not_an_exact_fit', bottle_id=bottle['id'])
     return bottle, params, steps

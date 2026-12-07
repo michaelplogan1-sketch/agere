@@ -184,6 +184,8 @@ class BudgetLedger:
                 'new_estimated_api_usd':sum(x['estimated_usd'] for x in estimates if x),'unpriced_successes':sum(x is None for x in estimates),
                 'calls':dict(self.db.execute('SELECT status,COUNT(*) FROM calls GROUP BY status'))}
     def reserve(self,key,provider,model,reservation=.5):
+        from .clinical.cost_telemetry import tag
+
         if type(reservation) not in (int,float) or not math.isfinite(reservation) or reservation<0:
             raise ValueError('Finite nonnegative accounting reservation required')
         ledger_event(self,'reservation_requested',key,provider=provider,model=model)
@@ -195,10 +197,11 @@ class BudgetLedger:
                 self.db.execute('DELETE FROM calls WHERE id=?',(key,));row=None
                 ledger_event(self,'abandoned_reservation_replaced',key,provider=provider,model=model)
             if row:
+                if row[0]=='validated':
+                    tag(self,key,reused=True,commit=False)
                 self.db.commit()
                 if row[0]=='validated':
                     ledger_event(self,'cache_reused',key,provider=provider,model=model)
-                    from .clinical.cost_telemetry import tag;tag(self,key,reused=True)  # per-question attribution
                     return json.loads(row[1])
                 ledger_event(self,'retry_blocked',key,provider=provider,model=model,status=row[0])
                 raise ValueError('Prior request pending/failed; explicit new attempt required, no silent paid retry')
@@ -211,9 +214,9 @@ class BudgetLedger:
                 current=self.db.execute('SELECT COALESCE(SUM(reserved),0) FROM calls').fetchone()[0]
                 if self.cap-imports-current<reservation:raise ValueError('Shared authorization exhausted')
             self.db.execute('INSERT INTO calls VALUES (?,?,?,?,?,?,?,?)',(key,provider,model,reservation,'pending',None,None,0))
+            tag(self,key,commit=False)
             self.db.commit()
             ledger_event(self,'reserved',key,provider=provider,model=model,status='pending')
-            from .clinical.cost_telemetry import tag;tag(self,key)  # per-question attribution (cost_telemetry)
             return None
         except Exception:self.db.rollback();raise
     def abandon_pending(self):

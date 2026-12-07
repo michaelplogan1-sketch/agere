@@ -183,6 +183,9 @@ def _ingest_file(land, mods, path, raw_dir, stats, changed=None, force=False, be
         if changed is not None:
             changed.append({'relpath': ctx['relpath'], 'tables': {}, 'replaced': False, 'rows': 0, 'error': 'no parser'})
         return
+    if mod.__name__.endswith('.fhir') and not ctx['instance']:
+        # A single-delivery bundle need not have the bulk feed's instance directory.
+        ctx['instance'] = ctx['feed'] or 'fhir'
     replaced = land.seen(ctx['relpath'])
     replaced_tables = []
     if replaced:

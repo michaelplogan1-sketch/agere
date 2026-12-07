@@ -16,6 +16,7 @@ import uuid
 
 ROOT = Path(__file__).resolve().parents[2]
 VERSION = 'agere-local-checkpoint/1'
+PROMOTION_SUITE_ASSET = 'eval/tiered/questions.json'
 LOCK = '.agere-release.lock'
 INTERNAL_LINKS = ('annotation-link.json', 'clinical-state-link.json', 'longitudinal-link.json')
 READ_POSTS = frozenset('/api/stack/' + name for name in (
@@ -136,6 +137,9 @@ def code_identity():
     # hosted inference are disabled. Archive code only, never training data.
     files += [ROOT / name for name in ('tools/training/datasets.py',
               'tools/certify_gates.py', 'tools/normalization/jev_check.py')]
+    suite = ROOT / PROMOTION_SUITE_ASSET
+    if suite.is_file():
+        files.append(suite)
     files += list(ROOT.glob('requirements*.txt'))
     return {str(p.relative_to(ROOT)): sha(p) for p in sorted(files)}
 

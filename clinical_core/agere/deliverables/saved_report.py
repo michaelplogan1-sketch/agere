@@ -37,8 +37,8 @@ def sections(answer):
 def create(path, request, *, context_url=None):
     if set(request)-{'context_id','template','request','retained_inspection'} or not {'context_id','template','request'}<=set(request):
         raise ValueError('An exact saved answer, report layout and request are required')
-    if request['template'] not in ('command', 'brief', 'explore'):
-        raise ValueError('Choose command, brief or explore layout')
+    if request['template'] not in ('command', 'brief', 'explore', 'sepsis'):
+        raise ValueError('Choose command, brief, explore or a sepsis investigation layout')
     if not isinstance(request['request'], str) or not 1 <= len(request['request']) <= 4000:
         raise ValueError('A report request up to 4000 characters is required')
     retained=request.get('retained_inspection',False)
@@ -55,6 +55,9 @@ def create(path, request, *, context_url=None):
     import tempfile
     from urllib.parse import urlencode
     answer = context['answer']
+    sepsis = request['template'] == 'sepsis'
+    if sepsis and (answer.get('sepsis_review') or {}).get('schema') != 'agere-sepsis-readmissions/1':
+        raise ValueError('A saved sepsis readmission investigation is required.')
     records = [row for part in sections(answer) for row in part.get('table') or []]
     evidence = projection(context)
     review_work = A.work(path, context)
@@ -84,7 +87,8 @@ def create(path, request, *, context_url=None):
                data_fp=fingerprint(evidence), source=reference['native_context_reference']['url'])
     validator = A.bundle_validator(path, bundle)
     title = {'brief': 'Evidence review brief', 'command': 'Evidence and next steps',
-             'explore': 'Explore the saved evidence'}[request['template']]
+             'explore': 'Explore the saved evidence',
+             'sepsis': 'Sepsis readmissions · Executive brief and command center'}[request['template']]
     status = answer.get('status') or 'Not recorded'
     payload = {'context_id': context['id'], 'question': context['question'], 'source': context['source'],
                'answer': answer, 'patient_ids': context['patient_ids'], 'workflow': context.get('workflow') or [],
@@ -92,12 +96,19 @@ def create(path, request, *, context_url=None):
     renderers = {name: Path(__file__).with_name(name).read_text() for name in
                  ('saved_report.py', 'patient_dashboard.py', 'patient_evidence.py', 'patient_report_pdf.py')}
     renderers['application_shell.py'] = (Path(__file__).parent.parent/'application_shell.py').read_text()
-    renderers['wollstonecraft_palette'] = (Path(__file__).parent.parent/'assets/answer_presentation.css').read_text()
+    shell_assets = Path(__file__).parent.parent / 'assets'
+    for name in ('workspace_palette.css', 'application_shell.css', 'application_shell.js'):
+        renderers[name] = (shell_assets / name).read_text()
+    if sepsis:
+        from ..tiered.sepsis_readmission import render_command_center
+        body = render_command_center(answer['sepsis_review'])
+        renderers['sepsis_command_center'] = hashlib.sha256(body.encode()).hexdigest()
     key = 'DLV-' + fingerprint([VERSION, renderers, context['id'], request, payload, context_url])[:12].upper()
     # Export intent belongs to this request, not a prior question or report.
     want_pdf = bool(re.search(r'\bpdf\b', request['request'], re.I))
     pdf_url = '/api/stack/action-deliverable?' + urlencode({'context': context['id'], 'id': key, 'format': 'pdf'}) if want_pdf else None
-    body = dashboard(context, title=title, pdf_url=pdf_url, evidence=evidence, layout=request['template'])
+    if not sepsis:
+        body = dashboard(context, title=title, pdf_url=pdf_url, evidence=evidence, layout=request['template'])
     pdf_bytes = None
     pdf_receipt = None
     if want_pdf:
@@ -109,7 +120,7 @@ def create(path, request, *, context_url=None):
             pdf_receipt.pop('output', None)
     formats = {'html': {'filename': 'artifact.html', 'mime': 'text/html; charset=utf-8',
                         'sha256': hashlib.sha256(body.encode()).hexdigest()}}
-    downloads = exports(context, title=title, evidence=evidence, layout=request['template'])
+    downloads = exports(context, title=title, evidence=evidence, layout='command' if sepsis else request['template'])
     for name, data in downloads.items():
         formats[name] = {'filename':'artifact.'+name,
                          'mime':'application/json; charset=utf-8' if name=='json' else 'text/csv; charset=utf-8',

@@ -22,6 +22,7 @@ import socket
 import zipfile
 from urllib.parse import parse_qsl, urlsplit
 
+from ..ingest.archive import safe_unzip as extract_archive
 from . import pages
 
 COOKIE = 'agere_session'
@@ -72,38 +73,7 @@ def check_source(source, uploads_root):
 
 
 def safe_unzip(zip_path, dest):
-    """Extract a zip without path traversal, absolute paths, links or decompression bombs. -> (files, bytes)."""
-    dest = Path(dest).resolve()
-    dest.mkdir(parents=True, exist_ok=True)
-    total = count = 0
-    with zipfile.ZipFile(zip_path) as z:
-        for info in z.infolist():
-            name = info.filename
-            if info.is_dir():
-                continue
-            if name.startswith(('/', '\\')) or '..' in Path(name).parts or ':' in Path(name).parts[0]:
-                raise ValueError(f'unsafe path in archive: {name[:120]}')
-            if (info.external_attr >> 16) & 0o170000 == 0o120000:
-                raise ValueError(f'links are not allowed in archives: {name[:120]}')
-            count += 1
-            total += info.file_size
-            if count > UNZIP_MAX_FILES or total > UNZIP_MAX:
-                raise ValueError('archive expands beyond the allowed size or file count')
-            target = (dest / name).resolve()
-            if dest not in target.parents:
-                raise ValueError(f'unsafe path in archive: {name[:120]}')
-            target.parent.mkdir(parents=True, exist_ok=True)
-            with z.open(info) as src, open(target, 'wb') as out:
-                written = 0
-                while True:
-                    chunk = src.read(1 << 20)
-                    if not chunk:
-                        break
-                    written += len(chunk)
-                    if written > info.file_size + 1024:
-                        raise ValueError('archive member larger than declared')
-                    out.write(chunk)
-    return count, total
+    return extract_archive(zip_path, dest, max_bytes=UNZIP_MAX, max_files=UNZIP_MAX_FILES)
 
 
 def _get(obj, *names):
@@ -265,7 +235,9 @@ def make_handler(ctx):
                         return self.send(303, b'', mime='text/plain', location='/login')
                     from . import ask
                     if path == '/' and ask.available():
-                        return self.send(303, b'', mime='text/plain', location='/ask')
+                        from ..onboarding.workspace import list_workspaces
+                        if not list_workspaces(ctx.tenant_root(self.org_slug(p))):
+                            return self.send(303, b'', mime='text/plain', location='/ask')
                     if path == '/ask':
                         return self.send(200, ask.page(), mime='text/html')
                     page = {'/': pages.app, '/app': pages.app, '/admin': pages.admin, '/account': pages.account}[path]()

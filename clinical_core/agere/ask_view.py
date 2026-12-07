@@ -871,6 +871,7 @@ function visual0(a){if(!a||a.answer_type==='unsupported')return '';const o=a.ove
 /* ---------- answer card ---------- */
 function suggestions(a){if(!a)return [];if(Array.isArray(a.next_questions)&&a.next_questions.length)return a.next_questions.slice(0,4);if(a.answer_type==='count')return ['list them','by practice','by payer'];if(a.answer_type==='patient_set')return ['how many','by practice'];
  if(a.answer_type==='value')return ['by practice','by payer'];return []}
+function sourceTables(a){let h='';for(const t of a.evidence_tables||[]){h+='<section class="sec"><h3>'+esc(t.title)+'</h3>'+ (t.rows.length?tableHTML(t.rows.map(r=>Object.fromEntries(t.columns.map((k,i)=>[k,r[i]]))),{cols:t.columns}):'<p>No matching source rows.</p>')+'</section>'}return h}
 function details(a){let h='';
  if(a.computed&&String(a.headline||'').indexOf('Computed as')<0)h+='<div class="sec"><b>Computed as:</b> '+esc(a.computed)+'</div>';
  if(a.concepts&&a.concepts.length)h+='<details><summary>Definitions ('+a.concepts.length+')</summary><ul>'+a.concepts.map(c=>'<li><b>'+esc(c.label||c.concept||'')+'</b>'+(c.concept&&c.label?' <span class="muted">('+esc(c.concept)+')</span>':'')+
@@ -880,7 +881,7 @@ function details(a){let h='';
  if(a.benchmark&&a.benchmark.length)h+='<div class="sec"><b>Benchmark reference:</b><ul style="margin:4px 0">'+a.benchmark.map(x=>'<li>'+esc(x.label)+' — '+esc(x.display)+((x.sources&&x.sources[0])?' <a target="_blank" rel="noopener noreferrer" href="'+esc(x.sources[0].url)+'">source</a>':'')+'</li>').join('')+
   '</ul><span class="hint">Reference only; the computed answer is unchanged. Populations and definitions differ.</span></div>';
  if(a.method)h+='<details><summary>Method</summary><pre>'+esc(a.method)+'</pre></details>';
- const lim=(a.limitations||[]).concat(((a.overall||{}).limitations)||[]);if(lim.length)h+='<details><summary>Limits ('+lim.length+')</summary><ul>'+lim.map(x=>'<li>'+esc(x)+'</li>').join('')+'</ul></details>';
+ if(!a.show_evidence_with_answer)h+=sourceTables(a); const lim=(a.limitations||[]).concat(((a.overall||{}).limitations)||[]);if(lim.length)h+='<details><summary>Limits ('+lim.length+')</summary><ul>'+lim.map(x=>'<li>'+esc(x)+'</li>').join('')+'</ul></details>';
  if(a.query)h+='<details><summary>Query</summary><pre>'+esc(a.query)+'</pre></details>';
  return h}
 function executionInfo(d){d=d||{};const pr=d.planner_receipt||{},econ=d.planning_economics||{},tg=d.together||{},analyst=tg.analyst||{},hybrid=tg.hybrid||{};
@@ -923,29 +924,36 @@ function warnBox(a){const w=(a.warnings||[]),m=(a.missing||[]);let h='';
 function readingsBox(a,q){const r=a.readings||[];if(r.length<2||typeof r[0]==='string')return '';const show=v=>typeof v==='number'?fmt(v):v&&v.patients!=null?fmt(v.patients)+' patients':v&&v.rows?v.rows.length+' rows':esc(JSON.stringify(v));let h='<div class="sec" data-readings><h3>Two defensible readings</h3>'+(a.clarifying_question?'<p class="hint">'+esc(a.clarifying_question)+'</p>':'')+'<div class="readings">';r.forEach((x,i)=>{h+='<div class="reading'+(x.default?' default':'')+'"><div class="muted">'+(x.default?'Shown (default)':'Alternative')+'</div>'+'<div class="val">'+show(x.result)+'</div><p>'+esc(x.definition||'')+'</p>'+(x.query?'<details><summary>Query</summary><pre>'+esc(x.query)+'</pre></details>':'')+(q&&x.definition?'<button type="button" class="btn small" data-ask="'+esc(q+' (definition: '+x.definition+')')+'">Use this reading</button>':'')+'</div>'});return h+'</div></div>'}
 function actionLink(c,blocked=false){if(!c||!/^ANS-[0-9a-f]{24}$/.test(c.id||''))return '';return '<section class="next-step"><div><h3>'+esc(blocked?'Review this saved answer':'Choose your next step')+'</h3><p>'+esc(blocked?'This answer is unavailable for follow-ups. Inspect the saved evidence or start a new question.':'Ask a follow-up below, or open the workspace to prepare a report or synthetic review work.')+'</p></div><a class="btn primary" href="/action-center?context='+encodeURIComponent(c.id)+'">Open action workspace ↗</a></section>'}
 function clarificationCard(c){if(!c)return '';const pending=c.status==='pending',tid='intent-'+c.id;
- const message={complete:'Your response was saved. The continued analysis appears below.',running:'Your response was saved and the analysis is continuing.',failed:'The continuation stopped. Completed work and the failed attempt are saved. Start a new analysis to try again.',pending:'Completed work is saved. Choose what you mean to continue the affected analysis.'}[c.status]||'This clarification is unavailable.';
+ const message={complete:'Your response was saved. The continued analysis appears below.',running:'Your response was saved and the analysis is continuing.',failed:'The continuation stopped. Completed work and the failed attempt are saved. Start a new analysis to try again.',pending:c.options_only?'Completed work is saved. Choose how to continue.':'Completed work is saved. Choose what you mean to continue the affected analysis.'}[c.status]||'This clarification is unavailable.';
  return '<section class="sec clarification-card" data-clarification="'+esc(c.id)+'"><h3>'+esc(c.question)+'</h3><p>'+esc(c.reason)+'</p><p class="hint" role="status">'+esc(message)+'</p>'+
- (!pending?'':(c.options||[]).map(o=>'<p><button type="button" class="btn" data-clarification-option="'+esc(o.id)+'">'+esc(o.label)+'</button> <span class="hint">'+esc(o.meaning)+'</span></p>').join('')+'<label for="'+esc(tid)+'">Or describe what you mean</label><textarea id="'+esc(tid)+'"></textarea><button type="button" class="btn primary" data-clarification-text="1">Continue this analysis</button>')+'</section>'}
+ (!pending?'':(c.options||[]).map(o=>'<p><button type="button" class="btn" data-clarification-option="'+esc(o.id)+'">'+esc(o.label)+'</button> <span class="hint">'+esc(o.meaning)+'</span></p>').join('')+(c.options_only?'':'<label for="'+esc(tid)+'">Or describe what you mean</label><textarea id="'+esc(tid)+'"></textarea><button type="button" class="btn primary" data-clarification-text="1">Continue this analysis</button>'))+'</section>'}
 function requestPlan(d){const c=d.request_contract||(d.planner_receipt||{}).request_contract;if(!c)return '';
  const r=c.request||{},seen=new Set(),items=(c.bindings||[]).filter(b=>{const k=b.kind+':'+b.quote;if(seen.has(k)||b.path==='where'&&b.quote===c.original_question)return false;seen.add(k);return true});
  const interpretation=((d.planner_receipt||{}).interpretation||{});
  const review=interpretation.review==='fully_consumed_grammar'?'Fully parsed request':interpretation.review==='checked_hosted_interpretation'?'Model interpretation checked against the schema and compiled query':'Candidate interpretation · review required';
  return '<details class="sec" open><summary><strong>How I interpreted your question</strong></summary><p class="hint">'+esc(review)+(c.population?' · limited to '+c.population.length+' saved patients':'')+'</p><ul>'+items.map(b=>'<li>'+esc(b.quote)+' <span class="hint">— '+esc(b.disposition==='unresolved'?'unresolved':b.kind)+'</span></li>').join('')+'</ul><details><summary>Inspect computation</summary><pre style="white-space:pre-wrap;overflow-wrap:anywhere">'+esc(c.query||JSON.stringify(c.graph||c.native_reference||{},null,2))+'</pre><p class="hint">Request '+esc(typeof c.id==='string'?c.id.slice(0,12):'Not recorded')+' · source '+esc((c.source_identity||{}).source_digest||'')+'</p></details></details>'}
+function toolPath(data){const path=data.execution_path||[];return path.length?'<details class="sec"><summary>How Agere answered</summary><ol>'+path.map(s=>'<li>'+esc(s)+'</li>').join('')+'</ol></details>':''}
 function renderTurn(i){const t=state.turns[i];const box=$('#answer');state.active=i;renderThread();paintTranscript(i);if(!t){box.innerHTML='';setResultMode(false);return}
  setResultMode(true);syncScope(t);
  if(t.pending){box.innerHTML='<div class="q">'+esc(t.question)+'</div>'+workingHTML(t);paintWork(t);return}
  if(t.error){box.innerHTML=requestProblem(t);return}
  if(!t.data){box.innerHTML='<div class="q">'+esc(t.question)+'</div>'+resolvedLine(t)+'<h2 class="headline">'+esc(t.summary||'Saved result')+'</h2>'+actionLink(t.action_context)+'<div class="tools">'+(t.action_context?'<a class="btn primary" href="/ask?context='+encodeURIComponent(t.action_context.id)+'">Open full analysis ↗</a>':'')+'<button type="button" class="btn small" data-ask-standalone="'+esc(t.resolved||t.question)+'">Ask again</button></div>';return}
- if(t.data.clarification){box.innerHTML='<div class="q">'+esc(t.data.clarification.original_question||t.question)+'</div>'+clarificationCard(t.data.clarification)+'<div data-recorded-work>'+recordedWork(t)+'</div>';return}
+ if(t.data.clarification){const c=t.data.clarification,a=t.data.answer||{},ref=c.retained_answer;
+  state.csv={};const saved=ref&&/^ANS-[0-9a-f]{24}$/.test(ref.id||'')?'<section class="sec"><h3>Warehouse results so far</h3><p>'+esc(a.headline||'Completed evidence is saved.')+'</p>'+
+   (Array.isArray(a.table)?tableHTML(a.table,{name:'saved-warehouse-results'}):'')+'<a class="btn small" href="/ask?context='+encodeURIComponent(ref.id)+'">Open saved results ↗</a></section>':'';
+  box.innerHTML='<div class="q">'+esc(c.original_question||t.question)+'</div>'+clarificationCard(c)+saved+toolPath(t.data)+'<div data-recorded-work>'+recordedWork(t)+'</div>';return}
  const a=t.data.answer||{},ds=decisionState(t);state.csv={};const x=executionInfo(t.data),status=ds.blocked?'Historical result':ds.interrupted?'Review paused':a.verification==='unverified'?'Needs review':{answered:'Analysis saved',partial:'Partial answer',not_understood:'Needs clarification',unsupported:'Not supported',low_confidence:'Needs review'}[a.status]||label(a.status||'Unknown status');
+ const followup=t.savedConversationUnavailable||t.archiveBlocked?'':'<button class="wc-control wc-primary" type="button" data-focus-composer>Ask a follow-up</button>';
+ const work=activeContext?'<a class="wc-control" href="/action-center?context='+encodeURIComponent(activeContext.id)+'">Review &amp; work ↗</a>':'';
+ const answerTools='<div class="wc-answer-tools">'+followup+'<button class="wc-control" type="button" data-open-answer-tab="method">View evidence</button>'+work+'</div>';
  let h='<div class="answer-topline"><span class="eyebrow">'+(t.archive?'SAVED ANSWER':'YOUR ANSWER')+'</span><button class="text-button" data-edit-question="'+esc(t.question)+'">Edit request ↗</button></div><details class="answer-request"><summary>'+esc(t.question)+'</summary><p>'+esc(t.question)+'</p>'+resolvedLine(t)+'</details>'+
  (ds.blocked||ds.interrupted||a.status!=='answered'?'<div class="brief-status-row"><span class="badge partial">'+esc(status)+'</span></div>':'')+
- (t.archiveNotice?'<div class="archive-message" role="note"><span>'+esc(t.archiveNotice)+'</span></div>':'')+decisionHero(t)+answerProvenance(t)+(a.status==='clarify'?warnBox(a):'');
+ (t.archiveNotice?'<div class="archive-message" role="note"><span>'+esc(t.archiveNotice)+'</span></div>':'')+decisionHero(t)+answerTools+answerProvenance(t)+(a.status==='clarify'||(a.readings||[]).length>1?warnBox(a)+readingsBox(a,t.archiveBlocked?'':t.resolved||t.question):'');
  h+='<div class="answer-tabs" role="tablist" aria-label="Answer views">'+['overview','data','method'].map((n,j)=>'<button type="button" id="tab-'+n+'" role="tab" aria-controls="result-'+n+'" aria-selected="'+(j===0)+'" tabindex="'+(j===0?0:-1)+'" data-answer-tab="'+n+'">'+({overview:'Summary',data:ds.patient?'Patients & data':'Data',method:'Evidence'}[n])+'</button>').join('')+'</div><section class="answer-panel" id="result-overview" data-answer-panel="overview" role="tabpanel" aria-labelledby="tab-overview">';
- h+=answerSnapshot(a)+requestedOutputs(t)+(a.answer_type==='composite'?'':answerSummary(a,{noMetric:true}))+(ds.patient?patientOverview(a):'')+resultLimitations(a);
+ h+=toolPath(t.data)+answerSnapshot(a)+requestedOutputs(t)+(a.answer_type==='composite'?'':answerSummary(a,{noMetric:true}))+(ds.patient?patientOverview(a):'')+(a.show_evidence_with_answer?sourceTables(a):'')+resultLimitations(a);
  // Legacy visual functions derive figures in the browser. Keep source-returned
  // values in the data view until the stack supplies a presentation-ready chart.
- h+='</section><section class="answer-panel" id="result-data-panel" data-answer-panel="data" role="tabpanel" aria-labelledby="tab-data" hidden><div class="data-view-heading"><div><h3>'+esc(ds.patient?'Patients in this result':'Returned data')+'</h3></div><div id="result-downloads"></div></div><div class="result-search"><label class="sr" for="result-search">Search returned rows</label><input id="result-search" type="search" placeholder="Search returned rows"><span id="result-count" class="result-status" role="status"></span><label class="column-toggle"><input type="checkbox" id="result-all-columns"> Show all columns</label></div><div id="result-data"></div></section><section class="answer-panel" id="result-method" data-answer-panel="method" role="tabpanel" aria-labelledby="tab-method" hidden>'+verificationProgressHTML(t.data.verification_progress)+sourceDetails(a)+requestPlan(t.data)+executionDetails(t.data)+(x.scope?'<p class="hint" data-cost-scope>'+esc(x.scope)+'</p>':'')+details(a)+decisionActions(t)+'</section>';
+ h+='</section><section class="answer-panel" id="result-data-panel" data-answer-panel="data" role="tabpanel" aria-labelledby="tab-data" hidden><div class="data-view-heading"><div><h3>'+esc(ds.patient?'Patients in this result':'Returned data')+'</h3></div><div id="result-downloads"></div></div><div class="result-search"><label class="sr" for="result-search">Search returned rows</label><input id="result-search" type="search" placeholder="Search returned rows"><span id="result-count" class="result-status" role="status"></span><label class="column-toggle"><input type="checkbox" id="result-all-columns"> Show all columns</label></div><div id="result-data"></div></section><section class="answer-panel" id="result-method" data-answer-panel="method" role="tabpanel" aria-labelledby="tab-method" hidden>'+verificationProgressHTML(t.data.verification_progress)+sourceDetails(a,t.data.planner_receipt?.evidence_checklist)+requestPlan(t.data)+executionDetails(t.data)+(x.scope?'<p class="hint" data-cost-scope>'+esc(x.scope)+'</p>':'')+details(a)+decisionActions(t)+'</section>';
  const sg=activeContext&&!t.archiveBlocked&&activeContext.result_scope_available!==false?suggestions(a):[];if(sg.length)h+='<div class="chips" aria-label="Follow-ups">'+sg.map(v=>'<button type="button" class="chip" data-ask="'+esc(v)+'">'+esc(v)+' ↗</button>').join('')+'</div>';
  h+='<div class="sec flag" data-flag>'+(t.data.learning?.components?.component_learning&&t.data.action_context?.id?'<button type="button" class="btn small" data-answercorrect="1">Mark answer correct</button> ':'')+'<button type="button" class="btn small" data-flagopen="1">Flag as wrong</button></div>';
  box.innerHTML=h+'<div data-recorded-work>'+recordedWork(t)+'</div>';$('#tab-data').setAttribute('aria-controls','result-data-panel');renderResultData();showAnswerTab(activeTab);
@@ -963,16 +971,17 @@ async function ask(question,opt){opt=opt||{};question=String(question||'').trim(
  state.busy=true;$('#askb').disabled=true;$('#newconv').disabled=true;$('#q').readOnly=true;activeTab='overview';
  if(!state.cid){state.cid=newId();store.set('agere-conversation',state.cid)}
  const t={question,pending:true,progressKey:progressKey(),focus:opt.focus,scopeBefore:parent?{context:parent,value:selectedScope}:null};state.turns.push(t);renderTurn(state.turns.length-1);const t0=performance.now();const stopWork=beginWork(t);
- try{const r=await fetch('/api/stack/compose',{method:'POST',headers:{'content-type':'application/json','X-Agere-Response-View':'answer','X-Agere-Progress-Key':t.progressKey},body:JSON.stringify({question,conversation_id:state.cid})});
+ const body=opt.clarification?{conversation_id:state.cid,clarification_response:opt.clarification}:{question,conversation_id:state.cid};
+ try{const r=await fetch('/api/stack/compose',{method:'POST',headers:{'content-type':'application/json','X-Agere-Response-View':'answer','X-Agere-Progress-Key':t.progressKey},body:JSON.stringify(body)});
   const raw=await r.text();let d;try{d=JSON.parse(raw)}catch(_){d={error:raw||'HTTP '+r.status}}t.seconds=(performance.now()-t0)/1000;t.pending=false;
   if(d.error||!r.ok){t.error=d.error||('HTTP '+r.status);t.action_context=d.action_context}else{t.data=d;t.resolved=(d.conversation||{}).resolved_question}}
  catch(err){t.pending=false;t.error=String(err)}finally{stopWork();state.busy=false;$('#askb').disabled=false;$('#newconv').disabled=false;$('#q').readOnly=false}
  if(opt.clarification)try{const r=await fetch('/api/stack/conversation?id='+encodeURIComponent(state.cid));if(r.ok){const d=await r.json();for(const item of d.turns||[]){const c=item.answer_summary?.clarification;if(c)for(const old of state.turns)if(old.data?.clarification?.id===c.id)old.data.clarification=c}}}catch(_){}
  state.outFilter=null;renderTurn(state.turns.indexOf(t));completeWork(t);syncContractDemo();loadEcon();loadSaved();document.dispatchEvent(new Event('agere-activity-changed'));return t}
 function loadConversation(){if(!state.cid)return;const epoch=conversationEpoch;fetch('/api/stack/conversation?id='+encodeURIComponent(state.cid)).then(r=>r.ok?r.json():null).then(d=>{if(!d||state.turns.length||epoch!==conversationEpoch)return;
- state.turns=(d.turns||[]).map(x=>({question:x.question,resolved:x.resolved_question,error:x.error||null,summary:(x.answer_summary||{}).headline||'',status:(x.answer_summary||{}).status,action_context:(x.answer_summary||{}).action_context,...(x.answer_summary?.clarification?{data:{answer:x.answer_summary,clarification:x.answer_summary.clarification}}:{})}));
+ state.turns=(d.turns||[]).map(transcriptTurn);
  renderThread();const pending=state.turns.map((t,i)=>t.data?.clarification?.status==='pending'?i:-1).filter(i=>i>=0);if(pending.length)renderTurn(pending[pending.length-1])}).catch(()=>{})}
-function newConversation(){if(state.busy)return;conversationEpoch++;state.cid=null;store.set('agere-conversation',null);state.turns=[];state.active=-1;activeContext=null;activeTab='overview';renderThread();paintTranscript(-1);syncScope(null);setResultMode(false);$('#answer').innerHTML='';$('#q').value='';history.replaceState(null,'','/ask'+(demo.on?'?demo=1':''));$('#q').focus()}
+function newConversation(){if(state.busy)return;conversationEpoch++;state.cid=null;store.set('agere-conversation',null);state.turns=[];state.active=-1;activeContext=null;activeTab='overview';history.replaceState(null,'','/ask'+(demo.on?'?demo=1':''));renderThread();paintTranscript(-1);syncScope(null);setResultMode(false);$('#answer').innerHTML='';$('#q').value='';$('#q').focus()}
 function loadEcon(){fetch('/api/stack/economics').then(r=>r.ok?r.json():null).then(e=>{if(!e)return;
  $('#econ').innerHTML='<span class="pill" title="Questions answered by this installation"><b>'+fmt(e.questions||0)+'</b> questions</span>'+
   '<span class="pill" title="Answered without any paid model call"><b>'+(e.share_without_api_calls!=null?Math.round(100*e.share_without_api_calls)+'%':'—')+'</b> without paid calls</span>'+
@@ -1083,12 +1092,29 @@ renderThread();loadEcon();setupExplorer();renderDemo();
 </script></body></html>"""
 
 
-def page():
+def page(*, exhibit=False):
+    from .application_shell import header, navigation, nav_script, shell_css
     from .deliverables.patient_dashboard import PATIENT_WORKSPACE_CSS, PATIENT_WORKSPACE_JS
     assets = Path(__file__).parent / 'assets'
     shell = (assets / 'explore.html').read_text().replace('/* EXPLORE_CSS */',
-        (assets / 'answer.css').read_text() + '\n' + (assets / 'explore.css').read_text() + '\n' + (assets / 'answer_presentation.css').read_text() + '\n' + PATIENT_WORKSPACE_CSS + (assets / 'verification_progress.css').read_text() + '\n' + (assets / 'workspace.css').read_text() + '\n' + (assets / 'command_center.css').read_text())
+        (assets / 'answer.css').read_text() + '\n' + (assets / 'explore.css').read_text() + '\n' + (assets / 'answer_presentation.css').read_text() + '\n' + PATIENT_WORKSPACE_CSS + (assets / 'verification_progress.css').read_text() + '\n' + (assets / 'workspace.css').read_text() + '\n' + (assets / 'command_center.css').read_text() + '\n' + shell_css() + '\n' + (assets / 'clinical_workspace.css').read_text())
+    before, drawer = shell.split('<template id="ask-navigation-extra">', 1)
+    drawer, after = drawer.split('</template>', 1)
+    shell = before + after
+    help_button = '<button class="help-button" id="help-button" aria-label="Using the workspace">?</button>'
+    actions = ('<span class="connection-status" id="connection-status" role="status"><i></i> Checking warehouse</span>'
+               '<button class="text-button" id="usage-button">Usage &amp; costs</button>')
+    chart_entry = ('<div class="ask-chart-entry"><a href="/my-chart" class="btn" data-context-route="/my-chart">'
+                   'Open patient charts <span aria-hidden="true">↗</span></a>'
+                   '<a href="/field-study" class="text-button">Engineering field study</a></div>') if exhibit else ''
+    chart_link = ('<a href="/my-chart" class="btn" data-context-route="/my-chart">Open a registered synthetic chart ↗</a>'
+                  if exhibit else '')
+    shell = (shell.replace('__APP_NAVIGATION__', navigation('explore', extra=drawer, interactive=True,
+                                                          exhibit=exhibit, help_button=help_button))
+             .replace('__APP_HEADER__', header('Ask your data', title_id='page-name', actions=actions))
+             .replace('__CHART_ENTRY__', chart_entry)
+             .replace('__PATIENT_CHART_ENTRY__', chart_link))
     return (PAGE.replace('__EXPLORE_SHELL__', shell)
-            .replace('__EXPLORE_JS__', (assets / 'verification_progress.js').read_text() + '\n' + (assets / 'answer_presentation.js').read_text() + '\n' + PATIENT_WORKSPACE_JS + '\n' + (assets / 'explore.js').read_text() + '\n' +
+            .replace('__EXPLORE_JS__', nav_script() + '\n' + (assets / 'verification_progress.js').read_text() + '\n' + (assets / 'answer_presentation.js').read_text() + '\n' + PATIENT_WORKSPACE_JS + '\n' + (assets / 'explore.js').read_text() + '\n' +
                      (assets / 'experience.js').read_text() + '\n' + (assets / 'gallery.js').read_text() + '\n' + (assets / 'command_center.js').read_text())
             .replace('__DEMO_STEPS__', json.dumps(DEMO_STEPS).replace('</', '<\\/')))

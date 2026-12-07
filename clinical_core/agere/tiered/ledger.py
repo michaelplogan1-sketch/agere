@@ -43,7 +43,7 @@ class Ledger:
     def __init__(self, path=None):
         self.path = Path(path or os.environ.get('AGERE_TIERED_LEDGER', DEFAULT))
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.db = sqlite3.connect(self.path)
+        self.db = sqlite3.connect(self.path, timeout=60)   # questions run in parallel; a busy file waits instead of failing the answer
         self.db.execute('''CREATE TABLE IF NOT EXISTS question(
             id INTEGER PRIMARY KEY, at TEXT, run TEXT, question TEXT, final_tier TEXT, status TEXT, validation TEXT,
             tiers_json TEXT, tokens INTEGER, usd REAL, seconds REAL, recipe_json TEXT, result_rows INTEGER,

@@ -41,9 +41,59 @@ class Takeover(unittest.TestCase):
         got = self._run(['{"sql": "SELECT COUNT(*) AS patients FROM patient"}', '{"answer": "There are 3 patients.", "table": 1}'])
         self.assertEqual(got['rows'], [[3]]); self.assertEqual(got['unsupported'], []); self.assertEqual(len(got['steps']), 2)
 
+    def test_independent_query_error_and_missing_labels_do_not_discard_supported_answer(self):
+        from clinical_core.agere.tiered import warehouse_gpt
+        question='How many patients are there and what is the earliest birth date?'
+        replies=iter([
+            '{"requirements":[{"request":"How many patients","tool":"sql"},{"request":"earliest birth date","tool":"notes"}],'
+            '"queries":[{"sql":"SELECT COUNT(*) AS people FROM patient"},{"sql":"SELECT absent FROM patient"},'
+            '{"sql":"SELECT MIN(birth_date) AS earliest FROM patient"}]}',
+            '{"answer":"There are 3 patients. The earliest birth date is 1950-01-01.","table":null}'])
+        def respond(model,system,prompt,**kwargs):
+            return next(replies),{'model':model,'tokens':10,'usd':.01,'seconds':.01}
+        with mock.patch.dict(os.environ,{'AGERE_GPT_WAREHOUSE_CONFIG':'test'}), \
+                mock.patch.object(warehouse_gpt,'registered_scope',return_value=True), \
+                mock.patch.object(warehouse_gpt,'subscription_planner',return_value=True), \
+                mock.patch.object(models,'_claude',side_effect=respond):
+            got=takeover.answer(question)
+        self.assertEqual(len(got['steps']),2)
+        self.assertEqual(len(got['queries']),2)
+        self.assertFalse(got['missing_output'])
+        self.assertFalse(got['unsupported'])
+
+    def test_fallback_pins_problem_list_patients_and_refuses_cohort_rewrites(self):
+        from clinical_core.agere.tiered import warehouse_gpt
+        with sqlite3.connect(os.environ['AGERE_TIERED_DB']) as db:
+            db.executescript("""CREATE TABLE condition(patient_id,icd10,is_diagnosis);
+                INSERT INTO condition VALUES ('P-1','I50.32',1),('P-2','I5032',NULL),('P-3','I50.22',1);""")
+        question = 'For the exact I50.32 chart diagnosis cohort, how many patients are eligible?'
+        replies = iter([
+            '{"sql":"SELECT count(DISTINCT patient_id) FROM condition WHERE is_diagnosis=1"}',
+            '{"sql":"SELECT count(*) FROM main.patient"}',
+            '{"sql":"WITH cohort AS (SELECT patient_id FROM patient LIMIT 1) SELECT count(*) FROM cohort"}',
+            '{"sql":"SELECT count(*) AS eligible_patients FROM cohort"}',
+            '{"answer":"The exact chart-code cohort contains 2 eligible patients.","table":1}',
+        ])
+        tools = []
+        def respond(model,system,prompt,**kwargs):
+            tools.append(prompt)
+            return next(replies),{'model':model,'tokens':10,'usd':.01,'seconds':.01}
+        with mock.patch.object(warehouse_gpt,'registered_scope',return_value=True), \
+                mock.patch.object(takeover,'enabled',return_value=True), \
+                mock.patch.object(models,'_claude',side_effect=respond), \
+                mock.patch.object(app.ledger_store,'Ledger'):
+            got=app._takeover(question,None,{'steps':[],'escalations':[],'seconds':0})
+        receipt=got['planner_receipt']
+        self.assertEqual(receipt['cohort_binding']['patient_count'],2)
+        self.assertEqual(receipt['takeover']['queries'],['SELECT count(*) AS eligible_patients FROM cohort'])
+        self.assertEqual(got['answer']['table'],[{'eligible_patients':2}])
+        self.assertIn('without redefining it',tools[-1])
+
     def test_invented_number_gets_one_correction_then_is_named(self):
-        got = self._run(['{"sql": "SELECT COUNT(*) AS patients FROM patient"}', '{"answer": "There are 7 patients."}', '{"answer": "There are 7 patients."}'])
+        got = self._run(['{"sql": "SELECT COUNT(*) AS patients FROM patient"}', '{"answer": "There are 7 patients."}', '{"answer": "There are 7 patients."}',
+                         '{"answer": "There are 7 patients."}'])
         self.assertEqual(got['unsupported'], ['7'])
+        self.assertTrue(any('may differ' in c for c in got['caveats']))   # and the answer disagrees with its own table
 
     def test_write_is_refused_and_turns_are_bounded(self):
         got = self._run(['{"sql": "DELETE FROM patient"}'] * takeover.MAX_STEPS)

@@ -31,6 +31,13 @@ RELATIVE = [(re.compile(_LEAD + r'(?:next|following)\s+(year|month)\s*\??$', re.
             (re.compile(_LEAD + _COUNT + r'\s+(year|month)s?\s+(?:earlier|before(?:\s+that)?)\s*\??$', re.I), -1)]
 
 
+def month_window(question):
+    """One explicit, unambiguous number of calendar months in the original request."""
+    matches = re.findall(r'\b'+_COUNT+r'[-\s]+months?\b',question,re.I)
+    values = {_N[v.lower()] if v.lower() in _N else int(v) for v in matches}
+    return next(iter(values)) if len(values)==1 and 1<=next(iter(values))<=36 else None
+
+
 def relative_period(question, previous):
     """"next year", "the year before", "three months later": the new period, worked out by code from the single period
     in the previous question. -> the complete question, or None when the words are not only a relative period."""

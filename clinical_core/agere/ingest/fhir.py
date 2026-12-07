@@ -1,4 +1,4 @@
-"""FHIR R4 bulk (ndjson) loader.
+"""FHIR R4 JSON and bulk NDJSON loader.
 
 One landing table per resource type: ``fhir_<resourcetype lowercase>``. Every row carries the common columns
 (id, meta_last_updated, patient_id, encounter_id, status, ...), resource-specific flattened essentials, and the full
@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import copy
 import json
 import re
 from datetime import datetime, timedelta, timezone
@@ -20,6 +21,7 @@ from pathlib import Path
 from typing import Any, Iterator
 
 PARSE_ERROR_TABLE = "fhir_parse_error"
+MAX_JSON_BYTES = 64 * 1024 ** 2
 
 _SYS = {
     "loinc": "http://loinc.org",
@@ -36,11 +38,21 @@ _SYS = {
 # ---------------------------------------------------------------------------------------------------------------------
 # detection
 # ---------------------------------------------------------------------------------------------------------------------
-def detect(path: Path) -> bool:
+def detect(path: Path, context: dict | None = None) -> bool:
     p = Path(path)
-    if "private" in p.parts:
+    relative = Path((context or {}).get("relpath") or p)
+    if "private" in relative.parts:
         return False
-    return p.suffix.lower() in (".ndjson", ".jsonl")
+    if p.suffix.lower() in (".ndjson", ".jsonl"):
+        return True
+    if p.suffix.lower() != ".json" or p.stat().st_size > MAX_JSON_BYTES:
+        return False
+    try:
+        with p.open(encoding="utf-8-sig") as handle:
+            obj = json.load(handle)
+    except (OSError, ValueError, RecursionError):
+        return False
+    return isinstance(obj, dict) and bool(obj.get("resourceType"))
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -752,17 +764,53 @@ def flatten(res: dict) -> tuple[str, dict]:
     return table_name(rt), row
 
 
-def _iter_resources(obj: Any) -> Iterator[dict]:
+def _resolve_bundle_references(value, aliases):
+    if isinstance(value, dict):
+        ref = value.get("reference")
+        if isinstance(ref, str) and ref in aliases:
+            value["reference"] = aliases[ref]
+        for child in value.values():
+            _resolve_bundle_references(child, aliases)
+    elif isinstance(value, list):
+        for child in value:
+            _resolve_bundle_references(child, aliases)
+
+
+def _iter_resources(obj: Any, aliases=None, full_url=None) -> Iterator[tuple[str, dict]]:
     if isinstance(obj, dict) and obj.get("resourceType") == "Bundle":
-        for e in obj.get("entry") or []:
-            r = e.get("resource") if isinstance(e, dict) else None
-            if isinstance(r, dict):
-                yield from _iter_resources(r)
+        entries = [e for e in obj.get("entry") or []
+                   if isinstance(e, dict) and isinstance(e.get("resource"), dict)]
+        targets = {}
+        for entry in entries:
+            url, resource = entry.get("fullUrl"), entry["resource"]
+            if isinstance(url, str) and url.startswith(("urn:uuid:", "urn:oid:")):
+                kind, ident = resource.get("resourceType"), resource.get("id")
+                if isinstance(kind, str) and kind and isinstance(ident, str) and ident:
+                    targets.setdefault(url, set()).add(f"{kind}/{ident}")
+        local = {url: next(iter(refs)) for url, refs in targets.items() if len(refs) == 1}
+        for entry in entries:
+            yield from _iter_resources(entry["resource"], local, entry.get("fullUrl"))
     elif isinstance(obj, dict):
-        yield obj
+        resolved = copy.deepcopy(obj) if aliases else obj
+        if aliases:
+            _resolve_bundle_references(resolved, aliases)
+        table, row = flatten(resolved)
+        if resolved != obj:
+            row["resource_resolved"] = row["_resource"]
+            row["_resource"] = json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
+        if isinstance(full_url, str):
+            row["bundle_full_url"] = full_url
+        yield table, row
 
 
 def parse(path: Path, context: dict | None = None) -> Iterator[tuple[str, dict]]:
+    if Path(path).suffix.lower() == ".json":
+        if Path(path).stat().st_size > MAX_JSON_BYTES:
+            yield PARSE_ERROR_TABLE, {"error": "FHIR JSON exceeds the import size limit"}
+            return
+        with open(path, encoding="utf-8-sig") as handle:
+            yield from _iter_resources(json.load(handle))
+        return
     with open(path, "rb") as fh:
         for line_no, raw in enumerate(fh, start=1):
             if not raw.strip():
@@ -794,5 +842,4 @@ def parse(path: Path, context: dict | None = None) -> Iterator[tuple[str, dict]]
                     "raw_tail": text[-200:],
                 }
                 continue
-            for res in _iter_resources(obj):
-                yield flatten(res)
+            yield from _iter_resources(obj)

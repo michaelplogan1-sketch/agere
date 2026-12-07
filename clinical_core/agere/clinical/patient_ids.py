@@ -31,16 +31,17 @@ VERSION = 'patient-ids/1'
 ID_FORMATS = (
     ('SYN', re.compile(r'SYN-[0-9A-F]{8}-[0-9A-F]{3}')),
     ('WHP', re.compile(r'WHP-[0-9A-F]{12}')),
+    ('AGP', re.compile(r'AGP-[0-9A-F]{12}')),
     ('P', re.compile(r'P-(?=[A-Z0-9]*[0-9])[A-Z0-9]{2,8}')),  # always holds a digit, so "P-ractice" is a word, not an id
 )
 _DASHES = dict.fromkeys(map(ord, '‐‑‒–—−'), '-')
 # A candidate id token: a known prefix, then letters/digits with optional - or _ between groups (a space is not allowed, so the
 # token never swallows the next word). The token is only a candidate until it matches the index.
-TOKEN = re.compile(r'(?<![A-Za-z0-9])(?:SYN|WHP|P)[-_]?[A-Za-z0-9]+(?:[-_][A-Za-z0-9]+){0,2}', re.I)
+TOKEN = re.compile(r'(?<![A-Za-z0-9])(?:SYN|WHP|AGP|P)[-_]?[A-Za-z0-9]+(?:[-_][A-Za-z0-9]+){0,2}', re.I)
 MEMBER_TOKEN = re.compile(r'(?<![A-Za-z0-9])[A-Za-z0-9]{8,12}(?![A-Za-z0-9])')
 # The same pattern, used with no database, to know that a question names a patient (decision_context: a named patient is never
 # excluded for being deceased).
-NAMED_FORMAT = re.compile(r'(?<![A-Za-z0-9])(?:SYN[-_]?[0-9A-F]{8}[-_]?[0-9A-F]{3}|WHP[-_]?[0-9A-F]{12}|P[-_](?=[A-Z0-9]*[0-9])[A-Z0-9]{2,8})(?![A-Za-z0-9])', re.I)
+NAMED_FORMAT = re.compile(r'(?<![A-Za-z0-9])(?:SYN[-_]?[0-9A-F]{8}[-_]?[0-9A-F]{3}|(?:WHP|AGP)[-_]?[0-9A-F]{12}|P[-_](?=[A-Z0-9]*[0-9])[A-Z0-9]{2,8})(?![A-Za-z0-9])', re.I)
 
 PRONOUN = re.compile(r"\b(?:he|she|him|his|hers|himself|herself|her|this patient|that patient|the patient|same patient|"
                      r"this (?:person|member)|that (?:person|member))\b", re.I)

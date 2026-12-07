@@ -7,12 +7,14 @@
     AGERE_COOKIE_SECURE 1 (default) sets Secure cookies and HSTS; 0 only for local http testing
     AGERE_TRUST_PROXY   1 when behind a proxy that sets X-Forwarded-For (default 0; deploy/docker-compose.yml sets 1 behind Caddy)
     AGERE_CLAUDE_TRANSPORT subscription (default; the signed-in Claude subscription) or api (paid key in ANTHROPIC_API_KEY; hosted only)
+    AGERE_RUNTIME_CONFIG optional JSON file containing the same runtime settings as an installed warehouse configuration
     AGERE_TIERED_DB     demonstration semantic layer for Ask (synthetic); with AGERE_TIERED_BOTTLES and AGERE_TIERED_LEDGER
     TYPESAFE_API_KEY, PERPLEXITY_API_KEY   System One providers used by Ask
 
 First organization and owner:  python -m clinical_core.agere.hosted.auth bootstrap --db <data>/hosted.sqlite3 --org NAME --email E
 See deploy/DEPLOY.md and docs/agere/HOSTED_DESIGN.md.
 """
+import json
 import os
 from pathlib import Path
 
@@ -38,7 +40,9 @@ def configure_models():
          the tiered core uses it, and the older workspace question path is refused in this mode."""
     from clinical_core.agere import model_policy
     transport = os.environ.get('AGERE_CLAUDE_TRANSPORT', 'subscription').strip().lower()
-    os.environ.update(model_policy.application_runtime({})['environment'])
+    config_path = os.environ.get('AGERE_RUNTIME_CONFIG')
+    config = json.loads(Path(config_path).read_text()) if config_path else {}
+    os.environ.update(model_policy.application_runtime(config)['environment'])
     os.environ['AGERE_HOSTED'] = '1'
     if transport == 'api':
         if not (os.environ.get('ANTHROPIC_API_KEY') or '').startswith('sk-ant-'):

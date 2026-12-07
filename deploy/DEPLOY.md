@@ -1,14 +1,31 @@
 # Deploying hosted Agere
 
-**Current status (November 13): ready to deploy as a synthetic-data demonstration; not a qualified customer release.**
-The hosted server now includes **Ask**: a signed-in user's question goes through the tiered answering stack (saved
-recipes, built-in recipes, System One, the small model, a frontier-written recipe, then a bounded frontier takeover)
-over the synthetic demonstration data. This was run end to end on the workstation through this same server code
-(sign-in, CSRF, usage and audit) with the subscription transport. The paid-key transport used on the server
-(`AGERE_CLAUDE_TRANSPORT=api`) is covered by a model-free test only: its first live call happens on the server, so run
-the smoke test in step 5 before sharing the address. No real patient data; see the data rule below.
+The Agere product runs on synthetic records and versioned public evidence in signed-in
+Workspaces. A native workspace opens the shared analysis and conversation pipeline
+with its own saved answers, query recipes and source-bound research fact bottles.
+First use of a new or already prepared native workspace seeds the fact bottles from
+the checked-out release. Reopening a workspace reuses the same facts.
 
-## The short version (owner's checklist)
+The shared synthetic Ask route at `/ask` uses the optional legacy warehouse mounted
+at `/data/demo`. Organizations with workspaces land on Workspaces. The legacy
+paid-key transport in the sample configuration enables only the shared Ask path.
+For the product workspace path, the current hosted server requires the subscription
+transport and a compatible signed-in Claude CLI for workflows that reach that rung.
+Provision native synthetic source data for each organization to exercise workspace
+analytics, saved evidence, work and follow-up.
+
+The image contains code and public configuration. Model artifacts and the synthetic
+warehouse and its derived evidence need to be provisioned on the target. A native
+workspace derives its own evidence indexes during preparation. Forecasts and other
+operations that require attached artifacts report missing inputs when those files
+are absent. For optional model roles, set `AGERE_RUNTIME_CONFIG` to a trusted
+JSON file with a `runtime` object using the installed runtime policy schema. For
+example, the configured profile can enable `AGERE_MEDGEMMA_CLINICAL_READING` and
+bind `AGERE_LLAMA_COMPLETION` and `AGERE_MEDGEMMA2_GGUF` to files mounted under
+`/data`. The runner and its dependencies must match the container's operating system
+and architecture. Validate the full selected stack on the target before release.
+
+## Legacy shared Ask setup
 
 1. Rent a Linux server (Ubuntu 24.04, 4 vCPU, 16 GB memory, 100 GB disk; about $50-100 a month at Hetzner, DigitalOcean
    or AWS Lightsail). Install Docker (`curl -fsSL https://get.docker.com | sh`).

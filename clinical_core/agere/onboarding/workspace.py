@@ -30,6 +30,7 @@ from datetime import date, datetime, timezone
 import json
 import os
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import re
 import sqlite3
 import threading
@@ -217,17 +218,32 @@ class Workspace:
         return self.summary()
 
     @property
-    def raw_dir(self):
-        """The native delivery folder named by a native:// source (None for other workspaces)."""
+    def _native_path(self):
         src = self.state['source']
         if not src.startswith(NATIVE):
             return None
-        return src[len(NATIVE) - 1:] if src.startswith(NATIVE + '/') else src[len(NATIVE):]
+        return Path(src[len(NATIVE):])
+
+    @property
+    def raw_dir(self):
+        """The delivery folder, including an extracted ZIP snapshot when supplied."""
+        source = self._native_path
+        if source is not None and source.suffix.lower() == '.zip' and not source.is_dir():
+            return str(self.dir / 'archive-delivery')
+        return str(source) if source is not None else None
 
     def _do_detect(self, conn):
         """Record what the source is (formats.detect_source) in source_format.json; annotates, never blocks."""
         from . import formats
-        det = formats.detect_source(self.state['source'])
+        source = self._native_path
+        raw = Path(self.raw_dir) if source is not None else None
+        if raw is not None and raw != source and not raw.is_dir():
+            from ..ingest.archive import safe_unzip
+            with TemporaryDirectory(dir=self.dir) as directory:
+                staging = Path(directory) / 'delivery'
+                safe_unzip(source, staging)
+                staging.rename(raw)
+        det = formats.detect_source(str(raw) if raw is not None else self.state['source'])
         (self.dir / 'source_format.json').write_text(json.dumps(det, indent=1, default=str))
         self._update(source_kind=det['kind'])
         self._step('detect', source_kind=det['kind'], files=det.get('files'), formats=det.get('formats'), tables=det.get('tables'))
@@ -410,6 +426,8 @@ class Workspace:
             self._step('verify', passed=result['passed'],
                        failed_checks=[c['name'] for c in checks if not c['passed'] and not c.get('annotation')],
                        parity_flagged=checks[-1].get('detail', {}).get('flagged_count'))
+            if not rep.get('people') and ident.get('sources', {}).get('fhir_patient'):
+                raise ValueError('No patients could be resolved from the supplied FHIR Patient resources.')
             return
         try:
             result = verify.invariants(self.semantic_path, matcher.load(self.dir / 'mapping.json'), conn,
@@ -623,6 +641,11 @@ class Workspace:
         'hybrid' (the hybrid core alone), or None: 'full' when the workspace supports it, else 'hybrid'. An automatic 'full'
         that fails answers through the hybrid core (out['pipeline_fallback'] says why). live=False keeps the full pipeline
         on its local rungs with no hosted call (the hybrid core's sender refuses)."""
+        from ..clinical.answer_check import checked_public
+        out = self._ask_result(question, answer_type=answer_type, send_factory=send_factory, pipeline=pipeline, live=live)
+        return checked_public(question, out)
+
+    def _ask_result(self, question, *, answer_type, send_factory, pipeline, live):
         if self.state['status'] != 'ready':
             raise RuntimeError(f"Workspace {self.slug} is {self.state['status']}; run it first")
         from ..plans.request import is_plan_request
@@ -733,10 +756,12 @@ class Workspace:
     def _ask_full(self, question, *, answer_type=None, send_factory=None, live=True):
         from . import workspace_stack
         from ..clinical import together
+        from ..tiered import bottles, store
         # no send_factory: live stacks meter the hybrid core through together's ledgered sender (same ledger, receipts under
         # pipeline/provider-receipts); offline stacks refuse every hosted call
         stack = workspace_stack.stack_for(self, allow_live=live, send_factory=send_factory)
-        result = together.compose_together(stack, question, answer_type=answer_type)
+        with store.bind_stack(stack.path), bottles.bind(stack.tiered_bottles_path):
+            result = together.compose_together(stack, question, answer_type=answer_type)
         out = workspace_stack.envelope(result, answer_type=answer_type)
         out.update(question=question, _full_result=result)
         return out
@@ -839,6 +864,10 @@ class Workspace:
         request.setdefault('conversation_id', None)
         stack = copy.copy(workspace_stack.stack_for(self, allow_live=live))
         stack.allow_workflow_actions = bool(can_write)
+        if self.native:
+            source_run = json.loads((self.dir / 'stack' / 'run.json').read_text())
+            stack.synthetic_native_workspace = (source_run.get('schema') == 'agere-native-stack/1'
+                                                and source_run.get('synthetic') is True)
         # Collect scoped observations; a tenant request cannot append labels to
         # the process-wide legacy corpus or start an operator's training plan.
         stack.learning_observation_only = True

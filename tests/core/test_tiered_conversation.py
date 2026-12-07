@@ -33,6 +33,8 @@ class Conversation(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory()
         self.stack = Stack(self.dir.name)
+        from clinical_core.agere.tiered import store
+        (self.stack.path/'semantic.sqlite3').symlink_to(store.path().resolve(strict=True))
         def compiled(q, profile, as_of):
             if 'MSSP ENHANCED' in q: return {'coverage': 'supported_observation', 'unmet_requirements': [], 'nodes': [{'id': 'a', 'operation': 'vbc', 'inputs': [], 'parameters': {}}]}, {'route': 'local_compiler'}
             if 'Contract performance' in q: return {'coverage': 'unsupported', 'unmet_requirements': WANTED, 'nodes': []}, {'route': 'local_requires_input', 'requires_input': WANTED}
@@ -136,7 +138,7 @@ class Conversation(unittest.TestCase):
             got = app.resume(self.stack, saved, {'option': {'id': 'without', 'label': 'a', 'meaning': 'b'}})
         self.assertEqual(got['answer']['status'], 'unsupported'); self.assertIn('could not be answered', got['answer']['headline'])
 
-    def test_takeover_protocol_ask_needs_options_and_is_off_unless_allowed(self):
+    def test_takeover_protocol_accepts_free_text_and_is_off_unless_allowed(self):
         from clinical_core.agere.tiered import store
         import sqlite3
         db = sqlite3.connect(Path(self.dir.name) / 's.sqlite3')
@@ -153,7 +155,8 @@ class Conversation(unittest.TestCase):
             got = run([ask, '{"sql": "SELECT COUNT(*) AS n FROM patient"}', '{"answer": "There is 1 patient.", "table": 1, "next": ["How many patients were added in 2029?"]}'])
             self.assertEqual(got['rows'], [[1]]); self.assertEqual(got['next'], ['How many patients were added in 2029?'])
             one = run(['{"ask": "Which?", "options": ["only one"]}', '{"sql": "SELECT COUNT(*) AS n FROM patient"}', '{"answer": "There is 1 patient.", "table": 1}'], may_ask=True)
-            self.assertEqual(one['rows'], [[1]])
+            self.assertEqual(one['options'], [])
+            self.assertTrue(one['ask'])
             store.clear_caches()
 
 

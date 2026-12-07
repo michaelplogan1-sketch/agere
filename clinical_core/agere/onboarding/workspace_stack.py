@@ -34,7 +34,7 @@ from contextlib import contextmanager
 import copy
 import ctypes
 import ctypes.util
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 import json
 import os
 from pathlib import Path
@@ -42,7 +42,7 @@ import shutil
 import sqlite3
 import threading
 
-SCHEMA = 'agere-workspace-pipeline/1'
+SCHEMA = 'agere-workspace-pipeline/2'
 DIRNAME = 'pipeline'
 EVIDENCE_SCHEMA = 'evidence-query/1'
 EMPTY_EVIDENCE_IDENTITY = 'workspace-empty-evidence/1'
@@ -90,6 +90,10 @@ def support(ws):
         return False, 'semantic layer and record store come from different deliveries (source_digest differs)'
     if not (run.get('snapshot') or {}).get('as_of'):
         return False, 'record store run.json has no snapshot as_of'
+    try:
+        date.fromisoformat(meta.get('as_of') or '')
+    except ValueError:
+        return False, 'semantic layer has no valid analysis cutoff'
     return True, None
 
 
@@ -187,13 +191,20 @@ def prepare(ws, *, force=False, allow_copy=True):
     out.mkdir(exist_ok=True)
     (out / 'pipeline.json').unlink(missing_ok=True)  # incomplete until rewritten
     native = json.loads(src['run.json'].read_text())
+    # Native ingest keeps the received snapshot date. The materialized workspace
+    # may use an explicit analysis cutoff on that same delivery.
+    db = sqlite3.connect(src['semantic.sqlite3'].resolve().as_uri()+'?mode=ro',uri=True)
+    try:
+        (as_of,)=db.execute("SELECT value FROM meta WHERE key='as_of'").fetchone()
+    finally:
+        db.close()
     methods = {}
     for name in ('stack.sqlite3', 'semantic.sqlite3', 'stream-records.sqlite3'):
         if src[name].is_file():
             methods[name] = _place(src[name], out / name, allow_copy=allow_copy)
     run = {'schema': SCHEMA, 'synthetic': True, 'workspace': _dir(ws).name, 'source_digest': native['source_digest'],
            # the native run has no retrieval build id; the delivery digest identifies the evidence/semantic pairing
-           'source_run': native.get('source_run') or native['source_digest'], 'snapshot': native['snapshot'],
+           'source_run': native.get('source_run') or native['source_digest'], 'snapshot': {**native['snapshot'],'as_of':as_of},
            'patients': native.get('patients'), 'visible_records': native.get('visible_records'),
            'retrieval': 'passages.sqlite3: incremental FTS5 passage index, lazily embedded MiniLM vectors for narrative windows',
            'built_at': _now()}
@@ -336,6 +347,7 @@ def _stack_class():
         def __init__(self, path, *, allow_live=False, encoder=True, docs_dir=None, ledger_path=None, send_factory=None):
             from ..clinical.warehouse_concurrency import configure
             self.path = Path(path)
+            self.tiered_bottles_path = self.path / 'bottles.sqlite3'
             self.database_concurrency = configure(self.path)
             self.retriever = WorkspaceRetriever(self.path, encoder=encoder)
             self.allow_live = allow_live
@@ -386,6 +398,11 @@ def stack_for(ws, *, allow_live=False, encoder=True, prepare_missing=True, send_
         stack = _STACKS.get(key)
         if stack is None:
             from ..gateway import default_ledger_path
+            from ..clinical import healthcare_learning
+
+            # Upgrade existing pipelines in place as well as new ones. Public
+            # source facts are seeded into the workspace's own learning store.
+            healthcare_learning.teach(out)
             for old in [k for k in _STACKS if k[:3] == key[:3]]:
                 _STACKS.pop(old).close()
             stack = _STACKS[key] = _stack_class()(out, allow_live=allow_live, encoder=encoder,
@@ -458,7 +475,7 @@ def envelope(result, *, answer_type=None):
     interpretation += f"; {together.get('decision')})" if together.get('decision') else ')'
     if status not in ('answered', 'partial'):
         interpretation += ': ' + (a.get('headline') or '; '.join(missing) or 'no answer')[:400]
-    return {'pipeline': 'full', 'answer': answer, 'answer_type': a.get('answer_type') or answer_type,
+    return {'pipeline': 'full', 'release_decision':result.get('release_decision'), 'answer': answer, 'answer_type': a.get('answer_type') or answer_type,
             'status': status, 'headline': a.get('headline'), 'confidence': a.get('confidence'),
             'action_context': result.get('action_context'), 'context_error': result.get('context_error') or result.get('action_context_error'),
             # certified cascade (clinical/cascade.py): the free tier that answered and its error bound; None = not certified

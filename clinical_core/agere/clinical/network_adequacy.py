@@ -186,6 +186,10 @@ def route(question, profile, as_of):
     from .engine_suite import plan
     low = ' '.join(str(question).lower().split())
     if not re.search(NET, low) or H.is_definition(low): return None
+    # The authored method reports specialist access by geography. Its network
+    # claim share cannot represent a share weighted by plan dollars.
+    if re.search(r'\b(?:dollars?|amounts? paid|plan payments?|paid amounts?|spend(?:ing)?)\b', low):
+        return None
     params = {}
     if re.search(r'\bstate\b|\bstates\b', low) and not re.search(r'\bcount(?:y|ies)\b', low): params['geography'] = 'state'
     if re.search(r'\bwhich (?:count(?:y|ies)|areas?|states?)\b|\bby (?:count(?:y|ies)|state|geograph\w+)\b|\bdeserts?\b', low): params['group_by'] = 'geography'

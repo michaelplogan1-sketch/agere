@@ -7,8 +7,10 @@ import tempfile
 import unittest
 import unittest.mock
 from pathlib import Path
+from contextlib import closing
 
-from clinical_core.agere.tiered import knowledge
+from clinical_core.agere.clinical import healthcare_learning, local_compiler, vbc_knowledge
+from clinical_core.agere.tiered import bottles, knowledge
 
 
 class Store(unittest.TestCase):
@@ -25,6 +27,64 @@ class Store(unittest.TestCase):
     def test_a_malformed_proposal_is_refused(self):
         self.assertTrue(knowledge.validate({'id': 'x', 'name': 'x', 'domain': 'x', 'triggers': '(', 'summary': 'x',
                                             'sources': [{'id': 'NOT-A-SOURCE'}], 'tests': {}}))
+
+    def test_foamed_context_is_cited_as_education_and_cannot_define_a_rule(self):
+        concept = knowledge.concept('hfref_medication_evidence_review')
+        question = 'For HFrEF, review medication tolerability and reported use'
+        token = knowledge.ENABLED.set('reviewed')
+        try:
+            entry = next(item for item in knowledge.cited(question) if item['concept'] == concept['id'])
+            self.assertEqual(entry['status'], 'enforced')
+            self.assertIn('acc.org', entry['sources'][0]['url'])
+            self.assertIn('coreimpodcast.com', entry['educational_references'][0]['url'])
+            self.assertNotIn('Core IM', knowledge.block(question))
+            invalid = {**concept, 'sources':concept['education'], 'education':[]}
+            self.assertIn('belongs in the educational references', ' '.join(knowledge.validate(invalid)))
+            self.assertNotEqual(knowledge.content_hash(concept),
+                                knowledge.content_hash({**concept, 'education':[]}))
+        finally:
+            knowledge.ENABLED.reset(token)
+
+    def test_installed_attestations_match_both_exact_source_editions(self):
+        for cid in ('hfref_medication_evidence_review', 'ckd_chronicity_evidence_review'):
+            concept = knowledge.concept(cid)
+            review = knowledge.review_of(concept)
+            self.assertEqual(review['basis'], 'owner_attestation_of_completed_clinical_review')
+            self.assertEqual(review['hash'], knowledge.content_hash(concept))
+            self.assertEqual(knowledge.status(concept)[0], 'enforced')
+
+    def test_published_fact_examples_compile_and_retain_source_scope(self):
+        entries = healthcare_learning.catalog()
+        for ident in ('cms-0057f-denial-reason', 'medicare-ncci-edit-types', 'cms165-v14-bp-selection',
+                      'cms-ahc-hrsn-instrument', 'mssp-assignment-reconciliation'):
+            with self.subTest(ident=ident):
+                question = entries[ident]['questions'][0]
+                graph, _ = local_compiler._knowledge_question(question)
+                response = vbc_knowledge.execute(graph['nodes'][0]['parameters'])
+                self.assertTrue(response['answered'])
+                self.assertEqual(response['source_scope'][0]['id'], ident)
+                self.assertEqual(response['source_scope'][0]['applicability'], 'exact')
+        self.assertIsNone(local_compiler._knowledge_question('How many of our patients were screened with the AHC HRSN screening tool?'))
+        self.assertEqual(healthcare_learning.matching(entries['cms165-v14-bp-selection']['questions'][0].replace('2026','2025')), [])
+
+    def test_bottle_from_before_the_review_cannot_answer_with_changed_context(self):
+        question = 'Review the evidence for chronicity of CKD'
+        recipe = {'sql': 'SELECT 1'}
+        with (tempfile.TemporaryDirectory() as folder,
+              unittest.mock.patch.object(bottles.store, 'schema_version', return_value='test'),
+              unittest.mock.patch.object(bottles.store, 'data_version', return_value='test-data')):
+            saved = bottles.Bottles(Path(folder) / 'bottles.sqlite3')
+            with closing(saved.db):
+                token = knowledge.ENABLED.set('off')
+                try:
+                    prior, _ = saved.add(question, recipe, {'ok': True}, {'question': question})
+                    self.assertEqual(saved.match(question, statuses=('provisional',))[0]['id'], prior)
+                finally:
+                    knowledge.ENABLED.reset(token)
+                self.assertIsNone(saved.match(question, statuses=('provisional',)))
+                renewed, why = saved.add(question, recipe, {'ok': True}, {'question': question})
+                self.assertIsNone(why)
+                self.assertEqual(saved.match(question, statuses=('provisional',))[0]['id'], renewed)
 
 
 class Lifecycle(unittest.TestCase):

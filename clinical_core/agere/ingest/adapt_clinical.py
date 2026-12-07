@@ -50,8 +50,10 @@ import calendar
 from collections import Counter, defaultdict
 import hashlib
 import json
+from pathlib import PurePosixPath
 import re
 from datetime import datetime, timezone
+from urllib.parse import unquote, urlsplit
 from zoneinfo import ZoneInfo
 
 from .identity import athena_key, ecw_key, epic_key, fhir_key, hl7_key, mrn_key
@@ -465,6 +467,7 @@ class _Run:
         self.unresolved = Counter()
         self.cross_check = Counter()
         self._v2 = {}
+        self._ccda_attachments = {}
         self._pcache = {}
         self.lab_presence = defaultdict(list)      # (org, mrn, loinc, day) -> EHR values (kept records + FHIR copies)
         self.lab_presence_any = defaultdict(list)  # (org, mrn, '*', day) -> values, for ORU results without LOINC
@@ -1782,6 +1785,14 @@ class _Run:
             if mrn and (k not in pats or o >= pats[k][0]):
                 pats[k] = (o, mrn)
         self.F = {k: v[1] for k, v in pats.items()}
+        self.FSPEC = {}
+        for row in self.rows('fhir_specimen', count=False):
+            resource = _res(row)
+            subject = _ref(resource.get('subject'))
+            specimen = resource.get('id')
+            collected = _iso((resource.get('collection') or {}).get('collectedDateTime'))
+            if subject and specimen and collected:
+                self.FSPEC.setdefault((_inst(row), subject, specimen), set()).add(collected)
         yield from self._fhir_deaths()
         self.FC, self.FENC = {}, defaultdict(list)  # (folder, condition id) -> icd10; (folder, encounter id) -> [icd10]
         if 'fhir_condition' in self.tables:
@@ -1938,23 +1949,30 @@ class _Run:
         eff = res.get('effectiveDateTime') or (res.get('effectivePeriod') or {}).get('start')
         enc = _ref(res.get('encounter'))
         if 'vital-signs' in cats:
-            values = {}
-            parts = [(loinc, res.get('valueQuantity'))] + [
-                (next((c.get('code') for c in ((cp.get('code') or {}).get('coding') or []) if 'loinc' in str(c.get('system'))), None), cp.get('valueQuantity'))
-                for cp in res.get('component') or []]
-            for code, q in parts:
+            values, sources = {}, {}
+            parts = [(loinc, res.get('valueQuantity'), 'valueQuantity')] + [
+                (next((c.get('code') for c in ((cp.get('code') or {}).get('coding') or []) if 'loinc' in str(c.get('system'))), None),
+                 cp.get('valueQuantity'),f'component[{index}].valueQuantity')
+                for index,cp in enumerate(res.get('component') or [])]
+            for code, q, field in parts:
                 kind = FHIR_VITAL_LOINC.get(code)
                 if not kind or not isinstance(q, dict):
                     continue
                 cv = _vital(kind, q.get('value'), q.get('unit') or q.get('code'))
                 if cv:
                     values[cv[0]] = cv[1]
-            if not values:
+                    if res.get('id'):
+                        sources[cv[0]] = {'id':'Observation/'+res['id'],'field':field,
+                                          'status':res.get('status'),'value':q.get('value'),
+                                          'unit':q.get('unit') or q.get('code'),'loinc':code}
+            cancelled = res.get('status') in ('cancelled','entered-in-error') and res.get('id')
+            if not values and not cancelled:
                 if loinc != '85354-9':
                     self.unmap('fhir.vital_loinc', loinc)
                 return None
             rec = self._fhir_base('vitals', r, res, folder, pid, mrn, keys, 'fhir_observation', event=eff, encounter=enc)
             rec.update(values)
+            rec['source_vital_observations'] = sources
             return 'vitals', rec, enc or _minute(eff)
         name = (res.get('code') or {}).get('text') or next((c.get('display') for c in codes if c.get('display')), None)
         instrument = _phq(name, loinc)
@@ -1977,6 +1995,11 @@ class _Run:
                    'entered-in-error': 'cancelled'}.get(status) or _snake(status)
         rec.update(_lab_fields(name, loinc, None, None if rstatus == 'cancelled' else value, q.get('unit'), rr,
                                _hl7_flag(interp) or _flag(value, rr), rstatus, _iso(eff), _iso(res.get('issued')), None, None))
+        if res.get('id'):
+            rec['source_observation_id'] = 'Observation/' + res['id']
+        collection = self.FSPEC.get((folder, pid, _ref(res.get('specimen'))), ())
+        if len(collection) == 1:
+            rec['source_collection_time'] = next(iter(collection))
         if presence:
             self._presence(folder, mrn, rec)
         return 'labs', rec, None
@@ -1987,18 +2010,34 @@ class _Run:
             latest = {}
             for o, oid, rec, r in sorted(obs, key=lambda x: x[0]):
                 latest[oid] = (o, rec, r)
-            values, lin, first = {}, [], None
-            for o, rec, r in sorted(latest.values(), key=lambda x: x[0]):
-                values.update({k: v for k, v in rec.items() if k in VITAL_UNITS})
-                lin += rec['_lineage']
-                first = first or rec
+            by_time = defaultdict(list)
+            for oid,(o,rec,r) in latest.items():
+                by_time[('time',rec['event_time']) if rec.get('event_time') else ('id',oid)].append((o,rec))
             if len(obs) > len(latest):
                 self.drop('fhir_native_bulk_copy', 'vitals', len(obs) - len(latest))
-            rec = dict(first)
-            rec.update(values)
-            rec['_lineage'] = lin
-            rec['units'] = {k: VITAL_UNITS[k] for k in values}
-            cands[(folder, pid, grp)].append(((), rec, False))
+            for clock,reports in by_time.items():
+                clusters = []
+                for _,reading in sorted(reports,key=lambda item:item[0]):
+                    refs = reading['source_vital_observations']
+                    fields = {key:reading[key] for key in VITAL_UNITS.keys() & reading.keys()
+                              if refs.get(key,{}).get('status') not in ('cancelled','entered-in-error')}
+                    if not fields:
+                        continue
+                    # Simultaneous observations in distinct resources can disagree.
+                    # Merge different fields while retaining each conflicting result.
+                    cluster = next((row for row in clusters if not fields.keys() & row['fields'].keys()),None)
+                    if cluster is None:
+                        cluster = {'first':reading,'fields':{},'sources':{},'lineage':[]}
+                        clusters.append(cluster)
+                    cluster['fields'].update(fields)
+                    cluster['sources'].update({key:refs[key] for key in fields if key in refs})
+                    cluster['lineage'].extend(reading['_lineage'])
+                for index,cluster in enumerate(clusters):
+                    values = cluster['fields']
+                    rec = {key:value for key,value in cluster['first'].items() if key not in VITAL_UNITS}
+                    rec.update(values,_lineage=cluster['lineage'],source_vital_observations=cluster['sources'],
+                               units={key:VITAL_UNITS[key] for key in values})
+                    cands[(folder,pid,grp,clock,index)].append(((),rec,False))
         yield from self.emit(self.versions('vitals', cands))
 
     def _fhir_medreq(self, r, res, folder, pid, mrn, keys, presence=True):
@@ -2021,10 +2060,41 @@ class _Run:
                         'frequency': _frequency(sigtext), 'start_time': _iso(res.get('authoredOn'))})
         return stream, rec, None
 
+    def _ccda_attachment(self, url, pid, mrn):
+        if not isinstance(url, str) or not (pid or mrn):
+            return None
+        try:
+            link = urlsplit(url)
+        except ValueError:
+            return None
+        path = PurePosixPath(unquote(link.path))
+        if (link.scheme or link.netloc or link.query or link.fragment or path.is_absolute()
+                or '..' in path.parts or '\\' in str(path) or path.suffix.lower() not in {'.xml', '.cda', '.ccda', '.ccd'}):
+            return None
+        if path.name not in self._ccda_attachments:
+            documents = []
+            if {'ccda_document', 'document_text'} <= self.tables:
+                self.db.execute('CREATE INDEX IF NOT EXISTS fhir_ccda_attachment_name ON document_text(file_name)')
+                query = """SELECT d.relpath, d.patient_id_extension, d.mrn, d.title, d.doc_type_code,
+                                  d.effective, d.document_id, d.sha256, d._row, t.text
+                           FROM ccda_document d JOIN document_text t
+                             ON t.relpath=d.relpath AND t.sha256=d.sha256
+                           WHERE t.file_name=? AND t.engine='ccda_xml' AND t.text<>''"""
+                cur = self.db.execute(query, (path.name,))
+                names = [column[0] for column in cur.description]
+                documents = [dict(zip(names, row)) for row in cur]
+            self._ccda_attachments[path.name] = documents
+        patients = {pid, mrn} - {None, ''}
+        matches = [doc for doc in self._ccda_attachments[path.name]
+                   if patients.intersection((doc['patient_id_extension'], doc['mrn']))]
+        exact = [doc for doc in matches if doc['relpath'] == str(path)]
+        candidates = exact or matches
+        return candidates[0] if len(candidates) == 1 else None
+
     def _fhir_docref(self, r, res, folder, pid, mrn, keys, presence=True):
         text = None
-        for c in res.get('content') or []:
-            att = (c or {}).get('attachment') or {}
+        attachments = [(c or {}).get('attachment') or {} for c in res.get('content') or []]
+        for att in attachments:
             if att.get('data'):
                 try:
                     raw = base64.b64decode(att['data'] + '=' * (-len(att['data']) % 4))
@@ -2033,15 +2103,35 @@ class _Run:
                     text = None
                     self.unmap('fhir.documentreference.undecodable', res.get('id'))
                 break
+        doc = None
+        if not text:
+            for att in attachments:
+                doc = self._ccda_attachment(att.get('url'), pid, mrn)
+                if doc:
+                    text = doc['text']
+                    break
         tcodes = (res.get('type') or {}).get('coding') or []
         disp = next((c.get('display') for c in tcodes if c.get('display')), None)
         loinc = next((c.get('code') for c in tcodes if 'loinc' in str(c.get('system'))), None)
+        if doc:
+            disp = disp or doc['title']
+            loinc = loinc or doc['doc_type_code']
         enc = next((_ref(e) for e in ((res.get('context') or {}).get('encounter') or [])), None)
-        rec = self._fhir_base('notes', r, res, folder, pid, mrn, keys, 'fhir_documentreference', event=res.get('date'), recorded=res.get('date'),
-                              encounter=enc, signed=res.get('date'))
+        date = res.get('date') or (doc and doc['effective'])
+        rec = self._fhir_base('notes', r, res, folder, pid, mrn, keys, 'fhir_documentreference', event=date, recorded=date,
+                              encounter=enc, signed=date)
         rec.update({'note_id': f'fhir:{folder}:{res.get("id")}', 'note_type': _snake(disp) or loinc, 'loinc_document_code': loinc,
-                    'note_status': 'signed' if res.get('status') == 'current' else res.get('status'), 'signed_date': _day(res.get('date')),
-                    'authored_time': _iso(res.get('date')), 'text': text})
+                    'note_status': 'signed' if res.get('status') == 'current' else res.get('status'), 'signed_date': _day(date),
+                    'authored_time': _iso(date), 'text': text})
+        if res.get('id'):
+            rec['source_document_id'] = 'DocumentReference/' + res['id']
+        title = res.get('description') or next((a.get('title') for a in attachments if a.get('title')), None)
+        if title:
+            rec['source_document_title'] = title
+        if doc:
+            rec.update(title=doc['title'], source_document_id=doc['document_id'],
+                       source_document_file=doc['relpath'], source_document_sha256=doc['sha256'])
+            rec['_lineage'].append({'table': 'ccda_document', 'file': doc['relpath'], 'row': doc['_row']})
         return 'notes', rec, None
 
     def _fhir_appt(self, r, res, folder, pid, mrn, keys, presence=True):
@@ -2429,7 +2519,8 @@ def _frequency(sig):
 
 def _res(r):
     try:
-        v = json.loads(r.get('_resource') or r.get('resource') or '{}')  # landing._ident strips the leading underscore
+        # The landing record still keeps the original FHIR resource unchanged.
+        v = json.loads(r.get('resource_resolved') or r.get('_resource') or r.get('resource') or '{}')
         return v if isinstance(v, dict) else {}
     except (TypeError, ValueError):
         return {}

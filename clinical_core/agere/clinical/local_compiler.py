@@ -12,6 +12,7 @@ words it could not interpret, so the fallback is explicit and measurable.
 """
 import re
 from collections import Counter, defaultdict
+from datetime import date
 
 from . import concepts, source_profile
 
@@ -872,6 +873,9 @@ def _compile(question, profile, as_of, engines=True):
     vbc_plan = _vbc_question(q, r, profile, as_of, info, terms)
     if vbc_plan is not None:
         return vbc_plan
+    received_encounters = _received_encounter_count(q, r.low, profile, as_of, info)
+    if received_encounters is not None:
+        return received_encounters
     literal = _literal_stream_question(q, r, profile, as_of, info)
     if literal is not None:
         return literal
@@ -1752,6 +1756,69 @@ def _population_question(q, r, profile, as_of, info):
 
 
 # ---- literal data-dictionary questions -> governed SQL --------------------------
+_RECEIVED_ENCOUNTER_TYPES = {
+    'encounter': None,
+    'emergency department visit': 'emergency_visit',
+    'ed visit': 'emergency_visit',
+    'inpatient admission': 'inpatient_admission',
+    'primary care visit': 'primary_care_visit',
+    'telehealth encounter': 'telehealth_contact',
+    'telehealth contact': 'telehealth_contact',
+}
+_RECEIVED_ENCOUNTER_NAMES = '|'.join(_RECEIVED_ENCOUNTER_TYPES)
+_RECEIVED_ENCOUNTER_PERIOD = (
+    r'(?P<start_word>from|between) (?P<start>\d{4}-\d{2}-\d{2}) '
+    r'(?P<end_word>through|to|and) (?P<end>\d{4}-\d{2}-\d{2})'
+)
+_RECEIVED_ENCOUNTER_PEOPLE = re.compile(
+    (r'(?P<measure>how many (?:unique |distinct )?(?:patients|people|persons)) (?:had|with) (?:an? |any )?'
+     rf'(?P<source>recorded (?P<kind>{_RECEIVED_ENCOUNTER_NAMES})) {_RECEIVED_ENCOUNTER_PERIOD}'
+     r'[?.]?(?: (?P<grain>count (?:people|patients) once)[?.]?)?').replace(' ', r'\s+')
+)
+_RECEIVED_ENCOUNTER_ROWS = re.compile(
+    (rf'(?P<measure>how many|count(?: the)?) (?P<source>recorded (?P<kind>{_RECEIVED_ENCOUNTER_NAMES})s)'
+     r'(?: were there| are there)? '
+     + _RECEIVED_ENCOUNTER_PERIOD
+     + r'[?.]?(?: (?P<grain>count (?:all |each )?encounter records?)[?.]?)?').replace(' ', r'\s+')
+)
+
+
+def received_encounter_grain(low, as_of):
+    """Read the encounter group, grain and date window without dropping extra qualifiers."""
+    people = _RECEIVED_ENCOUNTER_PEOPLE.fullmatch(low)
+    match = people or _RECEIVED_ENCOUNTER_ROWS.fullmatch(low)
+    if not match or (match['start_word'] == 'between') != (match['end_word'] == 'and'):
+        return None
+    try:
+        start, end = date.fromisoformat(match['start']), date.fromisoformat(match['end'])
+    except ValueError:
+        return None
+    if end < start or str(end) > as_of:
+        return None  # An exact requested window may extend beyond this source snapshot.
+    concept = _RECEIVED_ENCOUNTER_TYPES[' '.join(match['kind'].split())]
+    return match, concept, bool(people)
+
+
+def _received_encounter_count(question, low, profile, as_of, info):
+    """Count the received EHR encounters at the explicitly requested grain."""
+    received = (profile.get('streams') or {}).get('encounters') or {}
+    scope = received_encounter_grain(low, as_of) if received.get('records') else None
+    if not scope:
+        return None
+    match, concept, people = scope
+    start, end = match['start'], match['end']
+    count = 'COUNT(DISTINCT patient_id)' if people else 'COUNT(*)'
+    sql = f"SELECT {count} FROM encounter WHERE event_date BETWEEN '{start}' AND '{end}'"
+    if concept:
+        sql += f" AND type_concept = '{concept}'"
+    unit = 'Unique patients' if people else 'Encounter records'
+    detail = f'{unit} for received {match["kind"]} events from {start} through {end}, using the event date'
+    return {'interpretation': question, 'coverage': 'supported_observation', 'unmet_requirements': [],
+            'nodes': [{'id': 'answer', 'operation': 'sql', 'inputs': [],
+                       'parameters': {'query': sql, 'returns': 'count'}, 'purpose': detail}]}, {
+                           **info, 'route': 'local_compiler', 'recognised': [detail], 'unexplained': []}
+
+
 def _literal_stream_question(q, r, profile, as_of, info):
     low = r.low
     clinical = [a for al in (*CONDITION_ALIASES.values(), *MEASUREMENT_ALIASES.values()) for a in al if len(a) > 3]
@@ -3201,10 +3268,12 @@ KNOWLEDGE_INTENT = (
     r"tell me (?:about|how|what|why)|give (?:me )?(?:an? )?(?:overview|primer|summary|rundown)|help me understand|what do you know about)\b|"
     r"^(?:how|why) (?:does|do|did|is|are|was|were|would|should|can|could|will|has|have)\b|"
     r"^what(?:'s| is| are| was| were| does| do)\b|^who (?:is|are|was|were|owns|runs|founded)\b|^which (?:companies|firms|organi[sz]ations|models|programs)\b|"
+    r"^what (?:role|(?:denial )?reason|requirements?) (?:does|do|must|is|are)\b|"
     r"^(?:is|are|does|do|did) (?:there |the )?(?:evidence|research|studies|data show)\b|^(?:does|do|did) [a-z0-9' -]{2,60} (?:work|save money|reduce|improve)\b|"
     r"\b(?:difference|differences|distinction|compare|comparison|contrast)\b|\bvs\.?(?=\s)|\bversus\b|\bpros and cons\b|"
     r"\bwhat works\b|\bevidence (?:on|for|that|about)\b")
 KNOWLEDGE_DOMAIN = (
+    r"\b(?:ncci|cms[- ]0057[- ]f|cms165(?:v\d+)?|hrsn screening tool)\b|"
     r"\bmssp\b|\bshared savings\b|\bacos?\b|\baccountable care\b|\breach\b|\bdirect contracting\b|\bnext ?gen(?:eration)?\b|\bpioneer\b|"
     r"\bmedicare advantage\b|\bma (?:plans?|enrollment|benchmarks?|payment|star)\b|\bpart [cd]\b|\bmedicaid (?:managed care|mcos?|vbp|value|expansion)\b|\bmanaged care\b|"
     r"\bcapitat\w*\b|\bglobal (?:risk|budget|cap)\w*\b|\bfull[- ]risk\b|\bpercent of premium\b|\btwo[- ]sided\b|\bupside[- ]only\b|\bdownside risk\b|\brisk corridors?\b|"
@@ -3236,7 +3305,16 @@ KNOWLEDGE_DATA = (
 
 def _knowledge_question(question):
     low = ' '.join(str(question).lower().replace('’', "'").split())
-    if not (re.search(KNOWLEDGE_INTENT, low) and re.search(KNOWLEDGE_DOMAIN, low)) or re.search(KNOWLEDGE_DATA, low):
+    from . import healthcare_learning
+    if healthcare_learning.public_research(question):
+        return _knowledge_graph(question)
+    if not re.search(KNOWLEDGE_INTENT, low) or re.search(KNOWLEDGE_DATA, low):
+        return None
+    from ..tiered import knowledge
+
+    if not (re.search(KNOWLEDGE_DOMAIN, low) or knowledge.requested_guideline(question)
+            or any(entry['learning']['review_status'] == 'research_source_summary'
+                   for entry in healthcare_learning.matching(question, exact=False))):
         return None
     return _knowledge_graph(question)
 

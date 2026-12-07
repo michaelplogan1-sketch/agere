@@ -361,10 +361,10 @@ FOLLOWUP_MARKERS = re.compile(r"^(?:now|and|also|only|just|what about|how about|
 def _bounded_only(planning):
     """Mike 2026-11-13: an unbounded run must never happen. Called where the older deep path (no time limit) would
     start after every tier and the bounded frontier takeover have declined. Raises unless that path is switched on."""
+    from .question_input import BoundedInvestigationIncomplete
     from ..tiered import app as tiered_app
     if planning == 'auto' and tiered_app.enabled() and os.environ.get('AGERE_DEEP_PATH', 'on') == 'off':
-        raise QuestionNotUnderstood('No method answered this inside the time limit, including the frontier model. '
-                                    'Ask a narrower question (one measure, one period, or one patient).')
+        raise BoundedInvestigationIncomplete('The bounded warehouse investigation ended before completing the answer.')
 
 
 def is_followup(text):
@@ -378,7 +378,53 @@ ANAPHORIC_FOLLOWUP = re.compile(r"^(?:and\s+)?(?:(?:the\s+)?same(?:\s+thing)?\s+
                                 r"what(?:'s|\s+is|\s+was)\s+(?:that|it|this)\s+(?:per\s+member\s+per\s+month|pmpm)\b)")
 
 
-def requires_saved_cohort(question, catalog=None):
+_MONTH_NAME = r'(?:january|february|march|april|may|june|july|august|september|october|november|december)'
+_LOCAL_MONTH_RANGE = re.compile(r'\b' + _MONTH_NAME + r'(?:\s+\d{4})?\s*(?:through|to|[-–—])\s*'
+                                + _MONTH_NAME + r'\s+\d{4}\b')
+
+
+def _local_scope_wording(text, original):
+    """Remove only demonstratives bound by this request, for routing analysis alone."""
+    raw = ' '.join(original.lower().split())
+    # A dated range supplies its own temporal antecedent. A population reference
+    # elsewhere in the same question must still resolve against the saved result.
+    window = _LOCAL_MONTH_RANGE.search(raw)
+    # A repeated individual within two explicitly defined periods is a join key.
+    if re.search(r'\b(?:attributed|enrolled|eligible|covered)\b', raw):
+        text = re.sub(r'\b(?:the )?same (patient|person|member)(?= (?:was |is |had been )?(?:also )?'
+                      r'(?:attributed|enrolled|eligible|covered)\b[^.!?;]{0,80}\b(?:month|quarter|year|period)\b)',
+                      r'the individual', text)
+    if window:
+        qualifier = r'\b(?:these|those)\s+(?:(?:\d+|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)\s+)?months\b'
+        if re.search(qualifier, raw[window.end():]):
+            text = re.sub(qualifier, 'the specified months', text)
+    # The user may define the index after describing the requested calculations.
+    defined_index = re.search(r'\bdefine\s+(?:the\s+)?[^.!?;]{0,60}\bindex\s+as\s+'
+                              r'(?:a|an|all|each|every|distinct)\s+[^.!?;]{3,}', raw)
+    if defined_index:
+        text = re.sub(r'\b(?:these|those)\s+index\s+(stays|admissions|discharges|visits|events)\b',
+                      r'qualifying index \1', text)
+    # A completed count or explicitly introduced set supplies the subset for
+    # the next sentence. Leave ordinary possessives and other references alone.
+    for clause in re.finditer(r'(?:^|[.!?]\s+)([^.!?]+)[.?]\s+(?:of|among)\s+'
+                              r'(those|them)(\s+(?:paired|eligible|qualifying)\s+(?:stays|visits|members|patients))?\s*,', raw):
+        definition = clause[1]
+        if re.search(r'\b(?:those|these|them|they|their)\b', definition) and not defined_index:
+            continue
+        if not (re.search(r'\b(?:consider|select|identify|count)\s+all\b', definition) or
+                re.search(r'\bhow many\b[^?]*\b(?:have|has|had|with)\b', definition)):
+            continue
+        referent=r'\b(?:of|among)\s+'+re.escape(clause[2])+re.escape(clause[3] or '')+r'\s*,'
+        text = re.sub(referent,'within the stated set,',text,count=1)
+        # When the period is explicitly an inpatient group's own start and
+        # discharge, 'same patient' specifies the join between its events.
+        if re.search(r'\binpatient groups?\b', definition):
+            text = re.sub(r'\bfor the same patient(?=\s+within\s+(?:its\s+)?start\s+through\s+discharge\b)',
+                          'by patient identity',text)
+    return text
+
+
+def requires_saved_cohort(question, catalog=None, *, original=None):
     """Detect an external reference, not every occurrence of a pronoun.
 
     A named population followed by a linked clause supplies a local antecedent,
@@ -386,22 +432,69 @@ def requires_saved_cohort(question, catalog=None):
     the unchanged question still needs full interpretation by the planner.
     Explicit references to earlier results always require saved context.
     """
-    text = ' '.join(question.lower().split())
+    text = _local_scope_wording(' '.join(question.lower().split()), original or question)
+    # A second event linked to an index event by patient identity is a join key.
+    # Leave an independently mentioned saved cohort in the string for the checks below.
+    if re.search(r'\b(?:index|first|initial|qualifying)\b[^.!?;]{0,65}\b(?:discharges?|admissions?|stays?|visits?|claims?|tests?|orders?|fills?)\b', text):
+        text = re.sub(r'(\b(?:followed|preceded|subsequent|later|earlier|within|before|after)\b'
+                      r'[^.!?;]{0,100}\b(?:visits?|events?|returns?|admissions?|stays?|fills?|tests?|claims?)\b)'
+                      r'\s+(?:for|of|in) (?:the )?same (?:patient|member|person)\b', r'\1', text)
+    # A temporal event pair can specify its own join key. Remove only the local
+    # identity qualifier from reference detection. The planner still receives
+    # the entire original question, including any separate saved-set reference.
+    text = re.sub(r'\b((?:next|subsequent|repeat|return(?:ing)?|follow[- ]?up)\b'
+                  r'[^.!?;]{0,120}\b(?:after|later|within|following)\b[^.!?;]{0,50}?)'
+                  r'\b(?:for|of|in) (?:the )?same (?:patient|member|person)\b',
+                  lambda m: m[1] if re.search(
+                      r'\b(?:index|discharges?|admissions?|visits?|encounters?|claims?|measurements?|labs?|fills?|prescriptions?)\b',
+                      text[:m.start()]) else m[0], text)
+    # A source-identified encounter supplies the patient in a later sentence.
+    if re.search(r'\b(?:VG|WH[A-Z]*-E)-[a-z0-9]{8,}\b', original or question, re.I):
+        text = re.sub(r'\bthe same (?:patient|member|person)\b', 'the encounter patient', text)
     if ANAPHORIC_FOLLOWUP.match(text) or group_edit(text): return True
     if re.search(r'\b(?:this|that|the saved)\s+(?:group|cohort|population)\b', text): return True
-    if re.search(r'\b(?:previous|prior|earlier|last|saved|same)\s+'
-                 r'(?:answer|result|analysis|cohort|population|list|patients?|members?)\b', text):
-        return True
+    prior = re.search(r'\b(?:previous|prior|earlier|last|saved|same)\s+'
+                      r'(?:answer|result|analysis|cohort|population|list|patients?|members?)\b', text)
+    if prior:
+        # Comparing repeated measurements gives 'last result' a local referent.
+        # An explicit previous answer or saved population still means conversation history.
+        wording = (original or text).lower()
+        before_last = wording.partition('last result')[0]
+        local_result = (prior.group() == 'last result' and re.search(r'\b(?:results|readings|measurements|tests)\b', before_last)
+                        and re.search(r'\b(?:first|baseline|earliest|initial)\b', wording)
+                        and not re.search(r'\b(?:previous|prior|saved) (?:answer|analysis|cohort|population)\b', wording))
+        if not local_result:
+            return True
     reference = re.search(r'\b(?:them|those|these|they|their)\b', text)
     if not reference:
         return False
+    # A pronoun may refer to a group defined in this request. Evaluate the
+    # original wording because a superlative or a "for each" paraphrase can
+    # remove the antecedent. Explicit saved/previous references were checked above.
+    raw = ' '.join((original or question).lower().split())
+    if not re.search(r'\b(?:previous|prior|saved|earlier|that|this)\s+(?:answer|group|cohort|population|list)\b', raw):
+        identified = re.match(r'^(?:for|among|of)\s+(?:each|every|all|the|qualifying|index)\s+'
+                              r'(?:[\w-]+\s+){0,4}(?:person|people|patient|member|discharges?|visits?|encounters?|orders?|claims?)\b', raw)
+        if identified and re.search(r'\b(?:with|who|whose|qualifying|recorded|had|followed)\b', raw[:raw.find(reference.group())]):
+            return False
+        repeated = re.search(r'\b(?:those|these)\s+(patients|members|discharges|visits|claims|orders|fills)\b', raw)
+        if repeated and re.search(r'\b(?:eligible|qualifying|index|with|whose|followed)\b[^.!?;]{0,95}\b'
+                                  + repeated.group(1) + r'\b', raw[:repeated.start()]):
+            return False
     # "at least two of these three: A, B, C": the pronoun introduces a list that follows it (a local antecedent), not an earlier result.
     if re.match(r'(?:these|those)\s+(?:(?:\d+|one|two|three|four|five|six|seven|eight)\s*)?(?:\w+\s*)?:', text[reference.start():]):
+        return False
+    # A source can report a locally named person's statement (including
+    # coordinated or contrasted clauses). Personal pronouns inside that account
+    # do not select a saved cohort. Explicit external references were checked above.
+    if reference.group() in ('them', 'they', 'their') and re.search(
+            r'\b(?:notes?|reports?|letters?|documents?|records?)\s+(?:say|says|state|states|describe|describes|report|reports|document|documents|mention|mentions)\s+'
+            r'(?:that\s+)?(?:the|a|an|each)\s+(?:patient|member|person|clinician|caregiver)\b[^?;]*$', text[:reference.start()]):
         return False
     # Source vocabulary, not disease/program-specific question patterns.
     from .request_language import SOURCES
     nouns = set(SOURCES) | {source for source, _ in SOURCES.values()}
-    nouns.update(('patient', 'member', 'beneficiary', 'beneficiaries', 'population', 'cohort',
+    nouns.update(('results', 'readings', 'observations', 'specimens', 'measurements', 'dispensings', 'prescriptions', 'transactions', 'appointments', 'reports', 'discharges', 'encounters', 'visits', 'admissions', 'patient', 'member', 'beneficiary', 'beneficiaries', 'population', 'cohort',
                   'clinician', 'clinicians', 'physician', 'physicians', 'provider', 'providers',
                   'practice', 'practices', 'hospital', 'hospitals', 'facility', 'facilities',
                   'payer', 'payers', 'contract', 'contracts', 'user', 'users', 'claimant', 'claimants', 'enrollee', 'enrollees',
@@ -414,8 +507,15 @@ def requires_saved_cohort(question, catalog=None):
     antecedent = re.search(r'\b(?:' + '|'.join(re.escape(n) for n in sorted(nouns, key=len, reverse=True))
                            + r')\b', text[:reference.start()])
     if antecedent is None:
+        # A leading 'of those with [criterion], how many ...' defines a new population locally.
+        defined = re.match(r'^(?:of|among) those (?:with|who|whose) ([^?;]+?),?\s+(?:how many|what|which)\b', text)
+        if defined and not re.search(r'\b(them|those|these|they|their)\b', defined[1]):
+            return False
         return True
     link = text[antecedent.end():reference.start()]
+    if reference.group() == 'they' and re.search(
+            r'\b(?:say|says|said|report|reported|mention|mentioned|indicate|stated|when|if|although)\s*$', link):
+        return False
     # "Which patients look like they have ...": a seeming verb between the population and the pronoun keeps it local.
     if reference.group() in ('they', 'their', 'them') and re.match(r'\s*(?:look|looks|seem|seems|appear|appears)\b', link):
         return False
@@ -947,9 +1047,14 @@ def _stated_absence(stack, question, exc):
 
 def handle_compose(stack,body,hosted_factory=None):
     from . import clarification
-    with clarification.interaction(body.get('interaction_mode','interactive')):
+    from ..tiered import bottles, store
+    with (store.bind_stack(getattr(stack,'path',None)),
+          bottles.bind(getattr(stack, 'tiered_bottles_path', None)),
+          clarification.interaction(body.get('interaction_mode','interactive'))):
         if 'clarification_response'in body:return _resume_compose(stack,body)
-        return _handle_compose(stack,body,hosted_factory=hosted_factory)
+        from . import ask_context
+        with ask_context.request(stack, body.get('question')):
+            return _handle_compose(stack,body,hosted_factory=hosted_factory)
 
 
 def _resume_compose(stack,body):
@@ -962,22 +1067,31 @@ def _resume_compose(stack,body):
     conv=check_id(body['conversation_id'])
     row,reply,cached=clarification.claim(stack.path,conv,response['id'],{k:v for k,v in response.items()if k!='id'})
     if cached is not None:
-        return {**cached,'cache_hit':True,'new_paid_api_calls':0,
+        # A continuation saved by an earlier release keeps its original answer and costs.
+        from . import answer_release
+        from .answer_check import checked_public
+        cached = checked_public(row['question'], cached, row['checkpoint'].get('ask_context'), cached=True)
+        decision = cached.get('release_decision') or answer_release.assess(
+            row['question'], cached, row['checkpoint'].get('ask_context'))
+        return {**cached,'release_decision':decision,'cache_hit':True,'new_paid_api_calls':0,
             'clarification_replay':{'new_paid_api_calls':0,'new_api_estimate_usd':0,'original_result_preserved':True,
                 'original_phase_paid_api_calls':cached.get('new_paid_api_calls'),
                 'original_phase_economics':cached.get('planning_economics')}}
     probe=cost_telemetry.start(row['question']);t0=time.time()
     try:
-        result=clarification.resume_investigator(stack,row['checkpoint'],reply,origin=row.get('origin'))
-        result['clarification_history']=[*row.get('history',[]),{'id':row['id'],'slot':row['checkpoint']['pause']['request']['slot'],
-            'response':reply,'authority':'user_intent_only','source_facts_established':False,
-            'previous_phase_accounting':row['phase_accounting']}]
-        resolution={'standalone':row['checkpoint']['question'],'method':'clarification_resumed','follow_up':True,
-            'frame':None,'edits':['Resolved intent: '+row['checkpoint']['pause']['request']['slot']],
-            'reason':'Continued the same saved investigation; completed native tools were restored without execution.'}
-        if row['checkpoint'].get('kind') == 'registered_input':
-            resolution['reason']='The selected server-registered input continues the original request; the choice supplies intent, not new source facts.'
-        out=_finish_compose(stack,{**row.get('request_options',{}),**body},row['question'],conv,resolution,result,probe,t0)
+        from . import ask_context
+        with ask_context.request(stack, row['question'], row['checkpoint'].get('ask_context')) as context:
+            context['intents'].append({'slot':row['checkpoint']['pause']['request']['slot'], 'reply':reply})
+            result=clarification.resume_investigator(stack,row['checkpoint'],reply,origin=row.get('origin'))
+            result['clarification_history']=[*row.get('history',[]),{'id':row['id'],'slot':row['checkpoint']['pause']['request']['slot'],
+                'response':reply,'authority':'user_intent_only','source_facts_established':False,
+                'previous_phase_accounting':row['phase_accounting']}]
+            resolution={'standalone':row['checkpoint']['question'],'method':'clarification_resumed','follow_up':True,
+                'frame':None,'edits':['Resolved intent: '+row['checkpoint']['pause']['request']['slot']],
+                'reason':'Continued the same saved investigation; completed native tools were restored without execution.'}
+            if row['checkpoint'].get('kind') == 'registered_input':
+                resolution['reason']='The selected server-registered input continues the original request; the choice supplies intent, not new source facts.'
+            out=_finish_compose(stack,{**row.get('request_options',{}),**body},row['question'],conv,resolution,result,probe,t0)
         clarification.finish(stack.path,row['id'],result=out)
         return out
     except Exception as exc:
@@ -990,6 +1104,8 @@ def _resume_compose(stack,body):
 def _handle_compose(stack, body, hosted_factory=None):
     """Run /api/stack/compose with optional conversation context. Logging matches the single-question route."""
     from . import answer_log, learning, clarification
+    from .question_input import BoundedInvestigationIncomplete
+    continuation_cohort, continuation_origin, continuation_question = None, None, None
     question, conv = str(body.get('question', '')), False
     resolution, t0 = None, time.time()
     hosted_usd, hosted_calls = 0.0, 0
@@ -1000,21 +1116,121 @@ def _handle_compose(stack, body, hosted_factory=None):
         question, planning, conv = compose_shape(body)
         from . import patient_ids  # chart reader: "his last fill" -> the prior turn's patient id; sets patient_ids.current_prior()
         question = patient_ids.rebind(stack.path, conv or None, question)
+        if planning == 'auto' and not body.get('answer_context_id'):
+            from ..tiered import knowledge
+            from . import healthcare_learning, local_compiler
+
+            compiled = local_compiler._knowledge_question(question)
+            if compiled and (knowledge.requested_guideline(question) or healthcare_learning.matching(question)):
+                feedback = learning.feedback_identity(stack.path, question)
+                result = stack.run_graph(compiled[0], question=question)
+                if result['answer']['status'] == 'answered' and feedback == learning.feedback_identity(stack.path, question):
+                    result.setdefault('planner_receipt', {}).update(
+                        final_tier='reviewed_healthcare_knowledge', feedback_identity=feedback)
+                    resolution = ({'standalone': question, 'method': 'source_bound_knowledge', 'frame': None,
+                                   'follow_up': False, 'edits': [],
+                                   'reason': 'Matched the question to its versioned public sources.'} if conv else None)
+                    return _finish_compose(stack, body, question, conv, resolution, result, probe, t0)
+            from ..tiered import structured_source
+            native = (structured_source.named_attribution(question) or structured_source.native_attribution_count(question)
+                      or structured_source.native_claim_remittance(question) or structured_source.native_roster_egfr_count(question))
+            if native is None and getattr(stack, 'synthetic_native_workspace', False):
+                from ..tiered import source_composition, warehouse_gpt
+
+                if not warehouse_gpt.registered_scope(None):
+                    native = source_composition.answer(question, native_lab_only=True)
+            if native is not None:
+                resolution = ({'standalone':question,'method':'scoped_received_records','frame':None,'follow_up':False,
+                               'edits':[],'reason':'Bound the question to the requested periods and received records.'} if conv else None)
+                return _finish_compose(stack,body,question,conv,resolution,native,probe,t0)
+            from .transitions_of_care import is_plan_command
+            if is_plan_command(question):
+                result = stack.compose(question)
+                resolution = ({'standalone': question, 'method': 'discharge_plan_reader', 'frame': None,
+                               'follow_up': False, 'edits': [], 'reason': 'Read documented follow-up by discharge episode.'}
+                              if conv else None)
+                return _finish_compose(stack, body, question, conv, resolution, result, probe, t0)
+            from .record_lookup import lookup
+            from ..tiered import warehouse_gpt
+            from .record_lookup import parse as exact_record_scope
+            first_line = warehouse_gpt.subscription_planner(first_line=True) and warehouse_gpt.registered_scope(None)
+            exact_record = lookup(stack, question) if not first_line or exact_record_scope(question) else None
+            if exact_record is not None:
+                resolution = {'standalone': question, 'method': 'scoped_record_lookup', 'frame': None,
+                              'follow_up': False, 'edits': [],
+                              'reason': 'Bound the named patient and source criteria to the received snapshot.'} if conv else None
+                return _finish_compose(stack, body, question, conv, resolution, exact_record, probe, t0)
+            from .hba1c_cohort import try_ask as hba1c_worklist
+            from .workflow_contract import analysis_clause
+            analytical = analysis_clause(question)
+            hba1c = hba1c_worklist(stack, analytical)
+            if hba1c is not None:
+                hba1c['question'] = question
+                resolution = ({'standalone':question,'method':'native_hba1c_worklist','frame':None,'follow_up':False,
+                               'edits':[],'reason':'Latest usable lab result and explicit threshold.'} if conv else None)
+                return _finish_compose(stack,body,question,conv,resolution,hba1c,probe,t0)
+            from .shared_planner import try_sepsis
+            scoped_sepsis = try_sepsis(stack, question)
+            if scoped_sepsis is None and analytical != question:
+                scoped_sepsis = try_sepsis(stack, analytical)
+            if scoped_sepsis is not None:
+                scoped_sepsis['question'] = question
+                resolution = {'standalone':question, 'method':'shared_planner','frame':None,'follow_up':False,'edits':[],
+                              'reason':'Hospital and discharge period bound to the registered sepsis measure.'} if conv else None
+                return _finish_compose(stack,body,question,conv,resolution,scoped_sepsis,probe,t0)
+            from ..tiered.hf_care_review import try_ask as try_hf_care_review
+            hf_result = try_hf_care_review(stack, analytical)
+            if hf_result is not None:
+                hf_result['question'] = question
+                resolution = {'standalone': question, 'method': 'shared_planner', 'frame': None,
+                              'follow_up': False, 'edits': [],
+                              'reason': 'Bound the HF review and simulated follow-up to the current warehouse snapshot.'} if conv else None
+                return _finish_compose(stack, body, question, conv, resolution, hf_result, probe, t0)
         from .question_input import QuestionNotUnderstood
         from ..deliverables import answer_context
         # A question that names a patient ("Does P-5003 want CPR if their heart stops?") refers to that patient, not a saved cohort.
         from . import phrasing  # follow-up routing reads the question in its canonical wording ("By line of business, how much ..." is not an edit)
         routing = (phrasing.variants(question) or [question])[0]
-        refers = requires_saved_cohort(routing) and not patient_ids.names_a_patient(question)
+        refers = requires_saved_cohort(routing, original=question) and not patient_ids.names_a_patient(question)
         if refers and getattr(stack, 'shared_request_planning', False) is True:
             from .request_plan import Catalog
-            refers = requires_saved_cohort(routing, Catalog.load(stack.path))
+            refers = requires_saved_cohort(routing, Catalog.load(stack.path), original=question)
+        if refers and not body.get('answer_context_id') and planning == 'auto' and getattr(stack, 'shared_request_planning', False):
+            history = prior_context(stack.path, conv) if conv and body.get('scope') != 'warehouse' else None
+            if history is None:
+                from . import population_scope
+                from ..tiered import registered_documents, warehouse_gpt
+                if (body.get('scope')=='warehouse' and registered_documents.public_request(question)
+                        and warehouse_gpt.registered_scope(None)):
+                    refers = False
+                elif (not population_scope.EXTERNAL.search(question)
+                        and not population_scope.POPULATION_REFERENCE.search(question)
+                        and body.get('scope') == 'warehouse'
+                        and registered_documents.exact_subject(question)):
+                    refers = False
+                elif population_scope.local_population(question):
+                    refers = False
+                else:
+                    paused = population_scope.missing_population(stack, question)
+                    resolution = {'standalone':question, 'method':'population_scope', 'follow_up':False,
+                                  'edits':[], 'frame':None, 'reason':'The referenced population has no bound result.'}
+                    return _finish_compose(stack, body, question, conv, resolution, paused, probe, t0)
         if not refers and not body.get('answer_context_id'):
             pending_input = clarification.registered_input_pause(stack, question)
             if pending_input is not None:
                 resolution={'standalone':question,'method':'registered_input_selection','frame':None,
                             'follow_up':False,'edits':[],'reason':'Required versioned input is unresolved; no analysis was run.'}
                 return _finish_compose(stack, body, question, conv, resolution, pending_input, probe, t0)
+            if planning == 'auto' and getattr(stack, 'shared_request_planning', False):
+                from .engine_suite import registered_input_command
+                from .shared_planner import _as_of_of
+                registered, _ = registered_input_command(question, _as_of_of(stack))
+                if registered is not None:
+                    resolution = {'standalone':question,'method':'registered_input','frame':None,
+                                  'follow_up':False,'edits':[],
+                                  'reason':'The question names a versioned input for a registered analysis.'} if conv else None
+                    result = stack.compose(question)
+                    return _finish_compose(stack, body, question, conv, resolution, result, probe, t0)
         if conv is False:
             if refers:
                 raise QuestionNotUnderstood('This question refers to a previous cohort. Open that conversation or ask a complete question; no whole-population substitution was run.')
@@ -1079,14 +1295,19 @@ def _handle_compose(stack, body, hosted_factory=None):
                               'edits': [note], 'reason': note, 'hosted_receipt': None}
             else:
                 shared_edit = bool(explicit_context) or (body.get('scope') != 'warehouse' and
-                    (refers or bool(re.match(r'^(?:only|exclude|excluding|remove|group by|by)\b', routing, re.I))))
+                    (refers or (saved and bool(re.match(r'^(?:only|exclude|excluding|remove|group by|by)\b', routing, re.I)))))
                 if shared and shared_edit:
                     if not saved:
-                        raise QuestionNotUnderstood('No saved cohort is available for this edit. Ask a complete question first.')
+                        from . import population_scope
+                        paused = population_scope.missing_population(stack, question)
+                        return _finish_compose(stack, body, question, conv, resolution, paused, probe, t0)
                     parent = answer_context.load(stack.path, saved['id'], current=True, follow_up=True)
                     selected_scope = body.get('answer_scope', 'result')
                     if selected_scope=='auto':selected_scope='result'
                     parent = answer_context.reference_scope(parent, selected_scope)
+                    continuation_question = effective_question
+                    continuation_cohort = list(parent['patient_ids'])
+                    continuation_origin = {'parent_context_id':saved['id'], 'scope':selected_scope, 'operations':[]}
                     # Legacy finite transforms remain useful for literal list/count and
                     # grouping. They operate on immutable membership, never text rewrites.
                     bound = answer_context.followup(stack.path, saved['id'], question, scope=selected_scope)
@@ -1145,6 +1366,13 @@ def _handle_compose(stack, body, hosted_factory=None):
                     result['inherited_period'] = temporal
                     result['answer']['limitations'] = [*(result['answer'].get('limitations') or []),
                         'Time period carried from the previous question: '+temporal['phrase']+'.']
+    except BoundedInvestigationIncomplete:
+        from ..tiered import app as tiered_app
+        active_question = continuation_question or (resolution or {}).get('standalone') or question
+        paused = tiered_app.pause_unfinished(stack,question,active_question,continuation_cohort)
+        if continuation_origin:
+            paused['cohort_transform'] = continuation_origin
+        return _finish_compose(stack,body,question,conv,resolution,paused,probe,t0)
     except Exception as exc:
         absent = _stated_absence(stack, resolution['standalone'] if resolution else question, exc)
         if absent is not None:  # every layer declined and the received catalog shows the named data never arrived: the decline states the absence
@@ -1216,10 +1444,33 @@ def _finish_compose(stack,body,question,conv,resolution,result,probe,t0,hosted_c
         econ['follow_up_resolution_usd'] = hosted_usd
         result = {**result, 'planning_economics': econ, 'new_paid_api_calls': (result.get('new_paid_api_calls') or 0) + hosted_calls}
     from ..deliverables import answer_context
+    from . import ask_context
+    context = ask_context.current()
+    if context is not None:
+        if context['source'] != ask_context.snapshot(stack):
+            raise ValueError('Source changed while answering. Run the question against the current snapshot.')
+        answer = result.get('answer') or {}
+        if answer.get('patient_ids'):
+            ids = answer['patient_ids']
+            ask_context.remember('returned_population', {'patient_count':len(set(ids)),
+                                 'source_count':len(answer.get('sources') or []),
+                                 'answer_rows':len(answer.get('table') or [])}, cohort=ids)
+        result.setdefault('planner_receipt', {})['ask_context'] = context
+    from . import answer_release
+    result = answer_release.finalize(question, result, context)
     awaiting=clarification.pending(result)
     if awaiting:
         if conv is False:conv=check_id(None)
         resolution=resolution or {'standalone':question,'method':'clarification','frame':None,'follow_up':False,'edits':[],'reason':'Material user intent is unresolved.'}
+        checkpoint = result['clarification_checkpoint']
+        if context is not None:
+            checkpoint['ask_context'] = context
+        if checkpoint.get('retain_answer'):
+            ref = answer_context.capture(stack.path, resolution['standalone'], result, original_question=question)
+            if ref is None:
+                raise ValueError('The completed results could not be saved for clarification.')
+            result['action_context'] = ref
+            checkpoint['retained_answer'] = ref
         result=clarification.publish(stack.path,conv,question,result,
             request_options={k:body[k]for k in ('delivery_generation',)if k in body})
     try:
@@ -1229,6 +1480,11 @@ def _finish_compose(stack,body,question,conv,resolution,result,probe,t0,hosted_c
         if not awaiting and allow_work and result.get('program_results') and not _evaluating():
             from . import request_program
             request_program.materialize(stack, result)
+        if not awaiting and not any(step.get('kind') == 'deliverable' for step in result.get('workflow') or []):
+            from .workflow_contract import artifact_request
+            step = artifact_request((context or {}).get('original_question') or question)
+            if step:
+                result = {**result, 'workflow': [*(result.get('workflow') or []), step]}
         from ..deliverables.workflow import fulfill
         if not awaiting and allow_work:
             result=fulfill(stack,resolution['standalone'] if resolution else question,result,original_question=question,
@@ -1249,6 +1505,7 @@ def _finish_compose(stack,body,question,conv,resolution,result,probe,t0,hosted_c
             'id': conv, 'turn': n, 'question': question, 'resolved_question': resolution['standalone'],
             'follow_up': resolution['follow_up'], 'method': resolution['method'], 'edits': resolution['edits'],
             'reason': resolution['reason'], 'version': VERSION}}
+    result['execution_path'] = ask_context.execution_path(result, context)
     logged = resolution['standalone'] if resolution else question
     probe.mark('capture')
     answer_log.record(stack.path, logged, result=result, seconds=time.time() - t0, question_id=probe.question_id)
@@ -1285,7 +1542,8 @@ def _finish_compose(stack,body,question,conv,resolution,result,probe,t0,hosted_c
     out = {**result, 'cost_telemetry': telemetry, 'cost_receipt': cost_telemetry.receipt(telemetry, result)}
     finish_harness(stack.path,out)  # complete readers/reviews/artifacts cost, not actor-only savings
     if evaluation.active(): out['evaluation'] = evaluation.receipt()
-    return out
+    from .answer_check import checked_public
+    return checked_public(question, out, context)
 
 
 def _default_hosted(stack):

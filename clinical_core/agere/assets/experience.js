@@ -1,6 +1,5 @@
 /* Visible activity is a projection of the existing request journal, not a timer-driven story. */
 const workStages=[['understand','⌁','Understand'],['compute','∑','Calculate'],['verify','✓','Check'],['reason','✳','Reason'],['respond','↗','Answer']];
-let syncConversationNavigation=()=>{};
 function progressKey(){return crypto.randomUUID().replaceAll('-','')}
 function workingHTML(t){
  return '<div class="working-state" aria-live="off" data-work-key="'+esc(t.progressKey||'')+'"><div class="working-eyebrow"><span class="live-dot"></span>FOLLOWING THE EVIDENCE<span class="working-clock" data-work-clock aria-hidden="true">0:00</span></div><div class="working-title" role="status" aria-live="polite" data-work-title>Preparing your question</div><p class="working-note">The stack chooses an approach, works with the source data, and checks the result. Recorded steps appear below.</p><div class="evidence-path" aria-label="Recorded analysis activity">'+workStages.map(([id,symbol,label])=>'<div class="path-node" data-work-stage="'+id+'" data-reached="false"><div class="node-symbol" aria-hidden="true">'+symbol+'</div>'+label+'</div>').join('')+'</div><div class="work-counts"><span><b data-work-reads>0</b> <span data-work-read-label>queries finished</span></span><span><b data-work-checks>0</b> source checks finished</span><span><b data-work-models>0</b> model attempts recorded</span></div><ol class="work-events" data-work-events aria-label="Recent recorded steps"></ol><p class="work-unavailable" data-work-note>Waiting for the first recorded activity…</p></div>';
@@ -52,16 +51,8 @@ function transcriptHTML(t,i){const a=t.data?.answer||{},headline=a.headline||t.s
 function paintTranscript(i){
  $('#transcript-before').innerHTML=state.turns.slice(0,i).map((t,n)=>transcriptHTML(t,n)).join('');
  $('#transcript-after').innerHTML=state.turns.slice(i+1).map((t,n)=>transcriptHTML(t,n+i+1)).join('');
- document.body.classList.remove('nav-open');$('#history-button').setAttribute('aria-expanded','false');syncConversationNavigation();
 }
 function setupExperience(){
- const compact=matchMedia('(max-width:800px)'),navigation=document.querySelector('.app-sidebar');
- const sync=()=>{navigation.inert=compact.matches&&!document.body.classList.contains('nav-open');navigation.setAttribute('aria-hidden',String(navigation.inert))};
- syncConversationNavigation=sync;
- const toggle=on=>{document.body.classList.toggle('nav-open',on);$('#history-button').setAttribute('aria-expanded',String(on));sync();if(on)$('#close-history').focus();else $('#history-button').focus()};
- compact.addEventListener('change',sync);sync();
- $('#history-button').onclick=()=>toggle(!document.body.classList.contains('nav-open'));$('#close-history').onclick=()=>toggle(false);
- document.addEventListener('keydown',e=>{if(e.key==='Escape'&&document.body.classList.contains('nav-open'))toggle(false)});
  $('#right').addEventListener('toggle',()=>{if($('#right').open&&!$('#right').dataset.loaded){$('#right').dataset.loaded='true';loadBriefing()}});
  fetchJSON('/api/stack/source-atlas').then(d=>{sourceAtlas=d;$('#live-records').textContent=fmt(d.records,0);$('#live-patients').textContent=fmt(d.patients,0);$('#live-sources').textContent=fmt(d.source_categories,0);$('#connection-status').dataset.state='ready';$('#connection-status').innerHTML='<i></i>Warehouse connected'}).catch(()=>{$('#connection-status').textContent='Connection not confirmed'});
 }

@@ -13,6 +13,56 @@ FIELDS = {
 }
 
 
+# Only imperative artifact clauses create work. Analytical predicates stay in the
+# original request and validate() checks any new filters in the artifact brief.
+_ARTIFACT = re.compile(
+    r'(?:^|[,;.!?]\s*|\s+(?:and(?:\s+then)?|then|also)\s+|\s+to\s+then\s+)'
+    r'(?:please\s+)?(?P<brief>(?:create|build|design|generate|prepare|produce|write|make|give me)\s+'
+    r'(?:(?:me|a|an|the|us|one|simple|short|concise|interactive|html|executive|clinical|detailed|frontier|custom)\s+){0,8}'
+    r'(?P<artifact>command cent(?:er|re)|dashboard|evidence explorer|white paper|agent support system|report|brief(?:ing)?|executive summary|summary)\b)', re.I)
+_ACTION = re.compile(r'(?:[,;.]|\s+(?:and|then))\s*(?:and\s+)?(?:then\s+)?(?:spin up|launch|start|send|contact|order|enroll)\b', re.I)
+def artifact_request(question):
+    """Bind an explicit presentation request to its own words."""
+    if not isinstance(question, str):
+        return None
+    for match in _ARTIFACT.finditer(question):
+        start = match.start('brief')
+        clause = question[start:]
+        stop = _ACTION.search(clause)
+        clause = (clause[:stop.start()] if stop else clause).strip().rstrip(' ,;.')
+        if re.search(r"\b(?:do not|don't|never|avoid|without|instead of)\b[^.;!?]{0,80}$", question[:start], re.I):
+            continue
+        command = re.search(r'\b(?:command cent(?:er|re)|dashboard)\b', clause, re.I)
+        explore = match.group('artifact').lower() == 'evidence explorer'
+        proposal = bool(re.search(r'\b(?:design|propose)\b.*\b(?:agent|program|system)\b',clause,re.I))
+        rich = command or explore or proposal or match.group('artifact').lower() == 'white paper' or re.search(r'\b(?:interactive|frontier|custom html)\b', clause, re.I)
+        step = {'kind':'deliverable','template':'command' if command else 'explore' if explore else 'brief',
+                'title':'Command center' if command else match.group('artifact').capitalize(),
+                'quote':clause,'purpose':'proposal' if proposal else 'inspection','unresolved':[]}
+        # For a standalone imperative bind the actual presentation phrase; the
+        # request can still be resolved against its saved analytical scope.
+        if clause == question.strip().rstrip(' ,;.'):
+            step['quote'] = re.sub(r'^\S+\s+', '', clause)
+        validate([step], question)
+        return {**step,'generation':'frontier' if rich else 'saved_report'}
+    return None
+
+
+def analysis_clause(question):
+    """For exact analytical operators, remove only a trailing presentation instruction."""
+    step = artifact_request(question)
+    if not step or step['unresolved']:
+        return question
+    match = _ARTIFACT.search(question)
+    if not match or question[match.start('brief'):].strip(' ,;.') != step['quote']:
+        return question
+    prefix = question[:match.start()].strip(' ,;.')
+    # A report asking for a further analysis is still part of the research question.
+    if re.search(r'\b(?:why|calculate|compare|audit|research|guidelines?|evidence.based|agents?|trend|cost|rate)\b', step['quote'], re.I):
+        return question
+    return prefix or question
+
+
 def initialized(step):
     """A completed initialization has different states for work and monitors.
 

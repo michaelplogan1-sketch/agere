@@ -1,0 +1,351 @@
+import json
+import os
+from pathlib import Path
+import sqlite3
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+import zipfile
+
+from clinical_core.agere.clinical import registered_discharge
+from clinical_core.agere.onboarding.workspace import Workspace
+from clinical_core.agere.tiered import chart_citations, exact_note, latest_observations, original_chart_record, patient_source, store
+
+
+class NativeChartImportAndCitationsTest(unittest.TestCase):
+    def test_complete_sentence_quote_skips_a_standalone_vital_value(self):
+        question = 'Quote the last complete clinical sentence from the dated original note. Give the exact note citation.'
+        note = {'record_id':'original-note','text':('Comfortable supine and walking. '
+                'Lungs clear to auscultation with trace edema. Standing weight 91.2 kg.')}
+        answer = exact_note.literal_sentence(question,note)
+        source, = answer['findings'][0]['sources']
+        self.assertEqual(source,{'record_id':'original-note','field':'text',
+                                 'quote':'Lungs clear to auscultation with trace edema.'})
+        note['text'] += ' His standing weight was 91.2 kg.'
+        answer = exact_note.literal_sentence(question,note)
+        self.assertEqual(answer['findings'][0]['sources'][0]['quote'],'His standing weight was 91.2 kg.')
+
+    def test_explicit_observation_and_medication_order_preserve_record_scope(self):
+        with TemporaryDirectory() as temporary:
+            path = Path(temporary)/'semantic.sqlite3'
+            with sqlite3.connect(path) as db:
+                db.execute('CREATE TABLE record(record_id,patient_id,stream,event_date,payload)')
+                db.executemany('INSERT INTO record VALUES (?,?,?,?,?)',[
+                    ('own','p','labs','2026-01-02',json.dumps({'name':'Potassium','value':4.2,'unit':'mmol/L',
+                                                            'source_observation_id':'Observation/first'})),
+                    ('other','q','labs','2026-01-02',json.dumps({'name':'Potassium','value':5.1,'unit':'mmol/L',
+                                                              'source_observation_id':'Observation/first'})),
+                    ('AGR-000000000000000000000001','p','medication_orders','2026-01-02',
+                     json.dumps({'medication_name':'Apixaban','status':'on-hold',
+                                 'prescription_id':'fhir:fhir:order-one'})),
+                    ('comm','p','labs','2026-01-02',json.dumps({'name':'consult log',
+                        'value':'The clinic reported that the appointment was booked.',
+                        'source_observation_id':'Observation/consult-log'})),
+                    ('v1','p','notes','2026-01-02',json.dumps({'source_system':'fhir:fhir',
+                        'source_document_id':'DocumentReference/one-v1','note_status':'superseded'})),
+                    ('v2','p','notes','2026-01-02',json.dumps({'source_system':'fhir:fhir',
+                        'source_document_id':'DocumentReference/one-v2','note_status':'signed'})),
+                ])
+            token=store.DB_OVERRIDE.set(path)
+            try:
+                lab=('For the dated Potassium result, what number and unit are actually recorded on 2026-01-02 '
+                     'in Observation/first? Cite that exact observation.')
+                response=original_chart_record.answer(lab,'p',[])
+                self.assertIn('4.2 mmol/L',response['answer']['headline'])
+                self.assertEqual(response['record_citations']['sources'][0]['record_id'],'own')
+                self.assertIsNone(original_chart_record.answer(lab.replace('Potassium','Creatinine'),'p',[]))
+                self.assertIsNone(original_chart_record.answer(lab.replace('2026-01-02','2026-01-03'),'p',[]))
+                self.assertIsNone(original_chart_record.answer(lab+' Was this safe?','p',[]))
+                order=('What was the charted order status for Apixaban on 2026-01-02 on order MedicationRequest/order-one? '
+                       'Cite that specific original order and distinguish order status from taking the medicine.')
+                response=original_chart_record.answer(order,'p',[])
+                self.assertIn('on-hold',response['answer']['headline'])
+                self.assertEqual(response['record_citations']['sources'][0]['source_id'],'MedicationRequest/order-one')
+                quote=('In the original chart observation Observation/consult-log on 2026-01-02, what text was recorded '
+                       'for consult log? Quote it verbatim and cite that exact observation.')
+                response=original_chart_record.answer(quote,'p',[])
+                self.assertIn('The clinic reported that the appointment was booked.',response['answer']['headline'])
+                self.assertEqual(response['record_citations']['sources'][0]['record_id'],'comm')
+                versions=('Compare the source note versions DocumentReference/one-v1 and DocumentReference/one-v2 '
+                          'from 2026-01-02. Which version is current and which is superseded? Cite both original notes.')
+                result=exact_note.original_version_status(versions,'p',[])
+                self.assertIn('DocumentReference/one-v1 is superseded',result['answer']['headline'])
+                self.assertIn('DocumentReference/one-v2 is current',result['answer']['headline'])
+                self.assertEqual([source['record_id'] for source in result['record_citations']['sources']],['v1','v2'])
+                self.assertIsNone(exact_note.original_version_status(versions.replace('one-v1','unrelated-v1'),'p',[]))
+            finally:
+                store.DB_OVERRIDE.reset(token)
+
+    def test_explicit_note_phrase_requires_one_contiguous_original_sentence(self):
+        note={'record_id':'original','text':('The patient reports stable appetite this week. '
+               'The pharmacist reviewed the refill record with the patient.')}
+        q='In the original 2026-01-02 note DocumentReference/one, quote the full sentence containing “reviewed the refill”. Cite the exact note.'
+        result=exact_note.literal_sentence(q,note)
+        self.assertEqual(result['findings'][0]['sources'][0]['quote'],
+                         'The pharmacist reviewed the refill record with the patient.')
+        self.assertIsNone(exact_note.literal_sentence(q,{'record_id':'other','text':note['text']+' '+note['text']}))
+
+    def test_note_id_before_sentence_punctuation_binds_the_exact_document(self):
+        candidates = [
+            ('record-1','Nursing reassessment','DocumentReference/reassessment.a','First note'),
+            ('record-2','Nursing reassessment','DocumentReference/reassessment','Previous note'),
+        ]
+        question='What did the nursing note say on November 24, 2026? Cite DocumentReference/reassessment.a.'
+        self.assertEqual(exact_note.named_source(question,candidates),'record-1')
+        self.assertEqual(exact_note.named_source(question.replace('DocumentReference/','fhir:fhir:'),candidates),'record-1')
+        self.assertIsNone(exact_note.named_source(question.replace('reassessment.a','reassessment.b'),candidates))
+
+    def test_display_only_fhir_patient_and_cited_numeric_observation(self):
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / 'delivery'
+            source.mkdir()
+            subject = {'reference': 'Patient/patient-a'}
+            patient = {'resourceType': 'Patient', 'id': 'patient-a',
+                       'name': [{'text': 'Test Patient'}], 'birthDate': '1980-01-02'}
+            specimen = {'resourceType': 'Specimen', 'id': 'sample', 'subject': subject,
+                        'collection': {'collectedDateTime': '2026-11-24T11:13:00-06:00'}}
+            lab = {'resourceType': 'Observation', 'id': 'lab-a', 'subject': subject, 'status': 'final',
+                   'code': {'coding': [{'system': 'http://loinc.org', 'code': '6690-2'}], 'text': 'Leukocytes'},
+                   'effectiveDateTime': '2026-11-24T17:21:00Z', 'specimen': {'reference': 'Specimen/sample'},
+                   'valueQuantity': {'value': 12.1, 'unit': '10*3/uL'}}
+            bundle = {'resourceType': 'Bundle', 'type': 'collection',
+                      'entry': [{'resource': resource} for resource in (patient, specimen, lab)]}
+            path = source / 'bundle.json'
+            original = json.dumps(bundle).encode()
+            path.write_bytes(original)
+            workspace = Workspace.create('fhir display only', str(source), root=root, as_of='2027-02-01')
+            self.assertEqual(workspace.run()['status'], 'ready')
+            self.assertEqual(path.read_bytes(), original)
+            snapshot = json.loads((workspace.dir/'pipeline'/'run.json').read_text())['snapshot']
+            received = json.loads((workspace.dir/'stack'/'run.json').read_text())['snapshot']
+            self.assertEqual(snapshot['as_of'],'2027-02-01')
+            self.assertNotEqual(snapshot['as_of'],received['as_of'])
+            chart = workspace.dir / 'stack' / 'semantic.sqlite3'
+            with sqlite3.connect(chart) as db:
+                pid, = db.execute('SELECT patient_id FROM patient').fetchone()
+            token = store.DB_OVERRIDE.set(chart)
+            try:
+                questions = (
+                    'What was the WBC for Test Patient on November 24, 2026? Include unit and collection time in UTC. Cite the exact observation.',
+                    'What WBC value and unit does Test Patient’s chart record at 17:21 UTC on November 24, 2026? Cite the exact observation.',
+                )
+                answers = [latest_observations.dated_lab_answer(question,pid,'Test Patient') for question in questions]
+            finally:
+                store.DB_OVERRIDE.reset(token)
+            for answer in answers:
+                self.assertIn('12.1 10*3/uL, collected 2026-11-24 at 17:13 UTC', answer['answer']['headline'])
+                self.assertEqual(answer['planner_receipt']['new_paid_api_calls'], 0)
+                citation, = answer['record_citations']['sources']
+                self.assertEqual((citation['source_id'], citation['field'], citation['excerpt']),
+                                 ('Observation/lab-a', 'value', '12.1'))
+
+    def test_fhir_vitals_keep_each_observation_clock_and_record_in_one_encounter(self):
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / 'delivery'
+            source.mkdir()
+            subject = {'reference':'Patient/patient-a'}
+            patient = {'resourceType':'Patient','id':'patient-a','name':[{'text':'Test Patient'}],'birthDate':'1980-01-02'}
+            observations = [dict(resourceType='Observation',id=ref,subject=subject,status='final',
+                encounter={'reference':'Encounter/visit-a'},category=[{'coding':[{'code':'vital-signs'}]}],
+                code={'coding':[{'system':'http://loinc.org','code':'8867-4'}]},
+                effectiveDateTime='2026-11-24T'+clock+':00Z',valueQuantity={'value':value,'unit':'beats/min'})
+                for ref,clock,value in [('pulse-a','17:02',98),('pulse-b','17:41',82),('pulse-c','17:41',86)]]
+            observations.append(dict(observations[0],id='resp-a',
+                code={'coding':[{'system':'http://loinc.org','code':'9279-1'}]},
+                valueQuantity={'value':18,'unit':'/min'}))
+            observations.extend(dict(observations[0],id=ref,
+                code={'coding':[{'system':'http://loinc.org','code':code}]},
+                valueQuantity={'value':value,'unit':unit})
+                for ref,code,value,unit in [
+                    ('oral-a','8331-1',98.6,'[degF]'),
+                    ('height-a','8306-3',63,'[in_i]'),
+                    ('bmi-a','39156-5',23.6,'kg/m2'),
+                ])
+            bundle = {'resourceType':'Bundle','type':'collection','entry':[{'resource':r} for r in [patient,*observations]]}
+            original = json.dumps(bundle).encode()
+            (source/'bundle.json').write_bytes(original)
+            workspace = Workspace.create('FHIR vital provenance',str(source),root=root)
+            self.assertEqual(workspace.run()['status'],'ready')
+            self.assertEqual((source/'bundle.json').read_bytes(),original)
+            chart = workspace.dir/'stack'/'semantic.sqlite3'
+            with sqlite3.connect(chart) as db:
+                pid,=db.execute('SELECT patient_id FROM patient').fetchone()
+            token = store.DB_OVERRIDE.set(chart)
+            try:
+                results = [latest_observations.dated_lab_answer(f'In Test Patient’s history, what heart rates were recorded at {clock} UTC on '
+                           'November 24, 2026? State the value and unit and cite the exact observation.',pid,'Test Patient')
+                           for clock in ('17:02','17:41')]
+                respiratory = latest_observations.dated_lab_answer(
+                    'What respiratory rate and unit did Test Patient have at 17:02 UTC on November 24, 2026? Cite the exact observation.',
+                    pid,'Test Patient')
+                others = [latest_observations.dated_lab_answer(
+                    f'What {name} and unit did Test Patient have at 17:02 UTC on November 24, 2026? Cite the exact observation.',
+                    pid,'Test Patient') for name in ('oral temperature','recumbent height','BMI')]
+            finally:
+                store.DB_OVERRIDE.reset(token)
+            first,second = results
+            self.assertIn('98 beats/min',first['answer']['headline'])
+            self.assertEqual([r['source_id'] for r in first['record_citations']['sources']],['Observation/pulse-a'])
+            self.assertEqual({r['source_id'] for r in second['record_citations']['sources']},
+                             {'Observation/pulse-b','Observation/pulse-c'})
+            self.assertTrue(all(r['planner_receipt']['new_paid_api_calls']==0 for r in results))
+            self.assertIn('18 breaths/min (source unit /min)',respiratory['answer']['headline'])
+            self.assertEqual([r['source_id'] for r in respiratory['record_citations']['sources']],['Observation/resp-a'])
+            for answer,(code,converted,original) in zip(others,[
+                    ('oral-a','37 Cel','98.6'),('height-a','160 cm','63'),('bmi-a','23.6 kg/m2','23.6')]):
+                self.assertIn(converted,answer['answer']['headline'])
+                cited,=answer['record_citations']['sources']
+                self.assertEqual((cited['source_id'],cited['excerpt']),('Observation/'+code,original))
+
+    def test_unresolved_fhir_patient_does_not_publish_an_empty_chart_as_ready(self):
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / 'delivery'
+            source.mkdir()
+            patient = {'resourceType': 'Patient', 'id': 'patient-a', 'name': [{'text': 'Test Patient'}]}
+            bundle = {'resourceType': 'Bundle', 'type': 'collection', 'entry': [{'resource': patient}]}
+            (source / 'bundle.json').write_text(json.dumps(bundle))
+            workspace = Workspace.create('unresolved fhir patient', str(source), root=root)
+            with self.assertRaisesRegex(ValueError, 'No patients could be resolved'):
+                workspace.run()
+            self.assertEqual(workspace.summary()['status'], 'failed')
+
+    def test_registered_discharge_requires_one_dated_complete_medication_list(self):
+        ask = 'What medications were prescribed or continued at discharge on April 14, 2026? Cite the exact notes or orders.'
+        self.assertEqual(registered_discharge.requested_date(ask), '2026-04-14')
+        self.assertIsNone(registered_discharge.requested_date(ask + ' Compare April 16, 2026.'))
+        self.assertIsNone(registered_discharge.requested_date(ask.replace('April 14, 2026', 'April 31, 2026')))
+        self.assertIsNone(registered_discharge.requested_date(ask.replace('Cite the exact notes or orders.', 'Give the names.')))
+
+    def test_discharge_prn_listing_does_not_claim_a_new_prescription(self):
+        sources = [{'title': 'Discharge Summary', 'date': '2026-04-14',
+                    'excerpt': 'Acetaminophen and/or ibuprofen PO PRN for pain'}]
+        for name in ('Acetaminophen', 'Ibuprofen'):
+            claim = f'{name} was prescribed at discharge as needed for pain.'
+            self.assertEqual(
+                chart_citations._discharge_wording(claim, sources, [('completed', '2026-04-14', name)]),
+                f'{name} was listed at discharge as needed for pain.',
+            )
+        self.assertEqual(
+            chart_citations._discharge_wording('Ibuprofen was prescribed at discharge as needed.', sources,
+                                               [('active', '2026-04-14', 'ibuprofen')]),
+            'Ibuprofen was prescribed at discharge as needed.',
+        )
+        self.assertEqual(
+            chart_citations._discharge_wording('Ceftriaxone was prescribed at discharge.', sources,
+                                               [('stopped', '2026-04-14', 'ceftriaxone')]),
+            'Ceftriaxone was prescribed at discharge.',
+        )
+
+    def test_fhir_zip_preserves_bundle_refs_and_links_discharge_note(self):
+        temporary = TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        tmp_path = Path(temporary.name)
+        patient_url = 'urn:uuid:patient-a'
+        patient = {'resourceType': 'Patient', 'id': 'patient-a', 'birthDate': '2017-03-18', 'gender': 'male',
+                   'name': [{'given': ['Test'], 'family': 'Patient'}]}
+        note = {'resourceType': 'DocumentReference', 'id': 'document-a', 'status': 'current',
+                'subject': {'reference': patient_url}, 'date': '2026-04-14',
+                'content': [{'attachment': {'url': 'patient-a/discharge.xml', 'contentType': 'text/xml'}}]}
+        bundle = {'resourceType': 'Bundle', 'type': 'collection',
+                  'entry': [{'fullUrl': patient_url, 'resource': patient},
+                            {'fullUrl': 'urn:uuid:document-a', 'resource': note}]}
+        ccda = '''<ClinicalDocument xmlns="urn:hl7-org:v3">
+          <id root="2.25.1" extension="document-a"/><title>Hospital Discharge Summary</title>
+          <effectiveTime value="20260414"/>
+          <recordTarget><patientRole><id root="2.25.2" extension="%s"/></patientRole></recordTarget>
+          <component><structuredBody><component><section><title>Discharge Medications</title>
+          <text>%s</text></section></component></structuredBody></component>
+          </ClinicalDocument>'''
+        source = tmp_path / 'chart.zip'
+        with zipfile.ZipFile(source, 'w') as archive:
+            archive.writestr('bundle.json', json.dumps(bundle, indent=2))
+            archive.writestr('cda/discharge.xml', ccda % ('patient-a', 'Continue the documented regimen.'))
+            archive.writestr('different-patient/discharge.xml', ccda % ('patient-b', 'This note must stay out.'))
+
+        workspace = Workspace.create('archive fixture', str(source), root=tmp_path)
+        built = workspace.run()
+        assert built['status'] == 'ready'
+        with sqlite3.connect(workspace.landing_path) as db:
+            raw, resolved = db.execute(
+                'SELECT resource, resource_resolved FROM fhir_documentreference'
+            ).fetchone()
+        assert json.loads(raw)['subject']['reference'] == patient_url
+        assert json.loads(resolved)['subject']['reference'] == 'Patient/patient-a'
+        with sqlite3.connect(workspace.semantic_path) as db:
+            payload, = db.execute("SELECT payload FROM record WHERE stream='notes'").fetchone()
+        note = json.loads(payload)
+        assert note['title'] == 'Hospital Discharge Summary'
+        assert note['text'] == 'Discharge Medications: Continue the documented regimen.'
+        assert note['source_document_file'] == 'cda/discharge.xml'
+        assert any(entry['file'] == 'cda/discharge.xml' for entry in note['_lineage'])
+    def test_exact_citation_requires_a_read_record_for_the_patient_and_a_literal_excerpt(self):
+        temporary = TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        tmp_path = Path(temporary.name)
+        chart = Path(tmp_path) / 'chart.sqlite3'
+        with sqlite3.connect(chart) as db:
+            db.execute('CREATE TABLE record(record_id, patient_id, stream, event_date, recorded_date, payload)')
+            db.executemany('INSERT INTO record VALUES (?,?,?,?,?,?)', [
+                (rid, patient, 'notes', '2026-04-14', None,
+                 json.dumps({'title': 'Discharge Summary', 'text': 'Continue the documented regimen.'}))
+                for rid, patient in [('record-a', 'patient-a'), ('unread', 'patient-a'), ('wrong', 'patient-b')]
+            ])
+        reads = [{'columns': ['record_id'], 'rows': [['record-a'], ['wrong']]}]
+        result = {'findings': [
+            {'finding': 'Supported finding.', 'sources': [
+                {'record_id': 'record-a', 'field': 'text', 'quote': 'Continue the documented regimen.'}]},
+            {'finding': 'Unobserved source.', 'sources': [
+                {'record_id': 'unread', 'field': 'text', 'quote': 'Continue the documented regimen.'}]},
+            {'finding': 'Wrong patient.', 'sources': [
+                {'record_id': 'wrong', 'field': 'text', 'quote': 'Continue the documented regimen.'}]},
+            {'finding': 'Altered quotation.', 'sources': [
+                {'record_id': 'record-a', 'field': 'text', 'quote': 'Stop the documented regimen.'}]},
+        ]}
+        findings, sources, missing = chart_citations.bind(chart, 'patient-a', result, reads)
+        assert findings == [{'finding': 'Supported finding.', 'citations': [1]}]
+        assert [(source['record_id'], source['date'], source['excerpt']) for source in sources] == [
+            ('record-a', '2026-04-14', 'Continue the documented regimen.')
+        ]
+        assert missing == ['Exact chart citations could not be verified for 3 proposed findings.']
+
+    def test_native_chart_repairs_an_invalid_citation_once_using_the_saved_reads(self):
+        temporary = TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        chart = Path(temporary.name) / 'chart.sqlite3'
+        payload = json.dumps({'title': 'Discharge Summary', 'text': 'Continue the documented regimen.'})
+        with sqlite3.connect(chart) as db:
+            db.execute('CREATE TABLE record(record_id, patient_id, stream, event_date, recorded_date, payload)')
+            db.execute('INSERT INTO record VALUES (?,?,?,?,?,?)',
+                       ('record-a', 'patient-a', 'notes', '2026-04-14', None, payload))
+
+        read = {'id': 1, 'sql': 'SELECT record_id, payload FROM record', 'title': 'Discharge notes',
+                'columns': ['record_id', 'payload'], 'rows': [['record-a', payload]]}
+        calls = []
+
+        def reply(_model, _instructions, prompt, *, patient_records_session, **_options):
+            packet = json.loads(prompt)
+            audit = patient_records_session.with_name('reads.jsonl')
+            if not calls:
+                audit.write_text(json.dumps(read) + '\n')
+                excerpt = 'Stop the documented regimen.'
+            else:
+                assert json.loads(audit.read_text()) == read
+                assert packet['citation_repair']['prior_reads'][0]['sql'] == read['sql']
+                excerpt = 'Continue the documented regimen.'
+            calls.append(packet)
+            return json.dumps({'findings': [
+                {'finding': excerpt, 'sources': [
+                    {'record_id': 'record-a', 'field': 'payload.$.text', 'quote': excerpt}
+                ]}
+            ]}), {'model': 'test'}
+
+        with patch.dict(os.environ, {'AGERE_GPT_WAREHOUSE_CONFIG': 'unused.json'}):
+            with patch.object(patient_source.models, '_claude', side_effect=reply):
+                answer = patient_source.native_answer(
+                    'What was the discharge plan? Cite the exact note.', 'patient-a', chart, {}, [])
+        assert len(calls) == 2
+        assert answer['answer']['status'] == 'answered'
+        assert answer['record_citations']['sources'][0]['excerpt'] == 'Continue the documented regimen.'

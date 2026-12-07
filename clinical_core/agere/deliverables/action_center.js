@@ -8,7 +8,7 @@ let cohortTableView=false;
 let selectedTemplate = 'command';
 const states = {needs_review:'Ready to review', in_review:'In progress', blocked:'Needs attention', review_complete:'Review complete', cancelled:'Cancelled'};
 const stateHints = {needs_review:'Ready for a first look', in_review:'Someone is on it', blocked:'Waiting on a next step', review_complete:'Review wrapped up'};
-const programNames = {evidence_review:'Evidence review', pharmd:'PharmD review', rpm:'Remote monitoring', custom:'Custom follow-up'};
+const programNames = {evidence_review:'Evidence review', pharmd:'PharmD review', rpm:'Remote monitoring', home_a1c:'Home A1c and PCP review', hf_lab:'Heart failure lab review', hf_device:'Heart failure device evidence review', custom:'Custom follow-up'};
 const icons = {
   overview:'<rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/>',
   people:'<circle cx="9" cy="8" r="3"/><path d="M3 21v-3a6 6 0 0 1 12 0v3M16 5a3 3 0 0 1 0 6M21 21v-3a6 6 0 0 0-4-5.65"/>',
@@ -227,7 +227,6 @@ function go(view, focus=true) {
     if (button.dataset.view === view) button.setAttribute('aria-current','page'); else button.removeAttribute('aria-current');
   });
   $('view-name').textContent = viewNames[view];
-  document.querySelectorAll('.wc-shell-links [data-app-link]').forEach(a=>{if(a.dataset.appLink===(view==='studio'?'deliverables':'work'))a.setAttribute('aria-current','page');else a.removeAttribute('aria-current')});
   history.replaceState(null, '', location.pathname + location.search + (view === 'overview' ? '' : '#'+view));
   if (view === 'cohort') showPatients();
   if (view === 'work') showWork();
@@ -374,7 +373,7 @@ function renderOverview() {
     ((!s.context_id||s.context_id===c.id)&&s.kind==='deliverable'&&s.deliverable_id?'<button class="btn" data-workflow-studio>Open saved deliverable ↗</button>':'')+
     ((!s.context_id||s.context_id===c.id)&&s.kind==='deliverable'&&s.status==='blocked'&&(s.deliverable_id||s.render_error)?'<button class="btn" data-workflow-retry="'+i+'">Retry generation ↗</button>':'')+
     (s.attempts?.length?'<p><small>'+s.attempts.length+' generation attempts retained</small></p>':'')+
-    ((!s.context_id||s.context_id===c.id)&&s.kind==='simulation'&&s.status==='ready'?'<button class="btn" data-workflow-board>Run simulated agents ↗</button>':'')+
+    ((!s.context_id||s.context_id===c.id)&&s.kind==='simulation'&&s.status==='ready'?'<button class="btn" data-workflow-board>'+(s.start_hf_review?'Open simulated work':'Run simulated agents')+' ↗</button>':'')+
     (s.kind==='monitor'&&s.mode==='work'&&s.observations?.length?'<p><strong>'+num(s.observations.at(-1).measurement.completed)+' / '+num(s.observations.at(-1).measurement.total)+' simulated journeys complete</strong><br>Simulated agent journeys needing attention: '+num(s.observations.at(-1).measurement.needs_attention)+'</p>':'')+
     (s.kind==='monitor'&&s.observations?'<p><small>'+esc(s.scope_label||s.scope)+' · Manual checks · '+s.observations.length+' recorded observation(s)</small></p><details><summary>Baseline &amp; observations</summary><pre>'+esc(JSON.stringify(s.observations.map(o=>({at:o.at,as_of:o.source.as_of,answer:o.measurement})),null,2))+'</pre></details>'+((!s.context_id||s.context_id===c.id)?'<button class="btn" data-monitor-check="'+i+'">'+(s.mode==='work'?'Check work progress':'Check current snapshot')+' ↗</button>':''):'')+'</article>').join('')+'</div>';
   host.querySelectorAll('[data-workflow-studio]').forEach(b=>b.onclick=()=>go('studio'));
@@ -390,7 +389,11 @@ function renderOverview() {
 }
 function taskCard(item) {
   const changed = item.review_dependency_status?.some(d => !d.source_current);
-  return '<button class="task-card" data-task="'+esc(item.id)+'" aria-label="Open review for '+esc(item.patient_id)+'"><span class="task-top"><strong>'+esc(item.patient_id)+'</strong>'+icon('arrow')+'</span><span class="task-program">'+esc(programNames[item.program] || item.program)+'</span>'+(changed?'<span class="badge warning">Source changed · reassessment needed</span>':'')+'<p>'+esc(item.simulation ? 'Demo: '+pretty(item.simulation.status)+' · '+(item.simulation.next_step?pretty(item.simulation.next_step):item.simulation.follow_up||'Journey complete') : item.note || 'No notes yet. Open this review to add the next step.')+'</p><span class="task-owner"><span class="owner-avatar">'+esc(initials(item.owner))+'</span>'+esc(item.owner)+'</span></button>';
+  const pilot = item.hf_lab_to_dose;
+  const summary = pilot ? 'Lab-to-dose demo · '+pretty(pilot.stage) : item.simulation
+    ? 'Demo: '+pretty(item.simulation.status)+' · '+(item.simulation.next_step?pretty(item.simulation.next_step):item.simulation.follow_up||'Journey complete')
+    : item.note || 'No notes yet. Open this review to add the next step.';
+  return '<button class="task-card" data-task="'+esc(item.id)+'" aria-label="Open review for '+esc(item.patient_id)+'"><span class="task-top"><strong>'+esc(item.patient_id)+'</strong>'+icon('arrow')+'</span><span class="task-program">'+esc(programNames[item.program] || item.program)+'</span>'+(changed?'<span class="badge warning">Source changed · reassessment needed</span>':'')+'<p>'+esc(summary)+'</p><span class="task-owner"><span class="owner-avatar">'+esc(initials(item.owner))+'</span>'+esc(item.owner)+'</span></button>';
 }
 function showWork() {
   if (!data) return;
@@ -519,6 +522,75 @@ async function patientDetails(pid) {
   const c=data.context,view=PatientWorkspace.mount($('work-patient-dossier'),{question:c.question,source:c.source,answer:c.answer,rows:evidenceRows.length?evidenceRows:[{patient_id:pid}],profiles:c.patient_profiles});
   view?.openPatient(pid);
 }
+function showLabDosePilot(item) {
+  const context = data.context;
+  if (item.program !== 'hf_lab' || !context.synthetic ||
+      context.planner_receipt?.route !== 'registered_hf_care_review') return;
+  const patient = context.answer?.table?.find(row => row.patient_id === item.patient_id);
+  const medication = patient?.dose_review?.length === 1 ? patient.dose_review[0] : null;
+  if (!item.hf_lab_to_dose && (!medication || !patient.needs_lab_review)) return;
+
+  const loop = item.hf_lab_to_dose;
+  const form = document.createElement('form');
+  form.className = 'requirements-box';
+  const active = canChangeWork(item.program,item) && ['needs_review','in_review'].includes(item.state);
+  form.innerHTML = '<h3>Physician-approved lab-to-dose pilot</h3><p class="muted">All orders, signatures and conversations in this exercise are simulated.</p>';
+  if (!loop) {
+    form.innerHTML += '<p>Fill-based review of '+esc(medication.drug)+'. Assign a simulated HF physician to start.</p>'+
+      '<label for="hf-loop-scenario">Choose a lab scenario</label><select id="hf-loop-scenario" name="scenario">'+
+      '<option value="expected_result">Matched result within the demo plan</option>'+
+      '<option value="missed_draw">Missed first draw</option><option value="abnormal_result">Matched abnormal result</option></select>'+
+      '<button class="button primary" type="submit" name="action" value="start">Assign simulated physician</button>';
+  } else {
+    const order = loop.dose_order;
+    const attention = ['draw_missed','abnormal_result','physician_follow_up'].includes(loop.stage);
+    form.innerHTML += '<p class="'+(attention?'warning':'muted')+'"><strong>'+esc(pretty(loop.stage))+
+      '</strong> · '+esc(loop.review_owner)+'</p>'+
+      (loop.lab_order?'<p>Signed lab order · '+esc(loop.lab_order.tests.join(' and '))+'</p>':'')+
+      (loop.lab_result?'<p>Linked result · '+esc(pretty(loop.lab_result.flag))+'</p>':'')+
+      (order?'<p><strong>Simulated signed instructions</strong><br>'+esc(order.medication)+' '+esc(order.dose_mg)+
+        ' mg '+esc(order.route)+' '+esc(order.frequency)+'. Follow-up in '+esc(order.follow_up_days)+' days.</p>':'')+
+      (loop.dose_hold?'<p><strong>Titration hold signed.</strong> Physician follow-up remains open.</p>':'')+
+      '<details><summary>Receipt history ('+loop.receipts.length+')</summary><ol>'+
+        loop.receipts.map(r=>'<li><strong>'+esc(r.actor)+' · '+esc(pretty(r.action))+
+          '</strong><p>'+esc(r.reason)+'</p><small>'+esc(r.id)+'</small></li>').join('')+'</ol></details>';
+    if (loop.next_actions.some(a=>a.id==='sign_dose_change')) {
+      form.innerHTML += '<p>Enter the simulated physician’s decision for '+esc(loop.medication.drug)+
+        '. The fill estimate is '+esc(loop.medication.daily_dose_mg)+' mg/day.</p>'+
+        '<label for="hf-loop-current">Reconciled current daily dose (mg)</label><input id="hf-loop-current" name="current_daily_mg" type="number" min="0.01" step="any" required>'+
+        '<label for="hf-loop-dose">New dose per administration (mg)</label><input id="hf-loop-dose" name="dose_mg" type="number" min="0.01" step="any" required>'+
+        '<label for="hf-loop-frequency">Frequency</label><select id="hf-loop-frequency" name="frequency" required>'+
+        '<option value="">Choose frequency</option><option>once daily</option><option>twice daily</option></select>'+
+        '<label for="hf-loop-follow-up">Follow-up in days</label><input id="hf-loop-follow-up" name="follow_up_days" type="number" min="1" max="365" required>';
+    }
+    form.innerHTML += loop.next_actions.map(a=>'<button class="button primary" type="submit" name="action" value="'+
+      esc(a.id)+'" '+(a.id==='sign_hold'?'formnovalidate':'')+'>'+esc(a.label)+'</button>').join(' ');
+  }
+  form.querySelectorAll('button').forEach(button=>{button.disabled=!active});
+  form.addEventListener('submit',event=>{
+    event.preventDefault();
+    if (!active || !event.submitter || busy) return;
+    const fields = new FormData(form);
+    const action = event.submitter.value;
+    const body = {context_id:key,item_id:item.id,revision:item.revision,pilot_action:action};
+    if (action==='start') body.scenario=fields.get('scenario');
+    if (action==='sign_dose_change') body.order={
+      current_daily_mg:Number(fields.get('current_daily_mg')),
+      dose_mg:Number(fields.get('dose_mg')), frequency:fields.get('frequency'),
+      follow_up_days:Number(fields.get('follow_up_days'))
+    };
+    run(async()=>{
+      await api('/api/stack/action-simulate',body);
+      await refresh();
+      editWork(item.id);
+      document.getElementById('hf-lab-dose-pilot')?.scrollIntoView({block:'nearest'});
+      notify('Simulated HF step saved.');
+    });
+  });
+  form.id = 'hf-lab-dose-pilot';
+  $('detail-content').append(form);
+}
+
 function editWork(id) {
   $('detail-dialog').classList.remove('patient-sheet');
   detailRequest++;
@@ -548,6 +620,7 @@ function editWork(id) {
       section.append(button);
     }
   }
+  showLabDosePilot(item);
   const sim = item.simulation;
   const demo = document.createElement('section');
   demo.className = 'requirements-box';
@@ -555,7 +628,7 @@ function editWork(id) {
     (sim ? '<span class="badge">Simulated · '+esc(pretty(sim.status))+'</span><ol>'+sim.receipts.map(r=>'<li><strong>'+esc(pretty(r.step))+' → '+esc(pretty(r.outcome))+'</strong><p>'+esc(r.reason)+'</p></li>').join('')+'</ol>'+(sim.follow_up?'<p class="warning">'+esc(sim.follow_up)+'</p>':'') :
       '<label for="demo-scenario">Demo scenario</label><select id="demo-scenario"><option value="happy_path">Successful journey</option><option value="records_needed">Missing records</option><option value="patient_declines">Patient declines</option></select>')+
     (!sim || sim.status==='running' ? '<button type="button" id="demo-advance" class="button primary" '+(!canChangeWork('custom')||!['needs_review','in_review'].includes(item.state)?'disabled':'')+'>'+(sim?'Simulate '+esc(pretty(sim.next_step)):'Start demo agent')+' →</button>' : '<p>Demo finished. Its history stays attached to this review.</p>');
-  if (item.program !== 'evidence_review') $('detail-content').append(demo);
+  if (item.program !== 'evidence_review' && !item.hf_lab_to_dose) $('detail-content').append(demo);
   if ($('demo-advance')) $('demo-advance').onclick = () => run(async () => {
     $('demo-advance').disabled = true;
     try {
@@ -711,7 +784,7 @@ async function init() {
     $('saved').hidden=false; $('loading').hidden=true;
     document.querySelector('.workspace-nav').hidden=true;document.querySelector('.side-caption').hidden=true;
     $('view-name').textContent='Saved workspaces';
-    $('saved').innerHTML='<div class="section-kicker">SYNTHETIC WORK &amp; DELIVERABLES</div><div class="page-heading"><div><h1>Action workspaces<span class="copper">.</span></h1><p>Choose a saved answer to explore its cohort, review work, and simulated activity.</p></div></div><div class="saved-grid">'+((result.contexts||[]).map(c=>'<a class="saved-card" href="/action-center?context='+encodeURIComponent(c.id)+(location.hash==='#studio'?'#studio':'')+'"><h2>'+esc(c.question)+'</h2><p>'+num(c.patients)+' patients · '+esc(date(c.created_at))+icon('arrow')+'</p></a>').join('')||'<div class="empty-state"><h3>Start with a question.</h3><p>Your saved answer will become a workspace for exploring evidence and preparing next steps.</p><a class="button primary" href="/ask">Ask Wollstonecraft →</a></div>')+'</div>';
+    $('saved').innerHTML='<div class="page-heading"><div><h1>Review &amp; work</h1><p>Choose a saved answer to explore its cohort, review work, and simulated activity.</p></div></div><div class="saved-grid">'+((result.contexts||[]).map(c=>'<a class="saved-card" href="/action-center?context='+encodeURIComponent(c.id)+(location.hash==='#studio'?'#studio':'')+'"><h2>'+esc(c.question)+'</h2><p>'+num(c.patients)+' patients · '+esc(date(c.created_at))+icon('arrow')+'</p></a>').join('')||'<div class="empty-state"><h3>Start with a question.</h3><p>Your saved answer will become a workspace for exploring evidence and preparing next steps.</p><a class="button primary" href="/ask">Ask Wollstonecraft →</a></div>')+'</div>';
   } catch (error) {
     $('loading').hidden=true;
     $('saved').hidden=false;

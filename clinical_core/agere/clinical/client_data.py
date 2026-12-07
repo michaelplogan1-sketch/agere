@@ -216,6 +216,12 @@ def labs(out):
     identity = defaultdict(list)  # (patient, analyte, collection minute) -> results from any feed
     versions={r[0]:Version(r[0],person_id=r[1],stream='labs',observation={'loinc':r[15],'local_code':r[8],
                  'laboratory_order_record_id':r[9],'name':r[10]}) for r in rows}
+    if _has(out, 'retired_source_record'):
+        for rid,pid,payload in out.execute("SELECT record_id,patient_id,payload FROM retired_source_record WHERE stream='labs'"):
+            source=json.loads(payload)
+            observation={key:source.get(key) for key in ('loinc','local_code','laboratory_order_record_id')}
+            observation['name']=source.get('name') or source.get('test')
+            versions.setdefault(rid,Version(rid,person_id=pid,stream='labs',observation=observation))
     links=[]
     for rid, pid, value, vtype, comment, status, replaces, msg, lcode, order, name, unit, spec, d, av, loinc, system in rows:
         analyte = loinc or next((LOCAL_LAB_CODES[str(c).strip().upper()][0] for c in (lcode, name)
@@ -688,6 +694,8 @@ def lists(out, as_of):
         raw = sub or disp or ''
         m = re.match(r'^\s*(.*?)\s*(?:\(([^)]*)\)|[-—–]\s*(.+))?\s*$', raw)
         name, parsed = (m.group(1), m.group(2) or m.group(3)) if m else (raw, None)
+        if m and m.group(2) and m.group(2).strip().lower() in ('finding','substance','organism','product','disorder','procedure'):
+            parsed = None
         name = re.sub(r'\s*\((?:substance|finding|organism|product)\)\s*$', '', name, flags=re.I).strip().lower()
         nkda = int(bool(nka) or name in ('nkda', 'nka', 'no known allergies', 'no known drug allergies'))
         if nkda: name = 'no known allergies'

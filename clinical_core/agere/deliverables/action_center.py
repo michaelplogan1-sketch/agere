@@ -344,16 +344,20 @@ def encode_inspection(record, accept_encoding=''):
     return raw,None
 
 
-def page():
-    from ..application_shell import navigation, palette_css, SHELL_CSS, NAV_SCRIPT
+def page(*, exhibit=False, context=None):
+    from ..application_shell import header, navigation, nav_script, shell_css
     from .patient_dashboard import PATIENT_WORKSPACE_JS, PATIENT_WORKSPACE_CSS
     assets = Path(__file__).parent
     shared = assets.parent / 'assets'
     result = (assets / 'action_center.html').read_text().replace(
         '/* ACTION_CENTER_CSS */', (assets / 'action_center.css').read_text() + '\n' +
-        (assets / 'workspace_skin.css').read_text() + palette_css() + SHELL_CSS + PATIENT_WORKSPACE_CSS + (shared / 'verification_progress.css').read_text()
-    ).replace('/* ACTION_CENTER_JS */', (shared / 'verification_progress.js').read_text() + '\n' + PATIENT_WORKSPACE_JS + '\n' + (assets / 'action_center.js').read_text() + '\n' + NAV_SCRIPT)
-    import re
-    extra = re.search(r'<nav class="workspace-nav".*?</nav>',result,re.S).group()
-    result = re.sub(r'<aside class="sidebar">.*?</aside>',navigation('work',extra=extra),result,count=1,flags=re.S)
-    return result.replace('<body>','<body class="wc-action">').replace('Agere · Action workspace','Wollstonecraft · Review &amp; work')
+        (assets / 'workspace_skin.css').read_text() + PATIENT_WORKSPACE_CSS + (shared / 'verification_progress.css').read_text() + shell_css() + (shared / 'clinical_workspace.css').read_text()
+    ).replace('/* ACTION_CENTER_JS */', (shared / 'verification_progress.js').read_text() + '\n' + PATIENT_WORKSPACE_JS + '\n' + (assets / 'action_center.js').read_text() + '\n' + nav_script())
+    before, extra = result.split('<template id="work-navigation-extra">', 1)
+    extra, after = extra.split('</template>', 1)
+    actions = ('<a id="back-to-analysis" href="/ask#saved">Back to answer</a>'
+               '<a class="button small" href="/ask?new=1">New question</a>')
+    return ((before + after).replace('__APP_NAVIGATION__', navigation('work', context, extra, exhibit=exhibit))
+            .replace('__APP_HEADER__', header('Review & work', title_id='view-name', actions=actions))
+            .replace('<body>', '<body class="wc-action">')
+            .replace('Agere · Action workspace', 'Wollstonecraft · Review &amp; work'))

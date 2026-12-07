@@ -39,11 +39,7 @@ def validate_semantic_policy(stack):
     if not path.is_file():
         raise ValueError('Live application requires its materialized semantic layer')
     from clinical_core.agere.clinical import semantic_layer
-    with sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True) as db:
-        row = db.execute("SELECT value FROM meta WHERE key='postprocessing_identity'").fetchone()
-    if row is None or row[0] != semantic_layer.policy_identity():
-        raise ValueError('Semantic enrichment policy differs from the connected materialization. '
-                         'Restore its pinned configuration or explicitly rebuild and verify the materialization before serving questions.')
+    semantic_layer.ensure(stack)
 
 
 def disable_providers(names):
@@ -65,6 +61,7 @@ def main(argv=None):
     p.add_argument('--config', default=str(ROOT / 'config/agere/active_warehouse.json'))
     p.add_argument('--check', action='store_true', help='Validate configuration and identities without loading models')
     p.add_argument('--allow-live-stack', action='store_true')
+    p.add_argument('--synthetic-exhibit', type=Path, help='Serve a pinned local field study and one isolated synthetic chart')
     p.add_argument('--ledger', type=Path, help='Explicit provider ledger for this application; exact cache and usage share this store')
     p.add_argument('--disable-provider', action='append', default=[], choices=('perplexity', 'jev'),
                    help='Keep an unavailable provider disabled without probing it; repeat for multiple providers')
@@ -77,6 +74,34 @@ def main(argv=None):
     recovery = config.get('recovery')
     if recovery and a.allow_live_stack:
         p.error('Restored checkpoints permit inspection only; live stack is unavailable')
+    exhibit = None
+    named_exhibits = {}
+    primary = config.get('synthetic_primary_chart')
+    exhibits = config.get('synthetic_additional_exhibits', {})
+    manifest = a.synthetic_exhibit
+    if primary is not None and (a.allow_live_stack or manifest):
+        if config.get('synthetic') is not True or not isinstance(primary, str) or primary not in exhibits:
+            p.error('The default chart must name a registered synthetic exhibit')
+        configured = Path(exhibits[primary]).resolve()
+        if manifest and manifest.resolve() != configured:
+            p.error('Requested chart differs from the configured default patient chart')
+        manifest = configured
+    if manifest:
+        if not a.allow_live_stack or recovery:
+            p.error('The synthetic exhibit requires the local live pilot')
+        from clinical_core.agere.pilot_exhibit import PilotExhibit
+        exhibit = PilotExhibit(manifest, runtime=Path(a.ledger).resolve().parent if a.ledger else Path.cwd(),
+                              registered_charts=config.get('synthetic_planner_charts') if config.get('synthetic') is True else None)
+        if primary is not None:
+            registered = config.get('synthetic_planner_charts', {}).get(str(exhibit.chart), {})
+            if registered.get('patient') != exhibit.patient or registered.get('sha256') != exhibit.identity:
+                p.error('Default chart subject and snapshot must match the source registry')
+        import re
+        for slug, named_manifest in exhibits.items():
+            if config.get('synthetic') is not True or not re.fullmatch('[a-z][a-z0-9-]{0,39}',slug):
+                p.error('Invalid named synthetic chart')
+            named_exhibits[slug] = exhibit if slug == primary else PilotExhibit(Path(named_manifest),runtime=Path(a.ledger).resolve().parent if a.ledger else Path.cwd(),
+                                                registered_charts=config.get('synthetic_planner_charts'))
     if a.allow_live_stack:
         with runtime_preflight(runtime['environment']):
             validate_semantic_policy(output / 'stack')
@@ -92,7 +117,8 @@ def main(argv=None):
     if not recovery:
         os.environ.update(runtime['environment'])
         os.environ['AGERE_RUNTIME_PROFILE'] = runtime['profile']
-    os.environ['AGERE_SYNTHETIC_SOURCE_COMPOSITION'] = 'on' if config.get('synthetic') is True and not recovery else 'off'
+        os.environ.setdefault('AGERE_TIERED_DB', str((output / 'stack' / 'semantic.sqlite3').resolve()))
+        os.environ['AGERE_SYNTHETIC_SOURCE_COMPOSITION'] = 'on' if config.get('synthetic') is True else 'off'
     if a.ledger is not None:
         os.environ['AGERE_LEDGER_PATH'] = str(a.ledger.resolve())
     with build_lock(output):
@@ -111,7 +137,7 @@ def main(argv=None):
         # never relabel another active request as abandoned.
         serve(output / 'clinical', a.port, annotations=output / 'annotations',
               evidence_queries=output / 'evidence', stack=output / 'stack',
-              allow_live_stack=a.allow_live_stack, recovery=recovery)
+              allow_live_stack=a.allow_live_stack, recovery=recovery, **({'exhibit': exhibit, 'named_exhibits':named_exhibits} if exhibit else {}))
 
 
 if __name__ == '__main__':

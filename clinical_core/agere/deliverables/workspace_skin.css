@@ -1,27 +1,25 @@
-/* Follow-through shares the light conversation workspace's surfaces and focus.
-   Keep action_center.css as the component/layout source; this file aligns its
-   tokens and navigation with assets/explore.css, without changing evidence. */
+/* Map review-work components to the shared workspace palette. */
 :root {
   color-scheme: light;
-  --paper:#faf9f6; --panel:#fff; --forest:#7251b8; --forest-dark:#513583;
-  --ink:#28262c; --muted:#726e78; --line:#e5e1e9; --copper:#7251b8;
-  --mint:#f1eef5; --peach:#fff5df; --lime:#e7def6;
-  --shadow:0 8px 30px #4c3a4f08;
-  font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;
+  --paper:var(--wc-paper); --panel:var(--wc-surface); --forest:var(--wc-primary); --forest-dark:var(--wc-primary-hover);
+  --ink:var(--wc-ink); --muted:var(--wc-muted); --line:var(--wc-line); --copper:var(--wc-primary);
+  --mint:var(--wc-tint); --peach:var(--wc-warning-bg); --lime:var(--wc-selected);
+  --shadow:0 8px 30px var(--wc-shadow-soft);
+  font-family:var(--wc-font);
   font-size:14px;
 }
 body { background:var(--paper); color:var(--ink); }
 [hidden] { display:none!important; }
 ::selection { background:#e5dbf4; color:var(--ink); }
-.sidebar { width:240px; padding:30px 18px 18px; background:#f1f0ed; color:var(--ink); border-right:1px solid #e8e5e2; }
-.brand { color:var(--ink); font-size:31px; }
-.brand-symbol { color:var(--forest); background:transparent; }
-.brand-dot { color:var(--forest); }
-.primary-nav { display:flex; flex-direction:column; gap:5px; margin:30px 0 27px; }
-.primary-nav a { display:flex; align-items:center; gap:10px; padding:11px 12px; color:#625d69; font-size:13px; min-height:44px; border-radius:9px; }
-.primary-nav a:hover { color:var(--ink); background:#e9e5ee; }
-.primary-nav a[aria-current] { color:var(--forest-dark); background:#e9e1f3; border-color:transparent; }
-.primary-nav small { margin-left:auto; padding:2px 4px; border:1px solid #d5c7e5; border-radius:4px; font-size:8px; color:#625279; background:#eee6f7; }
+
+
+
+
+
+
+
+
+
 .side-caption { color:#726b7c; font-size:10px; }
 .workspace-nav { gap:5px; }
 .workspace-nav button { color:#625d69; font-size:13px; min-height:44px; border-radius:9px; }
@@ -29,16 +27,15 @@ body { background:var(--paper); color:var(--ink); }
 .workspace-nav button[aria-current] { color:var(--forest-dark); background:#e9e1f3; }
 .nav-count { background:#e4ddea; color:#513583; }
 .workspace-nav button[aria-current] .nav-count { background:#dcd0ed; color:#513583; }
-.side-bottom { border-color:#ddd8e2; color:#625d69; }
-.side-bottom small { color:#726e78; }
-.local-dot { background:#347c68; box-shadow:0 0 0 4px #347c6810; }
-.app { margin-left:240px; }
-.topbar { background:#faf9f6; border-color:var(--line); }
+
+
+
+
 main { max-width:1320px; }
-.wisdom-path { display:flex; align-items:center; flex-wrap:wrap; gap:10px; padding-bottom:18px; margin-bottom:24px; border-bottom:1px solid var(--line); color:var(--muted); font-size:11px; }
-.wisdom-path a { color:var(--muted); }
-.wisdom-path b { color:var(--forest-dark); }
-.wisdom-path em { margin-left:auto; padding:4px 7px; border:1px solid var(--line); border-radius:5px; background:var(--mint); color:var(--forest-dark); font-size:9px; font-style:normal; letter-spacing:.5px; }
+
+
+
+
 h1,h2,h3 { color:var(--ink); }
 .story-copy h2 { color:#fff; font-size:19px; line-height:1.45; font-weight:550; }
 .story-copy p { color:#f0ebfa; }
@@ -55,24 +52,18 @@ h1,h2,h3 { color:var(--ink); }
 .studio-compose textarea,.detail-fields pre { background:#faf9fc; color:var(--ink); border-color:var(--line); }
 .sheet,.evidence-dialog { background:#fff; color:var(--ink); border-color:var(--line); }
 .sheet::backdrop,.evidence-dialog::backdrop { background:#28262c55; }
-@media(max-width:1100px) {
-  .sidebar { width:210px; padding-inline:13px; }
-  .app { margin-left:210px; }
-}
 @media(max-width:960px) {
-  .sidebar { width:76px; padding:24px 8px; }
-  .app { margin-left:76px; }
-  .brand { font-size:0; justify-content:center; padding:0; }
-  .primary-nav a { font-size:0; justify-content:center; padding:12px; }
-  .primary-nav small,.workspace-nav .nav-count { display:none; }
-  .workspace-nav button { font-size:0; justify-content:center; padding:12px; gap:0; }
+
+
+
+  .workspace-nav .nav-count { display:none; }
+  .workspace-nav button { font-size:12px; justify-content:flex-start; padding:8px 12px; gap:9px; }
 }
 @media(max-width:640px) {
-  .sidebar { inset:auto 0 0; width:100%; height:67px; padding:4px 10px; background:#f6f3faf5; border:0; border-top:1px solid var(--line); }
-  .app { margin-left:0; padding-bottom:78px; }
+
   .workspace-nav button { min-height:49px; font-size:10px; border-radius:9px; }
   main { padding:24px 17px 36px; }
-  .topbar { padding-inline:17px; }
+
   .page-heading h1 { font-size:30px; }
 }
 @media(prefers-reduced-motion:reduce) {
@@ -80,5 +71,5 @@ h1,h2,h3 { color:var(--ink); }
 }
 
 /* Shared Wollstonecraft site navigation and connected patient views. */
-.wc-action .app{margin-left:220px;min-width:0;background:var(--wc-paper)}.wc-action .topbar{height:64px;background:var(--wc-paper);border-color:var(--wc-line);padding-inline:32px}.wc-action .wisdom-path{display:none}.wc-action .wc-shell-nav .workspace-nav{display:grid;gap:4px}.wc-action .wc-shell-nav .workspace-nav button{display:flex;gap:9px;align-items:center;padding:8px 12px;color:var(--wc-muted);border:0;background:none;text-align:left}.wc-action .wc-shell-nav .workspace-nav button[aria-current]{background:var(--wc-tint);color:var(--wc-primary-ink)}.cohort-layout-switch{display:flex;gap:8px;padding:16px 0;border-top:1px solid var(--line)}.cohort-layout-switch button{border:1px solid var(--line);background:white;border-radius:8px;padding:10px 15px;min-height:44px;color:var(--ink);font-size:12px}.cohort-layout-switch button[aria-pressed=true]{background:var(--wc-panel);color:var(--wc-primary-ink);border-color:var(--wc-panel-line)}.cohort-presentation{padding:18px 0}.cohort-presentation .pw-toolbar label:first-child{display:none}.cohort-presentation .pw-heading h2{font-size:34px}.patient-sheet{width:min(1200px,calc(100vw - 32px));max-width:1200px;max-height:92vh;overflow:auto}.patient-sheet .pw-roster,.patient-sheet .pw-heading,.patient-sheet .pw-toolbar,.patient-sheet .pw-dossier-top{display:none!important}.patient-sheet .pw-patient-layout{display:block}.patient-sheet .pw-dossier-body{min-height:0}.patient-sheet .pw-patient-hero h2{font-size:34px}.wc-action .page-heading h1{font-family:Georgia,serif;font-weight:400}.wc-action .pill-chip{color:var(--wc-primary-ink)}
-@media(max-width:800px){.wc-action .app{margin-left:0}.wc-action .topbar{padding-inline:16px}.wc-action .topbar .breadcrumb{font-size:11px}.wc-action .top-actions a{font-size:10px}.patient-sheet{width:calc(100vw - 16px);max-height:95vh;padding:18px}.patient-sheet .pw-patient-hero h2{font-size:28px}.cohort-presentation .pw-heading h2{font-size:30px}}
+.wc-action .app{margin-left:220px;min-width:0;background:var(--wc-paper)}.wc-action .wc-shell-nav .workspace-nav{display:grid;gap:4px}.wc-action .wc-shell-nav .workspace-nav button{display:flex;gap:9px;align-items:center;padding:8px 12px;color:var(--wc-muted);border:0;background:none;text-align:left}.wc-action .wc-shell-nav .workspace-nav button[aria-current]{background:var(--wc-tint);color:var(--wc-primary-ink)}.cohort-layout-switch{display:flex;gap:8px;padding:16px 0;border-top:1px solid var(--line)}.cohort-layout-switch button{border:1px solid var(--line);background:white;border-radius:8px;padding:10px 15px;min-height:44px;color:var(--ink);font-size:12px}.cohort-layout-switch button[aria-pressed=true]{background:var(--wc-panel);color:var(--wc-primary-ink);border-color:var(--wc-panel-line)}.cohort-presentation{padding:18px 0}.cohort-presentation .pw-toolbar label:first-child{display:none}.cohort-presentation .pw-heading h2{font-size:34px}.patient-sheet{width:min(1200px,calc(100vw - 32px));max-width:1200px;max-height:92vh;overflow:auto}.patient-sheet .pw-roster,.patient-sheet .pw-heading,.patient-sheet .pw-toolbar,.patient-sheet .pw-dossier-top{display:none!important}.patient-sheet .pw-patient-layout{display:block}.patient-sheet .pw-dossier-body{min-height:0}.patient-sheet .pw-patient-hero h2{font-size:34px}.wc-action .pill-chip{color:var(--wc-primary-ink)}
+@media(max-width:800px){.wc-action .top-actions a{font-size:10px}.patient-sheet{width:calc(100vw - 16px);max-height:95vh;padding:18px}.patient-sheet .pw-patient-hero h2{font-size:28px}.cohort-presentation .pw-heading h2{font-size:30px}}

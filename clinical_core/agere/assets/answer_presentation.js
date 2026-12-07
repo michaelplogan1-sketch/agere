@@ -70,9 +70,21 @@ function patientOverview(a){
  const rows=a.table||[];if(!rows.length)return '';
  return '<section class="record-preview"><div class="section-row"><div><h3>The people behind the result</h3><p>Preview of '+Math.min(3,rows.length)+' of '+fmt(rows.length,0)+' returned records. The data view includes every record and field.</p></div><button type="button" class="text-button" data-open-answer-tab="data">View all records →</button></div><div class="record-preview-grid">'+rows.slice(0,3).map(r=>'<article><span class="record-avatar" aria-hidden="true">'+esc(String(recordName(r)).split(/\s+/).map(s=>s[0]).slice(0,2).join(''))+'</span><button type="button" class="text-button" data-open-patient="'+esc(r.patient_id)+'">'+esc(recordName(r))+' ↗</button><span class="record-id">'+esc(r.patient_id)+'</span><span class="record-preview-note">Open patient dossier</span></article>').join('')+'</div></section>';
 }
-function sourceDetails(a){
+function evidenceChecklist(checklist){
+ const items=checklist?.items;
+ if(!Array.isArray(items)||!items.length)return '';
+ const references=ids=>Array.isArray(ids)&&ids.length?'<ul class="source-list-text">'+ids.map(id=>'<li>'+esc(String(id))+'</li>').join('')+'</ul>':'';
+ return '<details'+(items.some(item=>item.status==='open')?' open':'')+'><summary>Evidence checklist</summary><ul>'+
+  items.map(item=>'<li><strong>'+esc(item.request)+'</strong> <span class="value-badge '+(item.status==='confirmed'?'set':'unknown')+'">'+
+   (item.status==='confirmed'?'Confirmed':'Open')+'</span>'+references(item.evidence_ids)+
+   (Array.isArray(item.dependencies)&&item.dependencies.length?
+    '<ul>'+item.dependencies.map(dep=>'<li>'+esc(dep.request)+references(dep.record_ids)+'</li>').join('')+'</ul>':'')+
+   '</li>').join('')+'</ul></details>';
+}
+function sourceDetails(a,checklist){
  const ground=(a.grounding||[]),sources=(a.sources||[]);
  let h='<section class="method-intro"><h3>How to read this answer</h3><p>Results describe the returned data and the saved calculation. Review the definitions, evidence coverage and unresolved checks below.</p></section>';
+ h+=evidenceChecklist(checklist);
  if(ground.length)h+='<details><summary>Evidence used ('+ground.length+')</summary><ol class="source-list-text">'+ground.map(v=>'<li>'+esc(typeof v==='string'?v:JSON.stringify(v))+'</li>').join('')+'</ol></details>';
  if(sources.length)h+='<details><summary>Sources ('+sources.length+')</summary><ul>'+sources.map(s=>'<li>'+esc(typeof s==='string'?s:s.title||s.label||JSON.stringify(s))+(s.url&&/^https?:\/\//.test(s.url)?' <a href="'+esc(s.url)+'" target="_blank" rel="noopener noreferrer">Open source ↗</a>':'')+'</li>').join('')+'</ul></details>';
  if(a.table_binding)h+='<details><summary>Returned table and native computation</summary><pre>'+esc(JSON.stringify(a.table_binding,null,2))+'</pre></details>';
@@ -119,6 +131,16 @@ function answerProvenance(t){
  return '<section class="answer-provenance" aria-label="Answer provenance"><div class="provenance-line"><span class="verification-stamp '+(e.unchecked?'unchecked':'')+'">'+(e.unchecked?'◌':a.verification==='checked'?'✓':'?')+' '+esc(status)+'</span><span class="tier-stamp">Tier: '+esc(names[e.tier]||e.tier||'Not returned')+'</span>'+(e.seconds!=null?'<span>'+esc(String(e.seconds))+' s · tier time</span>':!e.record?'<span>Time not returned</span>':'')+(e.usd!=null?'<span>Model estimate $'+esc(String(e.usd))+'</span>':!e.record?'<span>Cost not returned</span>':'')+'<button class="text-button" data-open-answer-tab="method">Sources &amp; method ↗</button></div>'+(e.unchecked?'<p class="verification-explanation">'+(e.tier==='takeover'?'The final tier wrote this answer. It has not been verified by code.':'The stack returned this answer as unverified.')+'</p>':'')+(e.record&&e.seconds==null?'<p class="execution-record">'+esc(e.record)+'</p>':'')+'</section>';
 }
 function answerSnapshot(a){
+ if(a.hf_review_counts){
+  const n=a.hf_review_counts, figures=[
+   ['Pillar gaps',n.missing_pillar_rows,'Patient-by-pillar flags from received fill evidence'],
+   ['Reasons linked',n.gap_rows_with_reason_evidence,'Flags with a documented reason in the materialized evidence'],
+   ['Below target',n.below_target_dose_patients,'Patients with a dose comparison. Individual limits require review.'],
+   ['Cardiology review',n.device_evidence_review_queue,'Evidence review. Device suitability requires clinician confirmation.'],
+  ];
+  return '<section class="answer-snapshot" aria-label="Heart failure review findings">'+figures.map(([label,value,detail])=>
+   '<div><span>'+esc(label)+'</span><strong>'+esc(fmt(value,0))+'</strong><small>'+esc(detail)+'</small></div>').join('')+'</section>';
+ }
  if(a.answer_type==='composite')return '<div class="answer-sections">'+(a.sections||[]).map(s=>'<section class="answer-part"><h2>'+esc(s.title)+'</h2>'+decisionHero({data:{answer:s.answer||{}}})+answerSnapshot(s.answer||{})+resultLimitations(s.answer||{})+'</section>').join('')+'</div>';
  if(['count','value','patient_set'].includes(a.answer_type)||(a.table||[]).length!==1)return '';
  const row=a.table[0],spec=columnSpec(a).filter(c=>typeof row[c.key]==='number'&&!/(^|_)(id|code)$/.test(c.key));

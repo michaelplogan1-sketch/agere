@@ -224,6 +224,8 @@ def judge(passage, readers, s1_ledger, as_of):
 
 def execute(question, sql, params, read, db, *, readers=('system1', 'slm', 'llm'), s1_ledger=None):
     """Reading mode 'medication_reasons'. -> (columns, rows, validation, steps, evidence), in the shape read.execute returns."""
+    from ..clinical.cost_telemetry import inherit_context
+
     used = set(re.findall(r'(?<![:\w]):([a-z_][a-z0-9_]*)', sql))
     columns, selected = store.run(sql, {k: v for k, v in (params or {}).items() if k in used}, db)
     if 'record_id' not in columns: raise store.RecipeError('A reading plan must select record_id')
@@ -240,7 +242,8 @@ def execute(question, sql, params, read, db, *, readers=('system1', 'slm', 'llm'
     if len(found) > MAX_PASSAGES: raise store.RecipeError(f'{len(found)} medication passages; this tier judges at most {MAX_PASSAGES} per question')
     clock, started = store.as_of(db), time.monotonic()
     with ThreadPoolExecutor(8) as pool:
-        judged = list(pool.map(lambda p: judge(p, readers, s1_ledger, clock), found)) if found else []
+        worker = inherit_context(lambda p: judge(p, readers, s1_ledger, clock))
+        judged = list(pool.map(worker, found))
     steps = []
     coded = sum(1 for j in judged if j['by'] == 'code')
     if coded: steps.append({'tier': 'read', 'reader': 'code', 'calls': coded, 'decided': coded, 'tokens': 0, 'usd': 0.0, 'outcome': 'read', 'model': 'none (rule)'})
