@@ -1137,6 +1137,49 @@ def _local_discharges(rows):
     return out, utc
 
 
+def _fhir_evidence_links(rows):
+    """Resolve explicit relative FHIR references within the current patient and source."""
+    if not any(row.get('source_fhir_links') for row in rows):
+        return {}
+    targets = defaultdict(set)
+    for row in rows:
+        system = row.get('source_system') or ''
+        if not system.startswith('fhir:'):
+            continue
+        reference = row.get('source_fhir_reference') or row.get('source_observation_id') or row.get('source_document_id')
+        if not reference:
+            field, kind = {'encounters': ('encounter_id', 'Encounter'),
+                           'medication_orders': ('prescription_id', 'MedicationRequest')}.get(row['source_table'], (None, None))
+            key = row.get(field) or ''
+            if key.startswith(system + ':'):
+                reference = kind + '/' + key[len(system) + 1:]
+        if reference:
+            targets[system, reference].add(row['record_id'])
+        for value in (row.get('source_vital_observations') or {}).values():
+            if value.get('id'):
+                targets[system, value['id']].add(row['record_id'])
+
+    link_fields = {'basedOn': 'based_on_record_ids', 'result': 'result_record_ids',
+                   'imagingStudy': 'imaging_study_record_ids', 'specimen': 'specimen_record_ids',
+                   'request': 'request_record_ids', 'partOf': 'part_of_record_ids',
+                   'encounter': 'encounter_record_ids', 'context': 'context_record_ids'}
+    resolved = {}
+    for row in rows:
+        if not row.get('source_fhir_links'):
+            continue
+        fields = {}
+        for field, references in row['source_fhir_links'].items():
+            if field not in link_fields:
+                continue
+            matches = [targets.get((row.get('source_system'), ref), set()) for ref in references]
+            ids = list(dict.fromkeys(next(iter(match)) for match in matches if len(match) == 1))
+            if ids:
+                fields[link_fields[field]] = ids
+        if fields:
+            resolved[row['record_id']] = fields
+    return resolved
+
+
 def build(path):
     path = Path(path)
     started = time.perf_counter()
@@ -1178,9 +1221,12 @@ def build(path):
             if d: e[1] = min(e[1] or d, d); e[2] = max(e[2] or d, d)
 
         def emit(pid, rows):
+            fhir_links = _fhir_evidence_links(rows)
             for r in rows:
                 st = r.get('source_table')
                 rid = r.get('record_id')
+                if rid in fhir_links:
+                    r = {**r, **fhir_links[rid]}
                 d = _date(r)
                 for k, v in r.items():
                     if k.endswith('_record_id') and isinstance(v, str):

@@ -7,12 +7,127 @@ import unittest
 from unittest.mock import patch
 import zipfile
 
-from clinical_core.agere.clinical import registered_discharge
+from clinical_core.agere.clinical import cost_telemetry, registered_discharge
 from clinical_core.agere.onboarding.workspace import Workspace
 from clinical_core.agere.tiered import chart_citations, exact_note, latest_observations, original_chart_record, patient_source, store
 
 
 class NativeChartImportAndCitationsTest(unittest.TestCase):
+    def test_turn_handoff_preserves_both_documented_and_unnamed_responsibility(self):
+        question = ('In the original November 24, 2026 note DocumentReference/handoff, who was to coordinate '
+                    'the turn, and when was the team asked to page? Cite the exact note.')
+        page = 'Page for a sustained desaturation.'
+        known = {'record_id': 'original', 'text': 'Bedside handoff\nRT and bedside RN to coordinate the turn. ' + page}
+        answer = exact_note.original_turn_handoff(question, known)
+        self.assertEqual([x['sources'][0]['quote'] for x in answer['findings']],
+                         ['RT and bedside RN to coordinate the turn.', page])
+        self.assertEqual(answer['missing'], [])
+
+        unknown = {**known, 'text': 'Bedside handoff\nBefore the turn, confirm tube depth with RT. ' + page}
+        answer = exact_note.original_turn_handoff(question, unknown)
+        self.assertEqual([item['sources'][0]['quote'] for item in answer['findings']], [page])
+        self.assertIn('does not name who coordinates', answer['missing'][0])
+
+    def test_allocated_empty_cost_ledger_supports_a_zero_call_receipt(self):
+        with TemporaryDirectory() as temporary:
+            path = Path(temporary) / 'ledger.sqlite3'
+            with sqlite3.connect(path) as db:
+                db.execute('PRAGMA user_version=0')
+            receipt = cost_telemetry.start('Exact source lookup', ledger_path=path).finish()
+            self.assertTrue(receipt['accounting_complete'])
+            self.assertEqual(receipt['api_calls'], 0)
+            self.assertEqual(receipt['api_usd'], 0)
+            with sqlite3.connect(path) as db:
+                db.execute('CREATE TABLE unrelated (id TEXT)')
+            receipt = cost_telemetry.start('Exact source lookup', ledger_path=path).finish()
+            self.assertFalse(receipt['accounting_complete'])
+            self.assertIsNone(receipt['api_usd'])
+
+    def test_fhir_reports_administrations_and_links_survive_native_chart_import(self):
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            delivery = root / 'delivery'
+            delivery.mkdir()
+            patient = {'resourceType': 'Patient', 'id': 'patient-a', 'name': [{'text': 'Test Patient'}],
+                       'birthDate': '1980-01-02'}
+            subject = {'reference': 'Patient/patient-a'}
+            visit = {'reference': 'Encounter/visit'}
+            clock = '2026-11-24T14:05:00.000Z'
+            encounter = {'resourceType': 'Encounter', 'id': 'visit', 'subject': subject,
+                         'status': 'in-progress', 'class': {'code': 'IMP'}, 'period': {'start': clock}}
+            order = {'resourceType': 'ServiceRequest', 'id': 'image-order', 'subject': subject, 'encounter': visit,
+                     'status': 'completed', 'intent': 'order', 'authoredOn': clock, 'code': {'text': 'Chest radiograph'}}
+            study = {'resourceType': 'ImagingStudy', 'id': 'image', 'subject': subject, 'encounter': visit,
+                     'status': 'available', 'started': clock, 'basedOn': [{'reference': 'ServiceRequest/image-order'}]}
+            report = {'resourceType': 'DiagnosticReport', 'id': 'report', 'subject': subject, 'encounter': visit,
+                      'status': 'final', 'effectiveDateTime': clock, 'issued': '2026-11-24T14:17:00.000Z',
+                      'code': {'text': 'Chest radiograph'}, 'conclusion': 'No pneumothorax.',
+                      'basedOn': [{'reference': 'ServiceRequest/image-order'}],
+                      'imagingStudy': [{'reference': 'ImagingStudy/image'}]}
+            drug = {'text': 'Ceftriaxone'}
+            prescription = {'resourceType': 'MedicationRequest', 'id': 'prescription', 'subject': subject, 'encounter': visit,
+                            'status': 'active', 'intent': 'order', 'authoredOn': clock, 'medicationCodeableConcept': drug}
+            administration = {'resourceType': 'MedicationAdministration', 'id': 'mar-a', 'subject': subject,
+                              'context': visit, 'status': 'completed', 'effectiveDateTime': '2026-11-24T14:26:00.000Z',
+                              'medicationCodeableConcept': drug, 'request': {'reference': 'MedicationRequest/prescription'}}
+            specimen = {'resourceType': 'Specimen', 'id': 'sample', 'subject': subject, 'status': 'available',
+                        'collection': {'collectedDateTime': clock}}
+            immunization = {'resourceType': 'Immunization', 'id': 'immunization-a', 'patient': subject,
+                            'status': 'completed', 'primarySource': False,
+                            'occurrenceDateTime': '2018-05-14T15:00:00Z', 'vaccineCode': {'text': 'Tdap'}}
+            source = delivery / 'bundle.json'
+            source.write_text(json.dumps({'resourceType': 'Bundle', 'type': 'collection', 'entry': [
+                {'resource': item} for item in (patient, encounter, order, study, report, prescription,
+                                                administration, specimen, immunization)]}))
+            workspace = Workspace.create('FHIR original chart records', str(delivery), root=root, as_of='2026-12-01')
+            self.assertTrue(workspace.run(through='verify')['verification'])
+            chart = workspace.dir / 'stack' / 'semantic.sqlite3'
+            with sqlite3.connect(chart) as db:
+                pid, = db.execute('SELECT patient_id FROM patient').fetchone()
+                records = dict(db.execute("SELECT json_extract(payload,'$.source_fhir_reference'), record_id FROM record "
+                                          "WHERE json_extract(payload,'$.source_fhir_reference') IS NOT NULL"))
+                self.assertEqual(set(records), {'DiagnosticReport/report', 'MedicationAdministration/mar-a',
+                                                'ImagingStudy/image', 'ServiceRequest/image-order', 'Specimen/sample',
+                                                'Immunization/immunization-a'})
+                edges = dict(db.execute('SELECT field,target_record_id FROM link WHERE record_id=?',
+                                        (records['DiagnosticReport/report'],)))
+                self.assertEqual(edges['based_on_record_ids'], records['ServiceRequest/image-order'])
+                self.assertEqual(edges['imaging_study_record_ids'], records['ImagingStudy/image'])
+                rx, = db.execute("SELECT record_id FROM record WHERE stream='medication_orders'").fetchone()
+                self.assertIn(('request_record_ids', rx), db.execute('SELECT field,target_record_id FROM link WHERE record_id=?',
+                              (records['MedicationAdministration/mar-a'],)).fetchall())
+            report_id = records['DiagnosticReport/report']
+            _, citations, missing = chart_citations.bind(chart, pid, {'findings': [
+                {'finding': 'The report says no pneumothorax.', 'sources': [
+                    {'record_id': report_id, 'field': 'conclusion', 'quote': 'No pneumothorax.'}]}]},
+                [{'columns': ['record_id'], 'rows': [[report_id]]}])
+            self.assertEqual(citations[0]['source_id'], 'DiagnosticReport/report')
+            self.assertEqual(missing, [])
+            token = store.DB_OVERRIDE.set(chart)
+            try:
+                report_answer = original_chart_record.answer(
+                    'What does the final November 24, 2026 chest radiograph DiagnosticReport/report say about '
+                    'pneumothorax? Cite the exact original radiology report.', pid, [])
+                administration_answer = original_chart_record.answer(
+                    'On November 24, 2026 show the status and administration time for ceftriaxone from '
+                    'MedicationAdministration/mar-a. Cite the original administration record.', pid, [])
+                self.assertIsNone(original_chart_record.answer(
+                    'What does DiagnosticReport/report say about pneumothorax? Cite the exact report.', 'different-patient', []))
+                inventory = original_chart_record.answer('Does the received chart contain any immunization records? '
+                    'Give the count and list their exact original dates if documented.', pid, [])
+                self.assertEqual(inventory['new_paid_api_calls'], 0)
+                self.assertIn('1 immunization record', inventory['answer']['headline'])
+                self.assertIn('2018-05-14', inventory['answer']['headline'])
+            finally:
+                store.DB_OVERRIDE.reset(token)
+            for answer, reference, excerpt in ((report_answer, 'DiagnosticReport/report', 'No pneumothorax.'),
+                    (administration_answer, 'MedicationAdministration/mar-a', '2026-11-24T14:26:00.000Z')):
+                self.assertIsNotNone(answer, reference)
+                self.assertEqual(answer['new_paid_api_calls'], 0)
+                sources = answer['record_citations']['sources']
+                self.assertEqual({item['source_id'] for item in sources}, {reference})
+                self.assertIn(excerpt, [item['excerpt'] for item in sources])
+
     def test_coordinated_note_topics_keep_each_original_finding(self):
         note={'record_id':'original','text':'Furosemide remains on the active list. An older duplicate bottle was set aside.'}
         question=('In the original June 12, 2023 note DocumentReference/pharm, what did the pharmacist record about the '
