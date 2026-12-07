@@ -1204,8 +1204,11 @@ def answer(question, *, native_only=False):
             return None
         if codes:
             schema['requested_cohort'] = ['patient_id']
+        from ..clinical import healthcare_learning
         packet = dict(question=question,as_of=store.as_of(db),columns=schema,
                       definitions=[DEFINITIONS[name] for name in tables if name in DEFINITIONS])
+        if context := healthcare_learning.workflow_context(question, 'population'):
+            packet['interpretation_context'] = [item['context'] for item in context]
         try:
             text,step = models._claude(models.SLM,GUIDE,json.dumps(packet),timeout=60,effort='low',account_attempt=True)
             sql = models._json(text).get('sql')

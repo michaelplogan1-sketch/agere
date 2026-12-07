@@ -251,14 +251,17 @@ def _research_only(low):
     return bool(re.search(RESEARCH_QUESTION, low) and not re.search(OUR_NUMBER, low))
 
 
-def _knowledge_graph(question):
-    from .vbc_knowledge import validate
-    params = validate({'query': ' '.join(str(question).split())[:1500]})
-    info = {'compiler': VERSION, 'recognised': ['explanation question about value-based care'], 'paraphrased': [],
+def _knowledge_graph(question, topic='any'):
+    from . import research_archive, vbc_knowledge
+    params = vbc_knowledge.validate({'query': ' '.join(str(question).split())[:1500], 'topic': topic})
+    purpose = ('Cited excerpts from the local Agere research archive' if topic == research_archive.TOPIC
+               else 'Cited explanation from the VBC knowledge base (public sources, extractive)')
+    intent = 'Agere research archive question' if topic == research_archive.TOPIC else 'explanation question about value-based care'
+    info = {'compiler': VERSION, 'recognised': [intent], 'paraphrased': [],
             'route': 'local_compiler', 'unexplained': []}
     return {'interpretation': params['query'], 'coverage': 'supported_observation', 'unmet_requirements': [],
             'nodes': [{'id': 'answer', 'operation': 'knowledge', 'inputs': [], 'parameters': params,
-                       'purpose': 'Cited explanation from the VBC knowledge base (public sources, extractive)'}]}, info
+                       'purpose': purpose}]}, info
 SETTLEMENT_ASK = ['program or contract terms: name the program and track (for example MSSP ENHANCED 2026, MSSP BASIC level E or ACO REACH) '
                   'so its cited rulebook terms apply, or state the contract terms (benchmark_pmpm and sharing_rate, plus MSR/MLR, '
                   'quality score and caps where they apply)',
@@ -3305,8 +3308,11 @@ KNOWLEDGE_DATA = (
 
 def _knowledge_question(question):
     low = ' '.join(str(question).lower().replace('’', "'").split())
-    from . import healthcare_learning
-    if healthcare_learning.public_research(question):
+    from . import healthcare_learning, patient_ids, research_archive
+    if (research_archive.requested(question) and not healthcare_learning.REQUEST_FOR_DATA.search(question)
+            and not patient_ids.names_a_patient(question)):
+        return _knowledge_graph(question, research_archive.TOPIC)
+    if healthcare_learning.public_research(question) or healthcare_learning.unresolved_public_edition(question):
         return _knowledge_graph(question)
     if not re.search(KNOWLEDGE_INTENT, low) or re.search(KNOWLEDGE_DATA, low):
         return None

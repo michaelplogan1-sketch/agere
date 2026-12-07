@@ -24,7 +24,7 @@ ROOT = Path(__file__).resolve().parents[3]
 PRIMARY_HOSTS = ('cms.gov', 'ahrq.gov', 'cdc.gov', 'healthit.gov')
 PUBLIC_REFERENCE = re.compile(
     r'\b(?:according to|as documented in|published|public(?:ly)? (?:source|guidance|reference|specification)|'
-    r'cite (?:the |an? )?(?:exact |original |official )?(?:sources?|references?|specifications?)|'
+    r'cite (?:the |an? )?(?:exact |original |official )?(?:sources?|references?|specifications?|standards?|papers?|studies|study)|'
     r'(?:give|include|provide) (?:the |an? )?(?:exact |original |official )?(?:sources?|references?)|'
     r'(?:give|include|provide) [^.!?]{1,90}\band (?:its |the )?sources?|'
     r'(?:guidance|standard|specification|study|benchmark|documentation) (?:require|define|recommend|say)\w*)\b', re.I)
@@ -36,6 +36,8 @@ REQUEST_FOR_DATA = re.compile(
     r'(?:for|among) (?:our|these) (?:patients|members|beneficiaries))\b', re.I)
 RESEARCH_ROLES = frozenset({'issuing_guidance', 'public_specification', 'education', 'methods', 'primary_study',
                             'implementation', 'model_card', 'dataset', 'license', 'draft'})
+REFERENCE_EDITION = re.compile(
+    r'\b(?:version\s+|v(?=\d)|r(?=\d)|fhir\s+(?:release\s+)?)(\d+(?:\.\d+){0,2}[a-z]?)\b', re.I)
 LESSON_SCHEMA = """CREATE TABLE IF NOT EXISTS healthcare_lessons(id TEXT PRIMARY KEY,payload TEXT NOT NULL);
     CREATE TRIGGER IF NOT EXISTS healthcare_lessons_no_update BEFORE UPDATE ON healthcare_lessons
     BEGIN SELECT RAISE(ABORT,'Fact lessons are append-only'); END;
@@ -88,8 +90,20 @@ def _catalog(directory, fingerprint):
             raise ValueError('Healthcare fact requires an entity, version and typed year basis')
         if scope['year_basis'] != 'reference_version' and type(scope.get('year')) is not int:
             raise ValueError('Policy facts require an explicit year')
+        editions = scope.get('reference_editions')
+        if editions is not None and (scope['year_basis'] != 'reference_version'
+                or not isinstance(editions, list) or not editions
+                or any(not isinstance(edition, str) or not re.fullmatch(r'\d+(?:\.\d+){0,2}[a-z]?', edition)
+                       for edition in editions)):
+            raise ValueError('Reference editions require normalized numeric release labels')
         if not meta.get('aliases') or not meta.get('fields'): raise ValueError('Missing fact aliases or fields')
         for pattern in meta['aliases']: re.compile(pattern)
+        for workflow, rule in meta.get('workflow_context', {}).items():
+            if (workflow not in ('chart', 'population') or not rule.get('aliases')
+                    or not 0 < len(rule.get('guidance', '')) <= 400):
+                raise ValueError('Workflow research requires scoped aliases and bounded guidance')
+            for pattern in rule['aliases']:
+                re.compile(pattern)
         for name, field in meta['fields'].items():
             if name not in entry['facts'] or not field.get('label') or not field.get('unit') or not field.get('sources'):
                 raise ValueError('Incomplete reviewed fact')
@@ -133,6 +147,9 @@ def applicability(entry, question):
     years = set(map(int, re.findall(r'\b(?:19|20)\d{2}\b', question)))
     basis = scope['year_basis']
     if basis == 'reference_version':
+        if editions := scope.get('reference_editions'):
+            requested = {edition.lower() for edition in REFERENCE_EDITION.findall(question)}
+            return 'exact' if requested <= set(editions) else 'mismatch'
         versions = re.findall(r'\b(?:version\s*|v)(20\d{2})\b', question, re.I)
         return 'exact' if not versions or all(v in scope['version'] for v in versions) else 'mismatch'
     if not years: return 'unspecified'
@@ -167,7 +184,7 @@ def matching(question, *, exact=True, entries=None):
     return [e for e in candidates(question, entries) if applicability(e, question) in (('exact',) if exact else ('exact', 'unspecified'))]
 
 
-def public_research(question, entries=None):
+def public_research(question, entries=None, *, require_applicable=True):
     """Resolve explicit reference questions against the catalog before considering local data."""
     from .patient_ids import names_a_patient
 
@@ -176,9 +193,16 @@ def public_research(question, entries=None):
     entries = catalog() if entries is None else entries
     matches = [e for e in candidates(question, entries)
                if e['learning']['review_status'] == 'research_source_summary'
-               and applicability(e, question) == 'exact']
+               and (not require_applicable or applicability(e, question) == 'exact')]
     titled = [e for e in matches if _titled(e, question)]
     return titled or matches
+
+
+def unresolved_public_edition(question):
+    """Keep an explicitly named but unavailable release in the public-source lane."""
+    named = public_research(question, require_applicable=False)
+    return bool(named and all(e['learning']['scope'].get('reference_editions')
+                              and applicability(e, question) == 'mismatch' for e in named))
 
 
 def rule_options(question):
@@ -198,14 +222,48 @@ def rule_options(question):
 
 def recipe_dependencies(question):
     """Bind reusable plans to exact applicable source records."""
-    return {entry['id']: entry['source_digest'] for entry in matching(question)}
+    return {**{entry['id']: entry['source_digest'] for entry in matching(question)},
+            **{entry['id']: entry['source_digest'] for workflow in ('chart', 'population')
+               for entry, _ in _workflow_entries(question, workflow)}}
+
+
+def _workflow_entries(question, workflow):
+    for entry in catalog().values():
+        rule = entry['learning'].get('workflow_context', {}).get(workflow)
+        if rule and any(re.search(pattern, question, re.I) for pattern in rule['aliases']):
+            yield entry, rule['guidance']
+
+
+def workflow_context(question, workflow):
+    """Research guides interpretation. Original records and local definitions govern the answer."""
+    return [{'title': entry['title'], 'context': guidance, 'source_digest': entry['source_digest']}
+            for entry, guidance in list(_workflow_entries(question, workflow))[:3]]
 
 
 def reader_context(question):
     """Offer only bounded interpretation hints for a record reader."""
     relevant = [entry for entry in matching(question) if entry['learning'].get('reader_context')]
-    return [{'title': entry['title'], 'context': entry['learning']['reader_context'],
-             'source_digest': entry['source_digest']} for entry in relevant[:2]]
+    guidance = workflow_context(question, 'chart')
+    guidance.extend({'title': entry['title'], 'context': entry['learning']['reader_context'],
+                     'source_digest': entry['source_digest']} for entry in relevant
+                    if not any(item['source_digest'] == entry['source_digest'] for item in guidance))
+    return guidance[:3]
+
+
+def record_application(result, entry_id, application):
+    """Expose the source that informed an executed method separately from patient evidence."""
+    entry = catalog()[entry_id]
+    reference = {'id': entry_id, 'title': entry['title'], 'version': entry['learning']['scope']['version'],
+                 'content_sha256': entry['source_digest'], 'application': application,
+                 'sources': entry['citations']}
+    answer = result['answer']
+    answer.setdefault('interpretation_references', []).append(reference)
+    answer.setdefault('evidence_tables', []).append({
+        'title': 'Research used to interpret the records',
+        'columns': ['Applied distinction', 'Source', 'Reference'],
+        'rows': [[application, citation['title'], citation['url']] for citation in reference['sources']],
+    })
+    result.setdefault('planner_receipt', {}).setdefault('research_applied', []).append(reference)
 
 
 def teach(path):

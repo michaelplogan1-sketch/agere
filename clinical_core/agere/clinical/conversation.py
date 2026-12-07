@@ -1139,21 +1139,27 @@ def _handle_compose(stack, body, hosted_factory=None):
         question = patient_ids.rebind(stack.path, conv or None, question)
         if planning == 'auto' and not body.get('answer_context_id'):
             from ..tiered import knowledge
-            from . import healthcare_learning, local_compiler
+            from . import healthcare_learning, local_compiler, research_archive
 
             compiled = local_compiler._knowledge_question(question)
-            if compiled and (knowledge.requested_guideline(question) or healthcare_learning.matching(question)):
+            archive = compiled and compiled[0]['nodes'][0]['parameters']['topic'] == research_archive.TOPIC
+            edition = compiled and not archive and healthcare_learning.unresolved_public_edition(question)
+            if compiled and (archive or edition or knowledge.requested_guideline(question) or healthcare_learning.matching(question)):
                 feedback = learning.feedback_identity(stack.path, question)
                 result = stack.run_graph(compiled[0], question=question)
-                if result['answer']['status'] == 'answered' and feedback == learning.feedback_identity(stack.path, question):
+                if ((archive or edition or result['answer']['status'] == 'answered')
+                        and feedback == learning.feedback_identity(stack.path, question)):
                     result.setdefault('planner_receipt', {}).update(
-                        final_tier='reviewed_healthcare_knowledge', feedback_identity=feedback)
+                        final_tier=research_archive.TOPIC if archive else 'reviewed_healthcare_knowledge',
+                        feedback_identity=feedback)
                     resolution = ({'standalone': question, 'method': 'source_bound_knowledge', 'frame': None,
                                    'follow_up': False, 'edits': [],
-                                   'reason': 'Matched the question to its versioned public sources.'} if conv else None)
+                                   'reason': ('Looked up the requested topic in the local Agere research archive.'
+                                              if archive else 'Matched the question to its versioned public sources.')} if conv else None)
                     return _finish_compose(stack, body, question, conv, resolution, result, probe, t0)
-            from ..tiered import structured_source
-            native = (structured_source.named_attribution(question) or structured_source.native_attribution_count(question)
+            from ..tiered import claim_receipts, structured_source
+            native = (claim_receipts.answer(question) or structured_source.named_attribution(question)
+                      or structured_source.native_attribution_count(question)
                       or structured_source.native_claim_remittance(question) or structured_source.native_roster_egfr_count(question)
                       or structured_source.named_inpatient_return(question) or structured_source.named_heart_failure_diagnosis(question))
             if native is None and getattr(stack, 'synthetic_native_workspace', False):

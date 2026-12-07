@@ -139,7 +139,7 @@ def laboratory_packet(question, db, patient):
 
 
 def answer(question, prepared, cohort, *, selection=None):
-    from . import app
+    from . import app, knowledge
     wire, index, record_count, aliases = prepared
     route = 'complete_lab_records' if selection else 'complete_chart'
     ask_context.remember(route, {'record_count':record_count,'packet_bytes':len(wire.encode())},cohort=cohort)
@@ -147,6 +147,8 @@ def answer(question, prepared, cohort, *, selection=None):
     parts=patient_parts.checklist(question)
     prompt=INSTRUCTIONS
     if parts: prompt+='\n'+patient_parts.INSTRUCTIONS
+    if context := knowledge.reader_note(question):
+        prompt += '\n' + context
     if selection:
         prompt=prompt.replace('The packet contains the full received chart, including source versions and linked table fields.',
                 'These are the complete original laboratory Observation resources for this authorized patient. '
