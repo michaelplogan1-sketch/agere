@@ -32,4 +32,16 @@ class Pricing(unittest.TestCase):
   p=E.usage_cost('jev-1.13.0',{'input_tokens':1000000,'output_tokens':0});self.assertAlmostEqual(p['estimated_usd'],.042)
   self.assertEqual(E.usage_cost('preset:fast',{'cost':{'total_cost':.01}})['estimated_usd'],.01)
   self.assertIsNone(E.usage_cost('unknown',{'input_tokens':1,'output_tokens':1}))
+class SubscriptionPricing(unittest.TestCase):
+    def test_multi_turn_receipt_and_unknown_boundary(self):
+        model='claude-haiku-5-5'
+        result={'num_turns':12,'total_cost_usd':0.031,
+                'usage':{'input_tokens':12,'output_tokens':5000,'cache_read_input_tokens':180000}}
+        usage=E.subscription_usage(model,result)
+        self.assertEqual(E.usage_cost(model,usage)['estimated_usd'],0.031)
+        result.pop('total_cost_usd')
+        self.assertIsNone(E.usage_cost(model,E.subscription_usage(model,result)))
+        result['usage']['cache_read_input_tokens']=1000
+        self.assertIsNotNone(E.usage_cost(model,E.subscription_usage(model,result)))
+
 if __name__=='__main__':unittest.main()

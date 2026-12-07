@@ -177,8 +177,10 @@ def benchmark_references(answer, question=None, operation=None):
 
 def requested_shape(question):
     """What kind of answer the question asks for, from its wording."""
-    from .answer_shape import shape_wording
-    q = shape_wording(question).lower()
+    from .answer_shape import DEADLINE_BY, shape_wording
+    from .transitions_of_care import is_plan_command
+    if is_plan_command(question or ''): return 'table'
+    q = DEADLINE_BY.sub(' ',shape_wording(question).lower())
     # Evidential 'going by the last two results' does not request grouped rows.
     q = re.sub(r'\b(?:going|judging)\s+by\b', 'using', q)
     q = re.sub(r'\bmultiplied\s+by\b', 'times', q)
@@ -543,6 +545,7 @@ def build_answer_core(plan, results, memberships, question):
                       value=summary(report), method=report['method'], count=len(rows),
                       overall={'knowledge': {'query': report['query'], 'retrieval': report['retrieval'], 'corpus': report['corpus'],
                                              'sources': report['sources'], 'synthesis': report['synthesis'],
+                                             **({'clinical_references': report['clinical_references']} if report.get('clinical_references') else {}),
                                              'source_scope': report.get('source_scope'), 'learning': report.get('learning')}})
         if not ok: answer['missing'].append(summary(report))
         return answer
@@ -1332,6 +1335,7 @@ def code_identity():
                                                                      'note_evidence', 'note_open') if Path(__file__).with_name(f'{m}.py').exists()],
                       *[p for p in [Path(__file__).parents[3] / 'config' / 'agere' / 'note_frames_calibration.json'] if p.exists()],
                       *[p for p in _suite_paths() if p.exists()],
+                      *[Path(__file__).with_name(name) for name in ('discharge_followup.py','discharge_followup_model.py','medgemma_model.py')],
                       Path(__file__).with_name('market.py'),
                       Path(__file__).with_name('contract_strategy.py'), Path(__file__).with_name('programs.py'), Path(__file__).with_name('vbc.py'),
                       *[Path(__file__).with_name(n) for n in ('target_trial.py', 'line_of_therapy.py', 'trial_feasibility.py')],
@@ -1660,6 +1664,11 @@ def execute(stack, plan, *, question=None):
                for n in plan.get('nodes', [])):
             from .demand import default_model
             context_identities.append({'demand_model': default_model()})  # AGERE_DEMAND_TIMESTRAL changes the forecast
+        if any(n['operation'] == 'transitions_of_care' and n['parameters'].get('focus') == 'plans' for n in plan['nodes']):
+            from .discharge_followup import bottle_identity as discharge_bottle_identity
+            from .discharge_followup_model import configured as discharge_model_identity
+            context_identities.append({'discharge_followup_model': discharge_model_identity(),
+                                       'discharge_followup_bottle': discharge_bottle_identity()})
         key = digest([VERSION, code_identity(), meta['source_digest'], evidence_meta['model_identity'],
                       retrieval_identity, program_identity, forecast_identity, review_identity, longitudinal_identity, work_identity, state_identity, medication_identity, context_identities, plan])
         setup_seconds = time.perf_counter() - started
@@ -1809,7 +1818,12 @@ def execute(stack, plan, *, question=None):
                 engine = importlib.import_module(f'.{CLINICAL_LOGIC[op]}', __package__)
                 chosen = memberships[node['inputs'][0]] if node['inputs'] else None
                 from ..fault_containment import contain_engine  # a missing source raises DataAbsent, not a raw sqlite error
-                detail = contain_engine(engine, stack if getattr(engine, 'NEEDS_STACK', False) else path, sorted(chosen.yes) if chosen else None, params, meta['snapshot']['as_of'])
+                patient_scope = sorted(chosen.yes) if chosen else None
+                if op == 'transitions_of_care' and params.get('focus') == 'plans' and dc_scope is not None and dc_scope.living_only:
+                    if params.get('population_scope') == 'including deceased patients':
+                        raise ValueError('The question scope does not include deceased patients')
+                    patient_scope = sorted(universe if patient_scope is None else universe.intersection(patient_scope))
+                detail = contain_engine(engine, stack if getattr(engine, 'NEEDS_STACK', False) else path, patient_scope, params, meta['snapshot']['as_of'])
                 if hasattr(engine, 'review'): detail = engine.review(stack, detail); paid_calls += detail.get('new_paid_api_calls', 0)  # System One note review
                 if chosen: detail['input_membership'] = membership_receipt(chosen)
             elif op in ('loop_closure', 'diagnostic_delay', 'risk_outcomes'):

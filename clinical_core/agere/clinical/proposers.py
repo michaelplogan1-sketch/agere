@@ -38,6 +38,7 @@ VERSION = 'checked-proposer-cascade/1'
 # name -> (cost class, calibration evidence from the 2026-10-21 component inventory, what it proposes)
 TIERS = {
     'chart_reader': ('free (grammar + SQL); System One only for open slots and note passages', 'single named patient: typed chart intents over every structured source + note frames; deterministic SQL; 1,080/1,080 oracle checks', 'graph'),
+    'discharge_plan_reader': ('free (grammar, warehouse, optional local reader)', 'exact discharge-plan commands; discharge scope and source quotes verified in code', 'graph'),
     'exact_local_plan': ('free', 'exact authored plans and recipes; exact normalized-question match', 'graph'),
     'scoped_review_compiler': ('free', 'exact source-review command grammar; abstains otherwise; uncalibrated', 'graph'),
     'specialist_families_early': ('free', 'DQ/VBC families certified, bounds 2.45% / 2.5%', 'graph'),
@@ -86,7 +87,7 @@ TIERS = {
 # The learned and System One routers may reorder B-D for a question (e.g. chart evidence first) but never move anything ahead of A or the
 # spec path, nor a Claude tier ahead of B-D. 'system_one_*' tiers -> B.
 STAGES = (
-    ('reuse_certified', ('exact_local_plan', 'chart_reader', 'paraphrase_reuse', 'semantic_cache', 'learned_verified_sql', 'template_decoding',
+    ('reuse_certified', ('exact_local_plan', 'chart_reader', 'discharge_plan_reader', 'paraphrase_reuse', 'semantic_cache', 'learned_verified_sql', 'template_decoding',
                          'specialist_families_early', 'cohort_family_early', 'scoped_review_compiler', 'undelivered_input')),
     ('system_one_choice', ('s1_metric_router', 's1_operator_router', 'typed_decider', 'terminology_mapping', 'hcc_suspecting')),
     ('free_planners', ('local_compiler', 'specialist_families_late', 'cohort_family_late')),
@@ -464,10 +465,15 @@ class Cascade:
         """
         from .harness_improvement import recovering
         from .learning import correction_context
+        from .transitions_of_care import is_plan_command
         try:
             self.corrected = bool(correction_context(self.stack.path, self.question))
         except Exception:  # noqa: BLE001 - fixtures may have no learning store
             self.corrected = False
+        if self.population is None and not self.corrected and not recovering(self.question) and is_plan_command(self.question):
+            self.order_used = ('discharge_plan_reader',)
+            yield from self.order_used
+            return
         adaptive = os.environ.get('AGERE_NONFRONTIER_FIRST') == 'adaptive'
         if not adaptive or self.corrected or recovering(self.question):
             order = self.order()
@@ -738,7 +744,11 @@ class Cascade:
         if isinstance(found,tuple)and (found[0].get('executed')or{}).get('clarification_checkpoint'):
             return found[0],self.finish({**found[1],'execution_accepted':False,'awaiting_user_intent':True},name)
         a = ((found[0] or {}).get('executed') or {}).get('answer') or {} if isinstance(found, tuple) else {}
-        if name == 'backstop_agent':  # its continuing investigation owns repair; another analyst cannot repair a failed review service
+        if name == 'discharge_plan_reader':
+            # This exact command has already passed the literal, scope, shape,
+            # and source-quote checks. A general planner would re-read those notes.
+            contract, interpretation = found
+        elif name == 'backstop_agent':  # its continuing investigation owns repair; another analyst cannot repair a failed review service
             contract, interpretation = found
         else:
             contract, interpretation = claim_verification.verify(self, order, name, found)
@@ -892,7 +902,7 @@ class Cascade:
         it). 'answers partially' or 'a different question' (p >= AGERE_SECOND_LOOK_P, default 0.6) hands the question, with that answer and
         the verdict, to the backstop investigation; its answer replaces the first when it answers (audit 2026-10-25: confident wrong engine
         answers were accepted with no second look). -> (found, name)."""
-        if name == 'backstop_agent' or not isinstance(found, tuple): return found, name
+        if name in ('backstop_agent', 'discharge_plan_reader') or not isinstance(found, tuple): return found, name
         if os.environ.get('AGERE_SECOND_LOOK', 'on') == 'off': return found, name
         if 'backstop_agent' not in order or not self.runnable('backstop_agent') or not claude_available() or self.claude_down: return found, name
         if any(e.get('proposer') == 'backstop_agent' and e.get('outcome') not in ('skipped', 'deferred') for e in self.log): return found, name
@@ -1437,6 +1447,15 @@ class Cascade:
     def tier_chart_reader(self):  # a named patient is never a cohort question: the chart reader answers it first
         from .chart_reader import tier
         return self.graph('chart_reader', tier(self.stack, self.question, self.population, ledger=self.ledger))
+
+    def tier_discharge_plan_reader(self):
+        from . import analysis_graph, transitions_of_care
+        if self.population is not None or not transitions_of_care.is_plan_command(self.question):
+            return None
+        as_of = self.catalog.identity['as_of']
+        graph, _ = transitions_of_care.route(self.question, {}, as_of)
+        return self.graph('discharge_plan_reader', (analysis_graph.validate(graph, as_of),
+                          {'route': 'discharge_plan_reader', 'new_paid_api_calls': 0, 'steps': []}))
 
     def tier_exact_local_plan(self): return self.graph('exact_local_plan', self.ladder.exact_local())
     def tier_specialist_families_early(self): return self.graph('specialist_families_early', self.ladder.specialist_families(True))

@@ -14,6 +14,12 @@ from .age import age_at
 ISO = re.compile(r'^(\d{4})-(\d{2})-(\d{2})')
 VISIT_EXCLUDED_STATUS = {'cancelled', 'canceled', 'no_show', 'noshow', 'entered_in_error', 'planned', 'booked', 'scheduled', 'proposed'}
 TELEPHONE_TYPES = {'telephone', 'phone', 'telephone_call'}
+CLAIM_RESULT_LINK_SQL = """
+    SELECT c.patient_id, c.record_id AS claim_record_id, m.record_id AS result_record_id
+    FROM main.link l JOIN payer_claim c ON c.record_id=l.record_id
+    JOIN measurement m ON m.record_id=l.target_record_id AND m.patient_id=c.patient_id
+    WHERE lower(l.field)='result_record_id'
+"""
 
 
 def connect(path):

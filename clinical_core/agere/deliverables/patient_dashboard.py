@@ -107,7 +107,7 @@ def render(context,*,title='Evidence into next steps',pdf_url=None,labels=None,e
  link='<a class="button primary" href="'+html.escape(pdf_url,quote=True)+'" download>Download complete PDF</a>'if pdf_url else''
  replacements={'TITLE':html.escape(title),'PDF':link,'DATA':encoded,'PATIENTCSS':PATIENT_WORKSPACE_CSS+REPORT_PATIENT_CHROME,'PATIENTJS':PATIENT_WORKSPACE_JS,'BRIEF':brief_overview(data)if layout=='brief'else''}
  from ..application_shell import wrap
- return wrap(re.sub(r'%%([A-Z]+)%%',lambda m:replacements[m.group(1)],TEMPLATE),active='deliverables',title='Saved deliverable',context=context.get('id'))
+ return wrap(re.sub(r'%%([A-Z]+)%%',lambda m:replacements[m.group(1)],TEMPLATE),active='gallery',title='Saved deliverable',context=context.get('id'))
 
 TEMPLATE='''<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>%%TITLE%% · Agere</title>
 <style>

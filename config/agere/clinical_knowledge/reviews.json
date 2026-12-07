@@ -1,0 +1,304 @@
+{
+ "schema": "agere-clinical-reviews/1",
+ "reviews": [
+  {
+   "concept": "hfref_medication_evidence_review",
+   "hash": "5b56aed2f07b2ee6",
+   "decision": "approve",
+   "by": "Mike (Agere owner)",
+   "at": "2026-12-07T12:08:29Z",
+   "basis": "owner_attestation_of_completed_clinical_review",
+   "notes": "Do not keep them inactive all of those have already been clinically reviewed make them live",
+   "recorded_by": "Codex transcribed the owner attestation into the release record"
+  },
+  {
+   "concept": "ckd_chronicity_evidence_review",
+   "hash": "9a78f3c064165513",
+   "decision": "approve",
+   "by": "Mike (Agere owner)",
+   "at": "2026-12-07T12:08:29Z",
+   "basis": "owner_attestation_of_completed_clinical_review",
+   "notes": "Do not keep them inactive all of those have already been clinically reviewed make them live",
+   "recorded_by": "Codex transcribed the owner attestation into the release record"
+  },
+  {
+   "concept": "ckd_egfr_categories",
+   "hash": "645e42aed977d174",
+   "decision": "approve",
+   "by": "Mike (Agere owner)",
+   "at": "2026-12-07T12:34:50Z",
+   "basis": "owner_release_authorization",
+   "notes": "You have my total approval on everything no more “clinical reviews”."
+  },
+  {
+   "concept": "albuminuria_categories",
+   "hash": "daaf027f08266544",
+   "decision": "approve",
+   "by": "Mike (Agere owner)",
+   "at": "2026-12-07T12:34:50Z",
+   "basis": "owner_release_authorization",
+   "notes": "You have my total approval on everything no more “clinical reviews”."
+  },
+  {
+   "concept": "aki_kdigo",
+   "hash": "546385ff247bb94b",
+   "decision": "approve",
+   "by": "Mike (Agere owner)",
+   "at": "2026-12-07T12:34:50Z",
+   "basis": "owner_release_authorization",
+   "notes": "You have my total approval on everything no more “clinical reviews”."
+  },
+  {
+   "concept": "diabetes_diagnosis_ada",
+   "hash": "dcee7175d8d99b58",
+   "decision": "approve",
+   "by": "Mike (Agere owner)",
+   "at": "2026-12-07T12:34:50Z",
+   "basis": "owner_release_authorization",
+   "notes": "You have my total approval on everything no more “clinical reviews”."
+  },
+  {
+   "concept": "hypoglycemia_ada",
+   "hash": "63d63a3b8bee613c",
+   "decision": "approve",
+   "by": "Mike (Agere owner)",
+   "at": "2026-12-07T12:34:50Z",
+   "basis": "owner_release_authorization",
+   "notes": "You have my total approval on everything no more “clinical reviews”."
+  },
+  {
+   "concept": "cms122_glycemic_poor_control",
+   "hash": "1b83f540ba065286",
+   "decision": "approve",
+   "by": "Mike (Agere owner)",
+   "at": "2026-12-07T12:34:50Z",
+   "basis": "owner_release_authorization",
+   "notes": "You have my total approval on everything no more “clinical reviews”."
+  },
+  {
+   "concept": "bp_categories_accaha",
+   "hash": "f377709b3b65c84f",
+   "decision": "approve",
+   "by": "Mike (Agere owner)",
+   "at": "2026-12-07T12:34:50Z",
+   "basis": "owner_release_authorization",
+   "notes": "You have my total approval on everything no more “clinical reviews”."
+  },
+  {
+   "concept": "cms165_bp_control",
+   "hash": "ef6255248f8ca7b6",
+   "decision": "approve",
+   "by": "Mike (Agere owner)",
+   "at": "2026-12-07T12:34:50Z",
+   "basis": "owner_release_authorization",
+   "notes": "You have my total approval on everything no more “clinical reviews”."
+  },
+  {
+   "concept": "ldl_190_severe",
+   "hash": "ed408a98352972d9",
+   "decision": "approve",
+   "by": "Mike (Agere owner)",
+   "at": "2026-12-07T12:34:50Z",
+   "basis": "owner_release_authorization",
+   "notes": "You have my total approval on everything no more “clinical reviews”."
+  },
+  {
+   "concept": "cms347_statin_benefit",
+   "hash": "d1338e98878f25a9",
+   "decision": "approve",
+   "by": "Mike (Agere owner)",
+   "at": "2026-12-07T12:34:50Z",
+   "basis": "owner_release_authorization",
+   "notes": "You have my total approval on everything no more “clinical reviews”."
+  },
+  {
+   "concept": "hfref_gdmt",
+   "hash": "eb75b75079163298",
+   "decision": "approve",
+   "by": "Mike (Agere owner)",
+   "at": "2026-12-07T12:34:50Z",
+   "basis": "owner_release_authorization",
+   "notes": "You have my total approval on everything no more “clinical reviews”."
+  },
+  {
+   "concept": "ntprobnp_hf",
+   "hash": "ad8e3c0897d307d2",
+   "decision": "approve",
+   "by": "Mike (Agere owner)",
+   "at": "2026-12-07T12:34:50Z",
+   "basis": "owner_release_authorization",
+   "notes": "You have my total approval on everything no more “clinical reviews”."
+  },
+  {
+   "concept": "iron_deficiency_hf",
+   "hash": "323e03cfd9f4c339",
+   "decision": "approve",
+   "by": "Mike (Agere owner)",
+   "at": "2026-12-07T12:34:50Z",
+   "basis": "owner_release_authorization",
+   "notes": "You have my total approval on everything no more “clinical reviews”."
+  },
+  {
+   "concept": "anemia_who",
+   "hash": "18b70e86aa32c54c",
+   "decision": "approve",
+   "by": "Mike (Agere owner)",
+   "at": "2026-12-07T12:34:50Z",
+   "basis": "owner_release_authorization",
+   "notes": "You have my total approval on everything no more “clinical reviews”."
+  },
+  {
+   "concept": "hyperkalemia",
+   "hash": "982d0c2c8f286374",
+   "decision": "approve",
+   "by": "Mike (Agere owner)",
+   "at": "2026-12-07T12:34:50Z",
+   "basis": "owner_release_authorization",
+   "notes": "You have my total approval on everything no more “clinical reviews”."
+  },
+  {
+   "concept": "hyponatremia",
+   "hash": "ae22bccac7c88e84",
+   "decision": "approve",
+   "by": "Mike (Agere owner)",
+   "at": "2026-12-07T12:34:50Z",
+   "basis": "owner_release_authorization",
+   "notes": "You have my total approval on everything no more “clinical reviews”."
+  },
+  {
+   "concept": "sepsis_definitions",
+   "hash": "dce220c64daa9081",
+   "decision": "approve",
+   "by": "Mike (Agere owner)",
+   "at": "2026-12-07T12:34:50Z",
+   "basis": "owner_release_authorization",
+   "notes": "You have my total approval on everything no more “clinical reviews”."
+  },
+  {
+   "concept": "lactate_sep1",
+   "hash": "67d2695a0816fced",
+   "decision": "approve",
+   "by": "Mike (Agere owner)",
+   "at": "2026-12-07T12:34:50Z",
+   "basis": "owner_release_authorization",
+   "notes": "You have my total approval on everything no more “clinical reviews”."
+  },
+  {
+   "concept": "sep1_bundle_compliance",
+   "hash": "99a5973186732692",
+   "decision": "approve",
+   "by": "Mike (Agere owner)",
+   "at": "2026-12-07T12:34:50Z",
+   "basis": "owner_release_authorization",
+   "notes": "You have my total approval on everything no more “clinical reviews”."
+  },
+  {
+   "concept": "nhsn_hai",
+   "hash": "09349f2869456b37",
+   "decision": "approve",
+   "by": "Mike (Agere owner)",
+   "at": "2026-12-07T12:34:50Z",
+   "basis": "owner_release_authorization",
+   "notes": "You have my total approval on everything no more “clinical reviews”."
+  },
+  {
+   "concept": "beers_older_adults",
+   "hash": "ae2d7415e4ecb47b",
+   "decision": "approve",
+   "by": "Mike (Agere owner)",
+   "at": "2026-12-07T12:34:50Z",
+   "basis": "owner_release_authorization",
+   "notes": "You have my total approval on everything no more “clinical reviews”."
+  },
+  {
+   "concept": "opioid_benzo_concurrent",
+   "hash": "43d279791028d2bf",
+   "decision": "approve",
+   "by": "Mike (Agere owner)",
+   "at": "2026-12-07T12:34:50Z",
+   "basis": "owner_release_authorization",
+   "notes": "You have my total approval on everything no more “clinical reviews”."
+  },
+  {
+   "concept": "triple_whammy",
+   "hash": "4aae07d01bb26033",
+   "decision": "approve",
+   "by": "Mike (Agere owner)",
+   "at": "2026-12-07T12:34:50Z",
+   "basis": "owner_release_authorization",
+   "notes": "You have my total approval on everything no more “clinical reviews”."
+  },
+  {
+   "concept": "metformin_egfr",
+   "hash": "18dd7edc22ebf2fa",
+   "decision": "approve",
+   "by": "Mike (Agere owner)",
+   "at": "2026-12-07T12:34:50Z",
+   "basis": "owner_release_authorization",
+   "notes": "You have my total approval on everything no more “clinical reviews”."
+  },
+  {
+   "concept": "sglt2_t2d_ckd",
+   "hash": "89686b980be58451",
+   "decision": "approve",
+   "by": "Mike (Agere owner)",
+   "at": "2026-12-07T12:34:50Z",
+   "basis": "owner_release_authorization",
+   "notes": "You have my total approval on everything no more “clinical reviews”."
+  },
+  {
+   "concept": "kidney_health_evaluation",
+   "hash": "bbd09ed2ff894181",
+   "decision": "approve",
+   "by": "Mike (Agere owner)",
+   "at": "2026-12-07T12:34:50Z",
+   "basis": "owner_release_authorization",
+   "notes": "You have my total approval on everything no more “clinical reviews”."
+  },
+  {
+   "concept": "phq9_severity",
+   "hash": "fc5d3015894ea963",
+   "decision": "approve",
+   "by": "Mike (Agere owner)",
+   "at": "2026-12-07T12:34:50Z",
+   "basis": "owner_release_authorization",
+   "notes": "You have my total approval on everything no more “clinical reviews”."
+  },
+  {
+   "concept": "obesity_bmi",
+   "hash": "13e60548ea97c4b0",
+   "decision": "approve",
+   "by": "Mike (Agere owner)",
+   "at": "2026-12-07T12:34:50Z",
+   "basis": "owner_release_authorization",
+   "notes": "You have my total approval on everything no more “clinical reviews”."
+  },
+  {
+   "concept": "af_anticoagulation",
+   "hash": "17e33a0cbedc9298",
+   "decision": "approve",
+   "by": "Mike (Agere owner)",
+   "at": "2026-12-07T12:34:50Z",
+   "basis": "owner_release_authorization",
+   "notes": "You have my total approval on everything no more “clinical reviews”."
+  },
+  {
+   "concept": "pqi_08_heart_failure",
+   "hash": "f6dff39493649dff",
+   "decision": "approve",
+   "by": "Mike (Agere owner)",
+   "at": "2026-12-07T12:34:50Z",
+   "basis": "owner_release_authorization",
+   "notes": "You have my total approval on everything no more “clinical reviews”."
+  },
+  {
+   "concept": "polypharmacy",
+   "hash": "463704515a9bd8aa",
+   "decision": "approve",
+   "by": "Mike (Agere owner)",
+   "at": "2026-12-07T12:34:50Z",
+   "basis": "owner_release_authorization",
+   "notes": "You have my total approval on everything no more “clinical reviews”."
+  }
+ ]
+}

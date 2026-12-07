@@ -17,6 +17,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, timedelta
 
+from ..clinical.cost_telemetry import inherit_context
 from . import store
 
 MAX_PASSAGES = 200
@@ -136,7 +137,7 @@ def execute(question, sql, params, read, db, *, readers=('system1',), s1_ledger=
     if len(found) > MAX_PASSAGES: raise store.RecipeError(f'{len(found)} admission statements; this tier judges at most {MAX_PASSAGES} per question')
     started = time.monotonic()
     with ThreadPoolExecutor(8) as pool:
-        judged = list(pool.map(lambda p: _judge(p, s1_ledger), found)) if found else []
+        judged = list(pool.map(inherit_context(lambda p: _judge(p, s1_ledger)), found))
     stated = sorted((j for j in judged if j['label'] == 'yes'), key=lambda j: (STAYS.index(j['stay']), j['event_date'], j['record_id']))
     undecided = [j for j in judged if not j['label']]
     rows = [[j['stay'], j['kind'], j['text'], j['record_id'], j['event_date']] for j in stated]
@@ -284,7 +285,7 @@ def _grouped(cases, s1_ledger):
     """System One places each distinct stated reason in one fixed problem group. -> {words: (group or None, usd)}."""
     distinct = sorted({r[1] for c in cases for r in (c['reason'], c['prior']) if r})
     with ThreadPoolExecutor(8) as pool:
-        return dict(zip(distinct, pool.map(lambda r: group_of(r, s1_ledger), distinct))) if distinct else {}
+        return dict(zip(distinct, pool.map(inherit_context(lambda r: group_of(r, s1_ledger)), distinct)))
 
 
 def _compared(case, placed):
@@ -427,7 +428,7 @@ def barriers(question, sql, params, read, db, *, readers=(), s1_ledger=None):
         found[key] = seen
     distinct = sorted({sentence for seen in found.values() for sentence, _ in seen})
     with ThreadPoolExecutor(8) as pool:
-        placed = dict(zip(distinct, pool.map(lambda x: barrier_kind(x, s1_ledger), distinct))) if distinct else {}
+        placed = dict(zip(distinct, pool.map(inherit_context(lambda x: barrier_kind(x, s1_ledger)), distinct)))
     count, quotes, evidence = Counter(), {}, []
     for (pid, when), seen in sorted(found.items()):
         count['readmissions'] += 1

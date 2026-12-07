@@ -61,7 +61,8 @@ def validate(spec):
         raise ValueError('Clarification needs a named intent slot, question, reason and options')
     if (not isinstance(spec['slot'],str)or not re.fullmatch(r'[a-z][a-z0-9_]*',spec['slot'])or
         any(not isinstance(spec[k],str)or not spec[k].strip()for k in ('question','reason'))or
-        not isinstance(spec['options'],list)or len(spec['options'])<2):raise ValueError('Invalid intent clarification')
+        not isinstance(spec['options'],list) or (len(spec['options']) < 2 and not (
+            spec['slot'] == 'intended_reading' and spec.get('kind') == 'goal' and not spec['options'] and 'value_model' not in spec))):raise ValueError('Invalid intent clarification')
     ids=[]
     for option in spec['options']:
         if (not isinstance(option,dict)or set(option)!={'id','label','meaning'}or
@@ -289,9 +290,15 @@ def resume_registered_input(stack, saved, reply):
 
 
 def public(row,status='pending'):
-    return {'id':row['id'],'conversation_id':row['conversation_id'],**row['checkpoint']['pause']['request'],
-        'status':status,'retained_native_calls':len(row['checkpoint']['calls']),
-        'original_question':row['question'],'authority':'user_intent_only','source_facts_established':False}
+    checkpoint = row['checkpoint']
+    result = {'id':row['id'],'conversation_id':row['conversation_id'],**checkpoint['pause']['request'],
+              'status':status,'retained_native_calls':len(checkpoint['calls']),
+              'original_question':row['question'],'authority':'user_intent_only','source_facts_established':False}
+    if checkpoint.get('retained_answer'):
+        result['retained_answer'] = checkpoint['retained_answer']
+    if checkpoint.get('options_only'):
+        result['options_only'] = True
+    return result
 
 
 def publish(path,conversation_id,question,result,*,request_options=None):
@@ -326,6 +333,8 @@ def claim(path,conversation_id,ident,response):
             if selected is None:raise ValueError('Unknown clarification option')
             reply={'option':selected}
         else:
+            if row['checkpoint'].get('options_only'):
+                raise ValueError('Select one of the offered ways to continue the saved analysis.')
             from .question_input import validate_question
             reply={'text':validate_question(response['text'])}
         prior=db.execute('SELECT response,status,result FROM intent_clarification_runs WHERE id=?',(ident,)).fetchone()

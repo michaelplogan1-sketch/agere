@@ -6,7 +6,9 @@ import sqlite3
 import tempfile
 import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from unittest.mock import patch
 
 os.environ.setdefault('AGERE_LOCAL_TYPED', 'off')
 os.environ.setdefault('AGERE_LOCAL_NORMALIZER', 'off')
@@ -74,6 +76,42 @@ class Telemetry(unittest.TestCase):
         paid(self.ledger, 'o2', 'claude-opus-5-5', '{"request": 2}')
         tel = probe.finish({'answer': {'status': 'answered'}})
         self.assertEqual(tel['opus_without_failed_sonnet'], ['o1', 'o2'])
+
+    def test_concurrent_question_cannot_see_an_uncommitted_reservation(self):
+        before_tag = threading.Event()
+        allow_tag = threading.Event()
+        original_tag = T.tag
+        calling_question = T.Probe('paid question', ledger_path=self.ledger_path)
+        local_question = T.start('local question', ledger_path=self.ledger_path)
+
+        def pause_before_tag(ledger, key, reused=False, *, commit=True):
+            before_tag.set()
+            if not allow_tag.wait(5):
+                raise TimeoutError('test did not release the reservation transaction')
+            original_tag(ledger, key, reused=reused, commit=commit)
+
+        def reserve_and_finish():
+            ledger = BudgetLedger(T.QuestionLedgerPath(self.ledger_path, calling_question.question_id))
+            try:
+                paid(ledger, 'overlapping-call', 'claude-sonnet-5-5', 'x')
+            finally:
+                ledger.close()
+
+        with patch.object(T, 'tag', pause_before_tag), ThreadPoolExecutor(max_workers=1) as executor:
+            worker = executor.submit(reserve_and_finish)
+            try:
+                self.assertTrue(before_tag.wait(5))
+                receipt = local_question.finish({'answer': {'status': 'answered'}})
+                self.assertEqual(receipt['attempts'], [])
+                self.assertEqual(receipt['api_usd'], 0.0)
+            finally:
+                allow_tag.set()
+            worker.result(timeout=5)
+
+        own = T.attempts_since(self.ledger_path, 0, calling_question.question_id)
+        self.assertEqual([attempt['attempt_id'] for attempt in own], ['overlapping-call'])
+        self.assertGreater(own[0]['usd'], 0)
+        self.assertEqual(T.attempts_since(self.ledger_path, 0, local_question.question_id), [])
 
     def test_unpriced_failure_is_unknown_not_zero(self):
         probe = T.start('q', ledger_path=self.ledger_path)

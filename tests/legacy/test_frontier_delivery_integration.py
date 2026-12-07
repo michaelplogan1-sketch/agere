@@ -37,6 +37,25 @@ class FrontierDelivery(unittest.TestCase):
         self.key = A.capture(self.path, self.question, result)['id']
         self.calls = []
 
+    def test_ask_delivers_unplanned_artifact_from_answer_with_bound_evidence(self):
+        from types import SimpleNamespace
+        from clinical_core.agere.clinical import conversation
+        from clinical_core.agere.clinical import record_lookup
+        saved = A.load(self.path,self.key)
+        result={'answer':saved['answer'],'planner_receipt':{'route':'scoped_record_lookup'},
+                'results':[],'workflow':[],'question':self.question,'new_paid_api_calls':0}
+        compose = A.compose_frontier
+        def render(path,body,**kwargs):
+            return compose(path,body,**{**kwargs,'send':self.sender})
+        with patch.object(record_lookup,'lookup',return_value=result),patch.object(A,'compose_frontier',side_effect=render):
+            out = conversation.handle_compose(SimpleNamespace(path=self.path,allow_live=True),{'question':self.question})
+        self.assertEqual(out['workflow'][0]['status'],'ready',out.get('action_context_error'))
+        self.assertEqual(out['workflow'][0]['generation'],'frontier')
+        self.assertTrue(out['workflow'][0]['deliverable_id'])
+        self.assertEqual(A.load(self.path,out['action_context']['id'])['answer']['table'],saved['answer']['table'])
+        self.assertTrue(self.calls)
+        self.assertTrue(all(call['tool_choice']=={'type':'none'} for call in self.calls))
+
     def sender(self, body):
         self.calls.append(body)
         self.assertEqual(body['tool_choice'], {'type': 'none'})

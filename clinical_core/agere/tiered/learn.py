@@ -2,8 +2,8 @@
 
 Every answered question is already a ledger row (question, tier, recipe, result, pass/fail): that is the training
 log. A recipe the frontier model wrote for a live question becomes a *provisional* bottle and answers nothing.
-promote() runs the full eval set twice, with and without the provisional bottles, and promotes them only if the
-eval is no worse on accuracy and no worse on frontier use. Otherwise they are rejected and the reason is recorded.
+promote() compares matched eligible transfer cases with and without confirmed candidates and only promotes them when
+matched performance is no worse on accuracy and no worse on frontier use. Otherwise they are rejected and the reason is recorded.
 Frontier use is measured in frontier calls, because the dollar cost of an identical call varies with prompt caching.
 
     python -m clinical_core.agere.tiered.learn ask "<question>"      # answer a live question; bottle a frontier recipe as provisional
@@ -11,11 +11,14 @@ Frontier use is measured in frontier calls, because the dollar cost of an identi
     python -m clinical_core.agere.tiered.learn training              # write the training log as JSON lines
 """
 import json
+import fcntl
+import os
 import sys
 import time
 from pathlib import Path
+from contextlib import closing
 
-from . import bottles as bottle_store, evaluate, ledger as ledger_store, router
+from . import bottles as bottle_store, evaluate, ledger as ledger_store, router, store
 
 TIERS = ('bottles', 'recipes', 'system1', 'slm', 'llm')
 OUT = Path('artifacts/agere-tiered-core')
@@ -39,34 +42,50 @@ def ask(question):
 LOCK = OUT / 'auto-learn.lock'
 
 
+def auto_enabled():
+    return os.environ.get('AGERE_TIERED_AUTO_LEARN','off') == 'on'
+
+
 def auto():
     """The whole loop with no manual step: a second model checks each provisional recipe, then the promotion gate runs.
-    One run at a time (lock file); a lock older than two hours is treated as abandoned."""
-    import os
+    The operating system releases the worker lock after failures and restarts."""
     OUT.mkdir(parents=True, exist_ok=True)
-    if LOCK.exists() and time.time() - LOCK.stat().st_mtime < 7200: return {'decision': 'already_running'}
-    LOCK.write_text(str(os.getpid()))
-    try:
+    with LOCK.open('a+') as worker:
+        try:
+            fcntl.flock(worker,fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return {'decision':'already_running'}
+        worker.seek(0)
+        worker.truncate()
+        worker.write(str(os.getpid()))
+        worker.flush()
         from . import curriculum
-        checked = curriculum.confirm(main=True)
+        bottles = bottle_store.Bottles()
+        with closing(bottles.db):
+            _, _, cases, _ = _gate_inputs(bottles)
+        checked = curriculum.confirm(main=True, only=set(cases)) if cases else {}
         gate = promote()
         # Each recipe the gate just promoted is re-checked by a different model before it builds a track record of its own.
         new = {c['bottle'] for c in gate.get('candidates', []) if c['status'] == 'promoted'}
         from . import upkeep
         kept = upkeep.sweep(only=new, workers=4) if new else {'recipes re-checked': 0}
         return {'second_model': checked, 'gate': gate, 'upkeep': kept}
-    finally:
-        LOCK.unlink(missing_ok=True)
 
 
 def spawn_auto():
     """Start auto() as a separate process so the question that triggered it is not held up. Never raises."""
     import os, subprocess
     try:
-        if LOCK.exists() and time.time() - LOCK.stat().st_mtime < 7200: return False
         OUT.mkdir(parents=True, exist_ok=True)
+        with LOCK.open('a') as worker:
+            try:
+                fcntl.flock(worker,fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return False
         hosted_api = os.environ.get('AGERE_CLAUDE_TRANSPORT') == 'api' and os.environ.get('AGERE_HOSTED') == '1'  # only the hosted server keeps its key
         env = {k: v for k, v in os.environ.items() if k != 'ANTHROPIC_API_KEY' or hosted_api}
+        root = str(Path(__file__).resolve().parents[3])
+        env['PYTHONPATH'] = os.pathsep.join(filter(None,(root,env.get('PYTHONPATH'))))
         with open(OUT / 'auto-learn.log', 'a') as log:
             subprocess.Popen([sys.executable, '-B', '-m', 'clinical_core.agere.tiered.learn', 'auto'], stdout=log, stderr=log, env=env, start_new_session=True)
         return True
@@ -74,42 +93,102 @@ def spawn_auto():
         return False
 
 
+def _gate_inputs(bottles):
+    candidates = {b['id']:b for b in bottles.full() if b['status']=='provisional'}
+    if not candidates:
+        return candidates,None,{},None
+    try:
+        suite = json.loads(evaluate.EVAL.read_text())
+    except (OSError, ValueError):
+        return candidates,None,{},'The reviewed promotion suite is unavailable.'
+    source = store.data_version()
+    if not source or suite.get('semantic_layer')!=source:
+        return candidates,source,{},'No reviewed promotion suite matches the active source snapshot.'
+    bindings = {}
+    for case in suite['questions']:
+        hit = bottles.match(case['question'],statuses=('provisional',))
+        recipient = candidates.get(hit[0]['id']) if hit else None
+        provenance = recipient['provenance'] if recipient else {}
+        if not provenance.get('question') or bottle_store._norm(case['question'])==bottle_store._norm(provenance['question']):
+            continue
+        teaching_params = provenance.get('teaching_params')
+        if provenance.get('structured_workflow') and teaching_params and hit[1]==teaching_params:
+            continue
+        bindings.setdefault(recipient['id'],[]).append(case)
+    return candidates,source,bindings,None
+
+
 def promote():
     bottles = bottle_store.Bottles()
-    candidates = [b for b in bottles.all() if b['status'] == 'provisional']
-    if not candidates: return {'decision': 'nothing_to_promote', 'candidates': 0}
+    with closing(bottles.db):
+        return _promote(bottles)
+
+
+def _promote(bottles):
+    candidates,source,bindings,gap = _gate_inputs(bottles)
+    if not candidates:
+        return {'decision':'nothing_to_promote','candidates':[]}
+    if gap:
+        return {'decision':'held','reason':gap,'source_version':source,'candidates':[]}
+    supported = {key for key in bindings if bottle_store.confirmed(candidates[key]['review_key'],candidates[key]['provenance'])}
+    relevant = [case for key,cases in bindings.items() if key in supported for case in cases]
+    decisions = [
+        {'bottle':key,'template':b['template'],'status':'provisional',
+         'reason':('An independent model has not confirmed this recipe revision.' if key in bindings else
+                   'No independently scored case exercised the recipe on a new binding or an eligible paraphrase.')}
+        for key,b in candidates.items() if key not in supported
+    ]
+    if not relevant:
+        return {'decision':'held','reason':'No independently scored transfer case can exercise a confirmed recipe.',
+                'source_version':source,'candidates':decisions}
     s1 = _s1_ledger()
-    base_id, base = evaluate.run('gate-current', TIERS, s1_ledger=s1, promote_by_eval=False)
-    cand_id, cand = evaluate.run('gate-with-candidates', TIERS, s1_ledger=s1, bottle_statuses=('promoted', 'provisional'), promote_by_eval=False)
+    base_id, base = evaluate.run('gate-current',TIERS,s1_ledger=s1,promote_by_eval=False,questions=relevant,
+                                 full_answer_required=True)
+    cand_id, cand = evaluate.run('gate-with-candidates',TIERS,s1_ledger=s1,
+        bottle_statuses=('promoted','provisional'),promote_by_eval=False,questions=relevant,
+        candidate_review_keys={bid:candidates[bid]['review_key'] for bid in supported},full_answer_required=True)
     score = lambda rows: {'correct': sum(r['correct'] for r in rows), 'frontier_calls': sum(r['frontier_calls'] for r in rows),
-                          'usd': round(sum(r['usd'] for r in rows), 4)}
+                          'usd': round(sum(r['usd'] for r in rows), 8)}
     b, c = score(base), score(cand)
-    ids = {x['id'] for x in candidates}
-    used_wrong = sorted({r['bottle_id'] for r in cand if r['bottle_id'] in ids and not r['correct']})
-    used_right = sorted({r['bottle_id'] for r in cand if r['bottle_id'] in ids and r['correct']} - set(used_wrong))
-    passed = c['correct'] >= b['correct'] and c['frontier_calls'] <= b['frontier_calls']
-    confirmed = {b['id']: bool((b['provenance'] or {}).get('confirmed_by_second_model')) for b in bottles.full()}
+    base_by_case = {row['id']:row for row in base}
+    candidate_by_case = {row['id']:row for row in cand}
+    used_wrong = sorted({r['bottle_id'] for r in cand if r['bottle_id'] in supported and not r['correct']})
+    used_right = sorted({r['bottle_id'] for r in cand if r['bottle_id'] in supported and r['correct']} - set(used_wrong))
+    passed = c['correct'] >= b['correct'] and c['frontier_calls'] <= b['frontier_calls'] and c['usd'] <= b['usd']
+
     from . import upkeep
     recipe = {b['id']: b for b in bottles.full()}   # sql and params, for the equivalence step
-    decisions = []
-    for bottle in candidates:
+    for bottle in (candidates[key] for key in sorted(supported)):
+        transfer_ids = [case['id'] for case in bindings[bottle['id']]]
+        prior = score([base_by_case[key] for key in transfer_ids])
+        observed = score([candidate_by_case[key] for key in transfer_ids])
+        passes_transfer = (observed['correct'] >= prior['correct']
+                           and observed['frontier_calls'] <= prior['frontier_calls']
+                           and observed['usd'] <= prior['usd'])
         if bottle['id'] in used_wrong:
             status, reason = 'rejected', 'gave a wrong answer to an eval question'
-        elif bottle['id'] not in used_right and not confirmed.get(bottle['id']):
-            # No eval question exercises this shape and no second model reproduced its result: nothing shows it is right.
-            status, reason = 'provisional', 'not promoted: no eval question exercises this shape and it is not confirmed by a second model'
-        elif not passed:
-            status, reason = 'rejected', f"full eval got worse with the candidates: correct {b['correct']}->{c['correct']}, frontier calls {b['frontier_calls']}->{c['frontier_calls']}"
+        elif not bottle_store.confirmed(bottle['review_key'], bottle['provenance']):
+            status, reason = 'provisional', 'Independent confirmation is required for this recipe revision.'
+        elif bottle['id'] not in used_right:
+            status, reason = 'provisional', 'The candidate did not answer an independently scored transfer question.'
+        elif not passes_transfer:
+            status, reason = 'provisional', (
+                f"the recipe's protected cases regressed: correct {prior['correct']}->{observed['correct']}, "
+                f"frontier calls {prior['frontier_calls']}->{observed['frontier_calls']}, USD {prior['usd']}->{observed['usd']}")
         elif (eq := upkeep.gate(bottles, recipe.get(bottle['id'], bottle))) and eq['verdict'].startswith('differ'):
             # a counterexample: another parameter value, or NULLs in the data, make it disagree with an independent query
             status, reason = 'provisional', f"not promoted: the bounded equivalence check found a counterexample ({eq['verdict']}): {json.dumps(eq.get('counterexample'))[:300]}"
         else:
-            status, reason = 'promoted', ('answered an eval question correctly; ' if bottle['id'] in used_right else 'no eval question exercises this shape; ') + \
-                f"full eval no worse: correct {b['correct']}->{c['correct']}, frontier calls {b['frontier_calls']}->{c['frontier_calls']}"
-        if status != 'provisional': bottles.set_status(bottle['id'], status, reason)
-        decisions.append({'bottle': bottle['id'], 'template': bottle['template'], 'status': status, 'reason': reason})
-    out = {'decision': 'promoted' if passed else 'rejected', 'at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), 'current': {'run': base_id, **b},
-           'with_candidates': {'run': cand_id, **c}, 'candidates': decisions}
+            status, reason = 'promoted', (
+                f"Independent transfer passed. Matched accuracy {prior['correct']}->{observed['correct']}, "
+                f"frontier calls {prior['frontier_calls']}->{observed['frontier_calls']}, USD {prior['usd']}->{observed['usd']}")
+        if status != 'provisional':
+            status = bottles.set_status(bottle['id'], status, reason, expected_key=bottle['review_key'], expected_status='provisional')
+        decisions.append({'bottle':bottle['id'],'template':bottle['template'],'status':status,'reason':reason,
+                          'transfer_cases':transfer_ids,'current':prior,'with_candidate':observed})
+    out = {'decision': 'promoted' if any(c['status']=='promoted' for c in decisions) else 'held' if passed else 'rejected', 'at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), 'current': {'run': base_id, **b},
+           'with_candidates': {'run': cand_id, **c}, 'source_version':source,
+           'transfer_cases':[case['id'] for case in relevant],'candidates': decisions}
     OUT.mkdir(parents=True, exist_ok=True)
     with open(OUT / 'promotion-log.jsonl', 'a') as f: f.write(json.dumps(out) + '\n')
     return out

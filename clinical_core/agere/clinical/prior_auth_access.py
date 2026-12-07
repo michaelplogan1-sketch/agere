@@ -187,3 +187,275 @@ TEMPLATES = ['Which prior authorization requests are still unresolved?', 'how ma
              'prior auth rejects by payer', 'which Medicare members should we screen for Extra Help', 'list rejected pharmacy claims not covered by the plan',
              'how long do prior authorizations take to resolve', 'formulary exception candidates', 'medication access summary by drug',
              'pharmacy PA rejects by plan', 'pharmacy prior auth rejects by drug', 'pharmacy prior authorization rejects by payer']
+
+
+# A saved patient-grain view of all rejection codes. Keep the historical
+# prior-auth/coverage queue above at its declared code and case grain.
+TIMELINE = 'pharmacy_rejection_timeline'
+TIMELINE_VERSION = 'pharmacy-rejection-timeline/1'
+COUNT_SELECTION = re.compile(
+    r'(?:(?:how many|count) (?:distinct |unique )?(?:patients|people|members) '
+    r'(?:had|with) (?:a |at least one )?rejected (?P<drug>[a-z][a-z-]{1,55}) pharmacy claims? '
+    r'(?:in|during) (?:calendar year )?(?P<year>20\d{2}))[?.]?', re.I)
+FOLLOWUP_SELECTION = re.compile(
+    r'for (?:those(?: same)?|these|the saved) (?:patients|people|members), what rejection codes were recorded on the date '
+    r'of their first rejected (?P<drug>[a-z][a-z-]{1,55}) claim, and who had a paid, non[- ]reversed '
+    r'(?P<fill_drug>[a-z][a-z-]{1,55}) fill in the next (?P<days>\d{1,3}) days\? '
+    r'review received signed clinical notes from (?P<before>\d{1,2}|seven) days before to (?P<after>\d{1,3}) days '
+    r'after the rejection for a documented (?P<note_drug>[a-z][a-z-]{1,55}) cost or access barrier\. '
+    r'show which charts had a note available and which (?:didn[’\']t|did not)\.?', re.I)
+CLAIM_FIELDS = """record_id, rx_claim_id, patient_id, fill_date, payer_id, ndc, claim_status, reject_code,
+                   counts_as_fill, reversal_of_record_id, reversed_by_record_id"""
+
+
+def _ingredient(name):
+    from . import drug_classes
+    names = drug_classes.ingredients(name) or drug_classes.generic_name(name)
+    return names[0] if len(names) == 1 else None
+
+
+def timeline_request(question):
+    match = COUNT_SELECTION.fullmatch(' '.join(question.split()))
+    if match and (agent := _ingredient(match['drug'])):
+        return {'agent':agent,'year':int(match['year'])}
+    return None
+
+
+def timeline_followup(question, agent):
+    match = FOLLOWUP_SELECTION.fullmatch(' '.join(question.split()))
+    if not match or any(_ingredient(match[key]) != agent for key in ('drug','fill_drug','note_drug')):
+        return None
+    follow, after = int(match['days']), int(match['after'])
+    if min(after, follow) < 1:
+        return None
+    return {'fill_days':follow,'note_days_before':7 if match['before'].lower() == 'seven' else int(match['before']),
+            'note_days_after':after}
+
+
+def _identity(db, agent):
+    """Resolve the display terms on this warehouse to one registered ingredient."""
+    from ..tiered import store
+    _, rows = store.run('SELECT DISTINCT drug_name FROM payer_pharmacy_claim WHERE drug_name IS NOT NULL', db=db)
+    return [label for label, in rows if _ingredient(label) == agent]
+
+
+def timeline_population(db, params):
+    from ..tiered import store
+    as_of, year = store.as_of(db), params['year']
+    start, end = f'{year}-01-01', f'{year}-12-31'
+    if end > as_of:
+        return None
+    bound = {**params,'start':start,'end':end,'as_of':as_of,'observed_drug_labels':_identity(db,params['agent'])}
+    sql = f"""WITH rejected AS (
+           SELECT {CLAIM_FIELDS}, MIN(fill_date) OVER (PARTITION BY patient_id) AS first_day
+           FROM payer_pharmacy_claim WHERE drug_name IN (SELECT value FROM json_each(:drug_labels))
+             AND claim_status='rejected' AND fill_date BETWEEN :start AND :end
+             AND available_date<=:as_of AND trim(patient_id) <> ''
+       )
+       SELECT {CLAIM_FIELDS} FROM rejected WHERE fill_date=first_day ORDER BY patient_id,record_id"""
+    import json
+    columns, rows = store.run(sql,{**bound,'drug_labels':json.dumps(bound['observed_drug_labels'])},db)
+    return {'params':bound,'anchors':[dict(zip(columns, row)) for row in rows]}
+
+
+def timeline_evidence(db, population, window):
+    """Join observed claim transitions and note coverage to the saved first rejection day."""
+    from datetime import date, timedelta
+    import json
+    from ..tiered import store
+
+    params = population['params']
+    if params['as_of'] != store.as_of(db):
+        raise store.RecipeError('The saved pharmacy cohort uses a different warehouse snapshot.')
+    people = defaultdict(list)
+    for row in population['anchors']:
+        people[row['patient_id']].append(row)
+    scopes = [{'patient':pid,'anchor':rows[0]['fill_date']} for pid, rows in people.items()]
+    sql = f"""WITH members AS (
+      SELECT json_extract(value,'$.patient') AS member,json_extract(value,'$.anchor') AS anchor
+      FROM json_each(:scopes)
+    )
+    SELECT {CLAIM_FIELDS}
+    FROM members JOIN payer_pharmacy_claim p ON p.patient_id = members.member
+    WHERE p.drug_name IN (SELECT value FROM json_each(:drug_labels)) AND p.available_date<=:as_of
+      AND p.fill_date BETWEEN members.anchor AND date(members.anchor, '+' || :fill_days || ' days')
+      AND p.fill_date<=:as_of
+    ORDER BY p.patient_id,p.fill_date,p.record_id"""
+    columns, rows = store.run(sql, {**window,'scopes':json.dumps(scopes),'as_of':params['as_of'],
+                                   'drug_labels':json.dumps(params['observed_drug_labels'])}, db)
+    claims = defaultdict(list)
+    for row in rows:
+        item = dict(zip(columns,row))
+        claims[item['patient_id']].append(item)
+    cases, available = [], {}
+    for scope in scopes:
+        pid, anchor = scope['patient'],scope['anchor']
+        day = date.fromisoformat(anchor)
+        note_start = (day - timedelta(days=window['note_days_before'])).isoformat()
+        note_end = (day + timedelta(days=window['note_days_after'])).isoformat()
+        notes = store.signed_note_window(db, pid, note_start, note_end, params['as_of'])
+        available.update((row['record_id'],row) for row in notes)
+        paid = [row['record_id'] for row in claims[pid]
+                if row['fill_date'] > anchor and row['claim_status']=='paid' and row['counts_as_fill']==1]
+        window_end = (day + timedelta(days=window['fill_days'])).isoformat()
+        cases.append({'patient_id':pid,'first_rejection_date':anchor,'first_day_rejections':people[pid],
+                      'pharmacy_transactions':claims[pid],'later_paid_fill_record_ids':paid,
+                      'fill_window_end':window_end,'fill_window_observed_through_snapshot':window_end<=params['as_of'],
+                      'note_window':[note_start,note_end],'note_ids':[row['record_id'] for row in notes]})
+    texts = store.texts(available, db)
+    for rid, row in available.items():
+        row['text'] = (texts.get(rid) or {}).get('text','')
+    return cases, available
+
+
+def timeline_note_review(notes, agent, *, as_of, allow_live, ledger=None):
+    from ..tiered import read
+    from . import therapy_barriers
+
+    # Rule candidates are inspectable evidence. No local candidate is not a
+    # confirmed absence, even if the note is a medication list with no barrier.
+    findings = {}
+    for rid, note in notes.items():
+        text = note['text']
+        if not text.strip():
+            findings[rid] = {'status':'unreadable','candidates':[]}
+            continue
+        raw, _ = therapy_barriers.candidates((rid,note['patient_id'],note['event_date'],
+                                             'clinical_note','native',None,text))
+        quoted = [row['sentence'] for row in raw if row['rule_type']=='cost_access'
+                  and _ingredient(row['drug_surface'])==agent and row['sentence'] in text
+                  and not any(row[key] for key in ('negated','hypothetical','meta'))
+                  and row['experiencer']=='patient']
+        findings[rid] = {'status':'review_pending','candidates':list(dict.fromkeys(quoted))}
+    if allow_live:
+        reviewed, steps = read.scoped_note_findings(
+            notes, f'The note explicitly documents that this patient had a cost or access barrier to {agent}. '
+                   'A medication list, a generic cost concern, a hypothetical barrier or another drug cannot establish this. '
+                   'Preserve past barriers as past when the text dates them.',
+            as_of=as_of, ledger=ledger)
+        for rid, result in reviewed.items():
+            findings[rid].update(result)
+        return findings, steps
+    return findings, []
+
+
+def ask_timeline(stack, question, version, *, parent=None, context_id=None, selected_scope=None):
+    """Ordinary Ask entry for a named-drug count and its exact saved timeline."""
+    from contextlib import closing
+    import os
+    from pathlib import Path
+    from ..deliverables.answer_context import source_identity
+    from ..tiered import store
+
+    if os.environ.get('AGERE_TIERED_PHARMACY_TIMELINE') != 'on' or store.mapping() or store.foreign():
+        return None
+    if parent is None:
+        params = timeline_request(question)
+        if params is None:
+            return None
+    else:
+        prior = parent.get('planner_receipt') or {}
+        selection = prior.get('timeline_selection')
+        if not selection or (prior.get('recipe') or {}).get('recipe_id') != TIMELINE:
+            return None
+        params = selection['params']
+        window = timeline_followup(question, params['agent'])
+        if window is None:
+            return None
+        wanted = set(parent['patient_ids'])
+        anchors = [row for row in selection['anchors'] if row['patient_id'] in wanted]
+        if {row['patient_id'] for row in anchors} != wanted:
+            return None
+        selection = {**selection,'anchors':anchors}
+
+    path = Path(stack.path)
+    snapshot = source_identity(path)
+    token = store.DB_OVERRIDE.set(path/'semantic.sqlite3')
+    try:
+        with closing(store.connect()) as db:
+            if parent is None:
+                selection = timeline_population(db, params)
+            else:
+                cases, notes = timeline_evidence(db, selection, window)
+    finally:
+        store.DB_OVERRIDE.reset(token)
+    if snapshot != source_identity(path):
+        raise ValueError('Warehouse changed during pharmacy review. Run this request against the new snapshot.')
+
+    if selection is None:
+        from ..tiered.app import _not_answered
+        return _not_answered(question, 'The requested pharmacy period extends beyond the received warehouse snapshot.')
+    agent = selection['params']['agent']
+    people = defaultdict(list)
+    for row in selection['anchors']:
+        people[row['patient_id']].append(row)
+    steps, missing = [], []
+    if parent is None:
+        table = [{'patient_id':pid,'first_rejection_date':rows[0]['fill_date'],
+                  'rejection_codes':', '.join(sorted({row['reject_code'] or 'No code received' for row in rows})),
+                  'pharmacy_record_ids':', '.join(row['record_id'] for row in rows)} for pid,rows in people.items()]
+        headline = f"{len(people)} distinct patients had a received rejected {agent} pharmacy claim in calendar year {params['year']}."
+    else:
+        ledger = getattr(getattr(stack,'ledger',None),'path',None) or os.environ.get('AGERE_TIERED_S1_LEDGER')
+        reviewed, steps = timeline_note_review(notes, agent, as_of=params['as_of'],
+                                               allow_live=getattr(stack,'allow_live',False), ledger=ledger)
+        table = []
+        for case in cases:
+            pid, paid = case['patient_id'],case['later_paid_fill_record_ids']
+            scoped_notes = [{k:v for k,v in notes[rid].items() if k!='text'} | reviewed[rid] for rid in case['note_ids']]
+            case['notes'] = scoped_notes
+            if not scoped_notes:
+                coverage = 'No eligible received signed note in the requested window.'
+            else:
+                coverage = '\n'.join(f"{n['record_id']} ({n['event_date']}) — " + {
+                    'no_qualifying_statement':'Reviewed. No qualifying barrier statement.',
+                    'review_pending':'Readable. Barrier interpretation pending.',
+                    'unreadable':'Signed record found. Text unavailable.',
+                    'frontier_draft':'Frontier draft awaiting confirmation.',
+                    'frontier_draft_no_statement':'Frontier draft found no qualifying statement.',
+                }[n['status']] for n in scoped_notes)
+                for note in scoped_notes:
+                    if note['status'] != 'no_qualifying_statement':
+                        missing.append(f"{pid}: access-barrier review requires confirmation for {note['record_id']}.")
+            if not case['fill_window_observed_through_snapshot']:
+                missing.append(f"{pid}: the snapshot ends inside the requested pharmacy follow-up window.")
+            case['note_coverage'] = coverage
+            table.append({'patient_id':pid,'first_rejection_date':case['first_rejection_date'],
+                          'rejection_codes':', '.join(sorted({r['reject_code'] or 'No code received' for r in case['first_day_rejections']})),
+                          'first_rejection_records':', '.join(r['record_id'] for r in case['first_day_rejections']),
+                          'later_paid_fill_records':', '.join(paid) if paid else 'No qualifying later fill observed.',
+                          'signed_note_coverage':coverage,
+                          'access_evidence':'\n'.join(q for n in scoped_notes for q in
+                             ([f"Frontier draft — {n['quote']}"] if n.get('quote') else n['candidates']))})
+        count = sum(bool(case['later_paid_fill_record_ids']) for case in cases)
+        headline = f"{count} of {len(cases)} saved patients had a later observed paid, non-reversed {agent} fill within {window['fill_days']} days."
+    answer = {'status':'partial' if missing else 'answered','answer_type':'table' if parent is not None else 'count',
+              'verification':'unverified' if missing else 'checked','headline':headline,'count':len(people),
+              'patient_ids':list(people),'table':table,'missing':missing,'sources':[],
+              'limitations':[
+                  'The first rejection is the earliest received rejection day in the requested period. All codes on that day are shown.',
+                  'A later paid fill is an observation for the same patient and ingredient. Claim timing alone cannot establish use or resolution of a specific rejection.',
+                  'Note coverage is limited to received signed clinical notes for the patient and dates shown.']}
+    if parent is not None:
+        answer['pharmacy_timeline'] = cases
+        answer['inherited_evidence_context'] = {'id':context_id,'source':parent['source']}
+    calls = sum(step['paid_calls'] for step in steps)
+    known = all(step['usd'] is not None or not step['paid_calls'] for step in steps)
+    usd = sum(step['usd'] or 0.0 for step in steps)
+    result = {'route':'tiered_core','question':question,'answer':answer,'results':[],'workflow':[],
+              'execution_snapshot':snapshot,'clinical_execution_authorized':False,
+              'new_paid_api_calls':calls,
+              'graph':{'interpretation':question,'coverage':'partial' if missing else 'supported_observation',
+                       'unmet_requirements':missing,'nodes':[{'id':'timeline','operation':TIMELINE,
+                       'parameters':{**selection['params'],**(window if parent is not None else {})}}]},
+              'planner_receipt':{'route':'tiered_core','version':version,'final_tier':'recipes','recipe':{'recipe_id':TIMELINE,'version':TIMELINE_VERSION},
+                                 'timeline_selection':selection,'steps':steps,'new_paid_api_calls':calls,'known_api_estimate_usd':usd,
+                                 'api_cost_known':known,'frontier_called':any(s['stage']=='note_frontier' and s['paid_calls'] for s in steps),
+                                 'validation':{'ok':not missing}},
+              'planning_economics':{'new_api_estimate_usd':usd if known else None,'known_api_estimate_usd':usd,
+                                    'total_cost_known':known,'scope':'Tiered core model calls.'},
+              'tiered_core':{'final_tier':'recipes','escalations':[]}}
+    if parent is not None:
+        result['cohort_transform'] = {'parent_context_id':context_id,'input_patient_ids':sorted(people),
+                                      'scope':selected_scope,'operations':['Follow pharmacy and note evidence after the saved first rejection day.']}
+    return result

@@ -526,7 +526,7 @@ def _collect_ecw(db, g, cc):
 def _collect_fhir(db, g, cc):
     rows = _distinct(db, 'fhir_patient', {
         'i': '_instance', 'p': ('id', 'patient_id'), 'mrn': 'mrn', 'mbi': 'mbi', 'first': 'name_given',
-        'last': 'name_family', 'dob': 'birth_date', 'sex': 'gender', 'addr': 'address_line', 'city': 'address_city',
+        'last': 'name_family', 'display': 'name_text', 'dob': 'birth_date', 'sex': 'gender', 'addr': 'address_line', 'city': 'address_city',
         'state': 'address_state', 'zip': 'address_zip', 'race': 'race', 'eth': 'ethnicity', 'lang': 'language'}, cc)
     g.sources['fhir_patient'] += len(rows)
     for r in rows:
@@ -534,9 +534,13 @@ def _collect_fhir(db, g, cc):
         if not k:
             continue
         deep = 'DEEPCHART' in (r['i'] or '').upper()
-        g.key(k, _person_obs(g, PRI['epic_deep' if deep else 'ehr'], r, first=r['first'], last=r['last'],
-                             dob=r['dob'], sex=r['sex'], addr=r['addr'], city=r['city'], state=r['state'],
-                             zipc=r['zip'], race=r['race'], eth=r['eth'], lang=r['lang']))
+        observation = _person_obs(g, PRI['epic_deep' if deep else 'ehr'], r, first=r['first'], last=r['last'],
+                                  dob=r['dob'], sex=r['sex'], addr=r['addr'], city=r['city'], state=r['state'],
+                                  zipc=r['zip'], race=r['race'], eth=r['eth'], lang=r['lang'])
+        display = _clean(r['display'])
+        if display and not (observation.get('first') or observation.get('last')) and display.casefold() not in PLACEHOLDER_NAMES:
+            observation['fhir_display_name'] = display
+        g.key(k, observation)
         mk = mrn_key(r['mrn'], _tail(r['i']))
         if mk:
             g.link(k, mk, 1, f'fhir Patient.identifier MR {_tail(r["i"])}')
@@ -867,6 +871,10 @@ def _key_profile(obs, as_of):
             demos.add(dk)
         if (o.get('last') or o.get('first')) and o.get('dob'):
             has_person = True
+        if o.get('fhir_display_name') and plausible_dob(o.get('dob'), as_of):
+            # A direct Patient resource anchors its own source key. The
+            # display string never becomes a structured demographic match.
+            has_person = True
     sex = None
     if sexes:
         top = sexes.most_common(2)
@@ -1031,7 +1039,7 @@ def _payload(pid, keys, obs, as_of, max_tier):
     member_ids = sorted(k[len('member:'):] for k in keys if k.startswith('member:') and not k.startswith(SDOH_NS + ':'))
     return {
         'patient_id': pid,
-        'display_name': ' '.join(x for x in (_display(first), _display(last)) if x) or None,
+        'display_name': ' '.join(x for x in (_display(first), _display(last)) if x) or _pick(obs, 'fhir_display_name'),
         'age_reported': _age(dob, as_of) if dob and plausible_dob(dob, as_of) else None,
         'sex_reported': _pick(obs, 'sex'),
         'birth_date': dob,

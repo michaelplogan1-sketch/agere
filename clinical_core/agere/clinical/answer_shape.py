@@ -60,6 +60,7 @@ _WHICH_THING = re.compile(r'\bwhich (?!' + _PATIENT_NOUN + r'\b|of (?:the |our |
 # "X by Y" is a breakdown unless "by" belongs to a passive verb ("replaced by", "billed by"), states an amount ("by at
 # least 1.0", "by 10%") or a deadline ("by March 2030").
 _BY = re.compile(r'(?:\b([\w]+),?\s+|^|[:;,.]\s*)by (?:each |the |their |our )?([\w]+)', re.I)
+DEADLINE_BY = re.compile(r'\bby (?:the )?(?:cutoff|deadline|close of business|end of (?:the )?(?:day|week|month|quarter|year))\b', re.I)
 _BY_METHOD = {'using', 'matching', 'counting', 'comparing', 'taking', 'looking', 'checking', 'joining', 'linking', 'adding',
               'subtracting', 'dividing', 'excluding', 'including', 'treating', 'combining', 'reading', 'applying', 'measuring'}
 _PASSIVE = {'sent', 'paid', 'made', 'seen', 'done', 'written', 'given', 'taken', 'held', 'run', 'set', 'read', 'owned', 'caused',
@@ -104,7 +105,7 @@ def _first(rx, text):
 
 
 def _breakdown_by(q):
-    for m in _BY.finditer(q):
+    for m in _BY.finditer(DEADLINE_BY.sub(' ',q)):
         before, after = (m.group(1) or '').lower(), m.group(2).lower()
         if before in _PASSIVE or before.endswith('ed') or after in _BY_NOT or after.isdigit() or re.match(r'\d', after):
             continue
@@ -141,6 +142,9 @@ def requested(question):
     q = ' '.join(shape_wording(question).split())
     full = q.lower()
     out = {'shape': None, 'percent': False, 'decimals': None, 'cue': None, 'terms': []}
+    from .transitions_of_care import is_plan_command
+    if is_plan_command(q):
+        return {**out, 'shape': 'table', 'cue': 'documented discharge follow-up plans'}
     d = _DECIMALS.search(full)
     if d: out['decimals'] = int(d.group(1)) if d.group(1).isdigit() else _WORD_NUM[d.group(1)]
     elif _CENTS.search(full): out['decimals'] = 2

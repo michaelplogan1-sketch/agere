@@ -11,9 +11,10 @@ from collections import Counter
 from datetime import timedelta
 from pathlib import Path
 
+from ..local_release import PROMOTION_SUITE_ASSET, ROOT
 from . import bottles as bottle_store, ledger as ledger_store, router, store
 
-EVAL = Path('eval/tiered/questions.json')
+EVAL = ROOT / PROMOTION_SUITE_ASSET
 OUT = Path('artifacts/agere-tiered-core')
 
 
@@ -36,6 +37,23 @@ def correct(reference_rows, rows):
     return True
 
 
+def query_evidence_rows(result, sql, params, peer_columns):
+    """Remove only an extra column that SQL explicitly projects as a bound input."""
+    columns,rows = result
+    peer_names = set(map(str.casefold,peer_columns))
+    constants = {match.group(2).lower():params.get(match.group(1))
+        for match in re.finditer(r'(?<![\w]):([a-z_]\w*)\s+AS\s+([a-z_]\w*)(?=\s*(?:,|FROM\b))',sql,re.I)
+        if match.group(1) in params and match.group(1).lower()==match.group(2).lower()}
+    drop = {i for i,column in enumerate(columns) if column.lower() not in peer_names and column.lower() in constants
+            and all(row[i]==constants[column.lower()] for row in rows)}
+    return [tuple(value for i,value in enumerate(row) if i not in drop) for row in rows]
+
+
+def paired_query_evidence(first, first_sql, first_params, second, second_sql, second_params):
+    return (query_evidence_rows(first,first_sql,first_params,second[0]),
+            query_evidence_rows(second,second_sql,second_params,first[0]))
+
+
 def year_variants(questions):
     """The same question shapes with other parameter values: 2029 and 2028 swapped in the question and in its
     reference SQL, and the reference answer recomputed. Questions that name no year are left out."""
@@ -51,8 +69,8 @@ def year_variants(questions):
 
 
 def run(stage, tiers, *, bottle_new=False, bottles_path=None, only=None, s1_ledger=None, variants=False, bottle_statuses=('promoted',),
-        promote_by_eval=True, readers=None):
-    questions = json.loads(EVAL.read_text())['questions']
+        promote_by_eval=True, readers=None, questions=None, candidate_review_keys=None, full_answer_required=False):
+    questions = json.loads(EVAL.read_text())['questions'] if questions is None else questions
     if only: questions = [q for q in questions if q['id'] in only]
     if variants: questions = year_variants(questions)
     run_id = f"{stage}-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}"
@@ -61,8 +79,16 @@ def run(stage, tiers, *, bottle_new=False, bottles_path=None, only=None, s1_ledg
     results = []
     for q in questions:
         outcome = router.answer(q['question'], tiers=tiers, bottles=bottles, bottle_new=bottle_new, s1_ledger=s1_ledger, bottle_statuses=bottle_statuses,
+                                **({'candidate_review_keys':candidate_review_keys} if candidate_review_keys is not None else {}),
                                 **({'readers': readers} if readers else {}))
-        ok = outcome['status'] in ('answered', 'partial') and correct(q['reference_rows'], outcome.get('rows'))
+        accepted = ('answered',) if full_answer_required else ('answered','partial')
+        ok = outcome['status'] in accepted and correct(q['reference_rows'], outcome.get('rows'))
+        if 'reference_columns' in q:
+            # A row bag can otherwise accept two swapped findings such as a
+            # numerator and a denominator when their values are both present.
+            ok = (outcome['status'] in accepted and list(outcome.get('columns') or []) == q['reference_columns']
+                  and sorted(map(tuple, outcome.get('rows') or []), key=repr)
+                  == sorted(map(tuple, q['reference_rows']), key=repr))
         if promote_by_eval and isinstance(outcome.get('bottled'), int):
             # Deterministic validation cannot tell a plausible wrong recipe from a right one, so a new bottle
             # is promoted only when its answer matched the eval reference; otherwise it is rejected with the reason.
@@ -74,7 +100,7 @@ def run(stage, tiers, *, bottle_new=False, bottles_path=None, only=None, s1_ledg
                         'seconds': outcome['seconds'], 'escalations': outcome['escalations'], 'bottled': outcome.get('bottled'),
                         'bottle_id': (outcome.get('recipe') or {}).get('bottle_id') if outcome['final_tier'] == 'bottles' else None,
                         'frontier_calls': sum(s.get('tier') == 'llm' and 'model' in s for s in outcome['steps']),
-                        'reads': {s['reader']: {'calls': s['calls'], 'decided': s['decided'], 'usd': round(s['usd'], 5)}
+                        'reads': {s['reader']: {'calls': s.get('calls', 0), 'decided': s.get('decided', 0), 'usd': round(s.get('usd', 0.0), 5)}
                                   for s in outcome['steps'] if s.get('tier') == 'read'},
                         'validation_failed': [c['name'] for c in (outcome.get('validation') or {}).get('checks', []) if not c['ok']]})
         print(f"{q['id']} {q['shape']:14} {str(outcome['final_tier']):8} {outcome['status']:10} {'correct' if ok else 'WRONG':7} "

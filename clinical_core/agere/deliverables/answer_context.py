@@ -26,6 +26,19 @@ PROGRAMS = {
     'evidence_review': {'label': 'Review unresolved evidence', 'requirements': ['Reconcile unresolved source support against the saved evidence and original question', 'Retain missing evidence, conflicting accounts and machine uncertainty explicitly', 'Record review findings without establishing clinical eligibility or authorizing care']},
     'pharmd': {'label': 'PharmD program review', 'requirements': ['Reconcile current therapy, doses and documented exceptions', 'Confirm clinical suitability and prescribing oversight', 'Confirm patient preference, consent, service availability and coverage']},
     'rpm': {'label': 'Remote monitoring review', 'requirements': ['Confirm monitoring need and appropriate care-team response', 'Confirm patient preference, consent and ability to use equipment', 'Confirm service availability, coverage and responsible team']},
+    'home_a1c': {'label': 'Home A1c and PCP review', 'requirements': [
+        'Confirm the dated A1c and check for intervening results, an existing order and the responsible clinician.',
+        'Confirm patient preference, consent, access needs and the care team’s approved route for repeat testing.',
+        'Route the returned result and reconciled medication evidence to the PCP for a signed disposition.',
+    ]},
+    'hf_lab': {'label': 'Heart failure lab review', 'requirements': [
+        'Check existing results and pending orders before requesting repeat testing.',
+        'Confirm the responsible clinician and a signed lab plan.',
+    ]},
+    'hf_device': {'label': 'Heart failure device evidence review', 'requirements': [
+        'Confirm functional class, hospitalization or natriuretic-peptide evidence and the proposed device or monitoring system.',
+        'Refer unresolved evidence to the responsible cardiology team for review.',
+    ]},
     'custom': {'label': 'Custom follow-up review', 'requirements': ['Define the intended action and evidence needed', 'Confirm suitability, patient preferences and responsible team']},
 }
 STATES = ('needs_review', 'in_review', 'blocked', 'review_complete', 'cancelled')

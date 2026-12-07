@@ -1,0 +1,373 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sepsis Readmission Command Center</title>
+<style>
+:root{color-scheme:light;--ink:#142929;--muted:#466160;--accent:#05695f;--accent-light:#d8f2eb;--line:#d9e6e3;--paper:#fff;--back:#f3f7f6;--night:#113c38;--warning:#77450e}
+*{box-sizing:border-box}body{margin:0;background:var(--back);color:var(--ink);font:15px/1.55 system-ui,-apple-system,sans-serif}
+main{max-width:1250px;margin:auto;padding:30px 26px 55px}.mast{background:var(--night);color:#fff;padding:31px 34px;border-radius:19px;display:flex;justify-content:space-between;align-items:start;gap:22px}
+h1,h2,h3,p{margin:0}h1{font-size:clamp(25px,4vw,41px);line-height:1.1;letter-spacing:-.045em}h2{font-size:21px;letter-spacing:-.025em}h3{font-size:16px}p+p{margin-top:10px}
+.mast p{color:#d5ebe7;margin-top:9px}.stamp{font-size:13px;border:1px solid #75a6a0;padding:7px 12px;border-radius:8px;white-space:nowrap}.section{margin-top:21px}
+.filters{display:grid;grid-template-columns:repeat(3,1fr) auto;align-items:end;gap:12px}.filters label,.draft label{display:grid;gap:4px;font-weight:650;font-size:13px}.filters select,.draft select,button{border:1px solid #8eaaa5;border-radius:8px;background:#fff;color:var(--ink);font:inherit;padding:9px 10px;min-height:42px;max-width:100%}
+button{font-weight:650;cursor:pointer}button.primary{background:var(--accent);color:#fff;border-color:var(--accent)}button:focus-visible,summary:focus-visible,select:focus-visible,a:focus-visible{outline:3px solid #c57727;outline-offset:3px}
+.kpis{display:grid;grid-template-columns:repeat(4,1fr);gap:13px}.card,.panel{background:var(--paper);border:1px solid var(--line);border-radius:14px;padding:17px 19px}.kpi-value{font-size:31px;font-weight:740;line-height:1.15;letter-spacing:-.045em;color:var(--night);margin:4px 0}
+.kpi-label{font-weight:650}.meta{color:var(--muted);font-size:13px}.row{display:grid;grid-template-columns:1.25fr 1fr;gap:14px}.panel h2+p{margin-top:5px}
+.bar-row{display:grid;gap:4px;margin-top:13px}.bar-label{display:flex;justify-content:space-between;gap:15px;font-size:14px}.bar-track{height:9px;border-radius:4px;background:#e5eeec;overflow:hidden}.bar-fill{height:100%;background:var(--accent);min-width:0}
+.gaps{display:grid;grid-template-columns:1fr auto;gap:5px 12px;margin:10px 0 0}.gaps dt,.gaps dd{margin:0}.gaps dd{font-weight:650}
+.table-scroll{overflow:auto}.review-table{border-collapse:collapse;width:100%;margin-top:8px}.review-table th,.review-table td{padding:9px 8px;border-bottom:1px solid var(--line);text-align:left;vertical-align:top;white-space:nowrap}
+.worklist-controls{display:flex;flex-wrap:wrap;align-items:center;gap:8px 16px;margin-top:12px}.worklist-controls label{font-weight:650}.worklist-controls select{max-width:100%;font:inherit;padding:7px;border:1px solid #8eaaa5;border-radius:8px;background:#fff;color:var(--ink)}
+.review-table th{font-size:12px;color:var(--muted)}.review-table td:first-child{font-weight:650}.review-table td button{min-height:auto;padding:4px 8px}
+.case{margin-top:12px;background:#f0faf7;border-radius:10px;border:1px solid var(--line);padding:14px}.case summary{font-weight:700;cursor:pointer}.case h3{margin-top:13px}.case blockquote{margin:7px 0;padding:7px 11px;border-left:3px solid var(--accent);background:white;overflow-wrap:anywhere}.case .meta{overflow-wrap:anywhere}.case ul,.draft ul,.actions ol{padding-left:22px;margin:8px 0}.draft{display:grid;gap:8px}.draft form{display:grid;gap:8px}.draft pre{white-space:pre-wrap;color:var(--ink);background:#eaf7f2;border-radius:9px;padding:12px;line-height:1.5}.draft .buttons{display:flex;gap:8px;flex-wrap:wrap}
+details.method summary{cursor:pointer;font-weight:700}.method p,.method ul{margin-top:8px}.method ul{padding-left:20px}a{color:var(--accent)}.notice{color:var(--warning);margin-top:9px;font-size:13px}.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0,0,0,0)}
+@media(max-width:840px){.row{grid-template-columns:1fr}.kpis{grid-template-columns:repeat(2,1fr)}.filters{grid-template-columns:repeat(2,1fr)}main{padding:16px 14px 36px}}
+@media(max-width:460px){.mast{padding:21px;flex-direction:column}.kpis{gap:7px}.card,.panel{padding:12px}.stamp{white-space:normal}.filters select{min-width:0;width:100%}}
+@media print{main{padding:0}.mast{background:white;color:#111;padding:0}.mast p{color:#333}.filters,.draft button,.review-table button{display:none}.row{display:block}.panel,.card{break-inside:avoid}}
+</style>
+</head>
+<body>
+<main>
+<header class="mast"><div><h1>Sepsis Readmission Command Center</h1><p id="period"></p></div><div class="stamp">Synthetic records · local review</div></header>
+<section class="panel section" aria-labelledby="brief-title"><h2 id="brief-title">Executive brief</h2><p id="executive"></p><p id="executive-evidence" class="meta"></p></section>
+<div class="filters section" aria-label="Filter received records">
+<label for="facility">Index facility<select id="facility"></select></label>
+<label for="focus">Index sepsis focus<select id="focus"></select></label>
+<label for="age">Age at discharge<select id="age"></select></label>
+<button id="reset" type="button">Clear filters</button>
+</div>
+<section class="kpis section" id="kpis" aria-label="Readmission measures" aria-live="polite"></section>
+<div class="row section">
+<section class="panel"><h2>Returns by index sepsis focus</h2><p class="meta">Index discharges followed by a recorded inpatient return.</p><div id="breakdown"></div></section>
+<section class="panel"><h2>Evidence available for return review</h2><p class="meta">What the received record supports in the selected cases.</p><dl class="gaps" id="gaps"></dl></section>
+</div>
+<section class="panel section">
+<h2>Readmission worklist</h2>
+<p class="meta">Select a case to see source excerpts and what to review. Readmission measures reflect the selected cohort.</p>
+<div class="worklist-controls">
+  <label for="evidence-filter">Transition evidence</label>
+  <select id="evidence-filter">
+    <option value="">All return cases</option>
+    <option value="source_gap">Missing or unverified source evidence</option>
+    <option value="interpretation">Conflicting or unresolved passages</option>
+    <option value="documented">Current attribution documented</option>
+    <option value="ruled_out_in_note">Signed assessment rejects a contribution</option>
+  </select>
+  <span class="meta" id="worklist-count" aria-live="polite"></span>
+</div>
+<div class="table-scroll" id="worklist"></div><div id="case-detail"></div>
+</section>
+<section class="panel section" id="episode-reconciliation" hidden aria-labelledby="reconciliation-title">
+<h2 id="reconciliation-title">Episode reconciliation</h2>
+<p class="meta" id="reconciliation-summary" aria-live="polite"></p>
+<p class="meta">The readmission count uses ADT stays. Claims provide corroborating evidence where the episode link can be established.</p>
+<p class="meta">Billing NPI agreement identifies the billing organization. Service-facility links need a source reference or reviewed mapping.</p>
+<p class="notice" id="mapping-notice" hidden></p>
+<details class="method"><summary>Compare ADT stays and claim records</summary>
+<div class="table-scroll" id="reconciliation-list"></div><div id="reconciliation-detail"></div>
+</details>
+</section>
+<div class="row section">
+<section class="panel actions">
+<h2>Discharge work to prioritize</h2>
+<ol>
+<li><strong>Close the follow-up loop.</strong> Confirm who owns the visit, whether it was booked and whether it happened.</li>
+<li><strong>Review medicines at handoff.</strong> Bring a reconciled list and unresolved access problems to the pharmacist or prescriber.</li>
+<li><strong>Ask about practical barriers.</strong> Check transportation, medication access and caregiver support directly where the chart is silent.</li>
+<li><strong>Make escalation instructions explicit.</strong> Have a clinician confirm who responds to worsening symptoms and how the patient can reach emergency care.</li>
+</ol>
+<p class="meta">Program actions come from the cited guidance. The observed returns do not establish that any was preventable.</p>
+</section>
+<section class="panel draft">
+<h2>Preview a discharge support draft</h2>
+<p class="meta">Simulate the clinician’s discharge workflow. Uses the selected index discharge only. Creates a local draft for review.</p>
+<form id="draft-form">
+<label for="index-choice">Index discharge<select required id="index-choice"></select></label>
+<label for="owner">Proposed review owner<select id="owner"><option>Transition nurse</option><option>Care manager</option><option>Discharging clinician</option></select></label>
+<div class="buttons"><button class="primary" type="submit">Generate draft</button><button id="download" type="button" hidden>Download draft</button></div>
+</form>
+<pre id="draft" aria-live="polite" hidden></pre>
+</section>
+</div>
+<details class="panel section method"><summary>Measure definition and clinical references</summary>
+<p id="method"></p><p id="excluded"></p>
+<p>Evidence review includes received clinical notes, exchange summaries and readable scans in the case window, plus care-management records and social screens. Exact visit linkage is preferred. A return ED note requires a single compatible ED record for the same patient and facility with the recorded admission reason.</p>
+<p>Recorded admission diagnoses describe what the patient returned with. Cause, preventability and missing records require review.</p>
+<ul id="sources"></ul>
+</details>
+</main>
+<script id="report" type="application/json">__REPORT_JSON__</script>
+<script>
+"use strict";
+const D=JSON.parse(document.getElementById("report").textContent), E=id=>document.getElementById(id);
+const node=(tag,text,cls)=>{const el=document.createElement(tag);if(text!==undefined)el.textContent=text;if(cls)el.className=cls;return el};
+const scope=[["facility",c=>c.facility],["focus",c=>c.sepsis_type.focus],["age",c=>c.age_band]];
+const allOptions=(el,values,first)=>{el.replaceChildren();const blank=node("option",first);blank.value="";el.append(blank);for(const [key,label] of values){const option=node("option",label);option.value=key;el.append(option)}};
+for(const [id,get] of scope){const values=[...new Set(D.cases.map(get))].sort();allOptions(E(id),values.map(v=>[v,v]),"All");E(id).addEventListener("change",render)}
+E("period").textContent=(D.facility_name||"Received network")+" · "+D.period.join(" through ")+" · snapshot "+D.as_of;
+const total=D.summary, rate=total.index_discharges?(100*total.index_discharges_with_return/total.index_discharges).toFixed(1)+"%":"unavailable";
+E("executive").textContent=total.distinct_returns+" observed first inpatient returns after "+total.index_discharges+
+  " eligible discharges. The 30-day return rate was "+rate+". "+total.sepsis_linked_returns+" return stays carried a sepsis code or label.";
+E("executive-evidence").textContent=total.admission_rationale_documented+" return cases had a linked admission explanation. "+
+  total.prior_stay_attribution_documented+" had a documented clinician attribution to the prior stay or transition. "+
+  (total.prior_stay_attribution_conflicting?total.prior_stay_attribution_conflicting+
+    " had conflicting signed assessments. ":"")+
+  total.care_management_available+" had a received care-management entry and "+total.social_screen_available+" had a recorded social screen. "+
+  (total.unresolved_review_cases?total.unresolved_review_cases+" cases have passages awaiting review. ":"")+
+  (total.return_cases_with_overlapping_index_stay?total.return_cases_with_overlapping_index_stay+
+    " return cases had an index stay that overlapped another received inpatient stay. ":"")+
+  (total.return_cases_with_overlapping_return_stay?total.return_cases_with_overlapping_return_stay+
+    " had a first return that overlapped another received inpatient stay. ":"")+
+  "Missing documentation leaves the underlying needs and cause open.";
+if(D.return_lab_review){
+  const lab=D.return_lab_review;
+  E("executive-evidence").textContent+=" Among the return stays, "+lab.returns_with_result+" had a linked "+lab.concept+
+    " result and "+lab.returns_without_result+" had no qualifying received result. Laboratory results provide clinical context.";
+}
+E("method").textContent=D.method;
+E("excluded").textContent=Object.entries(D.excluded).map(([k,n])=>n+" excluded ("+k+")").concat([D.conflicting_stay_groups_in_period+" conflicting admission groups in period"]).join(" · ");
+for(const source of D.source_links){const li=node("li"),a=node("a",source.title);a.href=source.url;a.target="_blank";a.rel="noopener noreferrer";li.append(a);E("sources").append(li)}
+E("reset").addEventListener("click",()=>{for(const [id] of scope)E(id).value="";E("evidence-filter").value="";render()});
+E("evidence-filter").addEventListener("change",()=>renderWorklist(selected().filter(c=>c.readmission)));
+function selected(){return D.cases.filter(c=>scope.every(([id,get])=>!E(id).value||E(id).value===get(c)))}
+function label(value){return typeof value==="string"&&value ? value.replaceAll("_"," ") : "Unrecorded"}
+function kpi(title,value,detail){const card=node("div",undefined,"card");card.append(node("p",title,"kpi-label"),node("p",value,"kpi-value"),node("p",detail,"meta"));return card}
+function showQuotes(container,title,items,empty){
+  container.append(node("h3",title));
+  if(!items.length){container.append(node("p",empty,"meta"));return}
+  for(const item of items){container.append(node("blockquote",item.quote||item.text||label(item.need||item.status)),
+    node("p",[item.event_date,item.record_id,item.phase||item.stream||item.document_type].filter(Boolean).join(" · "),"meta"))}
+}
+const attributionLabels={
+  documented:"Current clinician attribution documented",
+  conflicting:"Current signed assessments disagree",
+  ruled_out_in_note:"Signed assessment rejects a transition contribution",
+  historical_only:"Historical attribution only",
+  needs_review:"Transition evidence needs review",
+  unknown:"No current attribution established"
+};
+function attributionStatus(chart){
+  return chart.transition_attribution_status||(chart.explicit_link_to_prior_stay?.length?"documented":"unknown");
+}
+function showEpisodeEvidence(container,episode,review){
+  const claims=review.claims;
+  const ehrRefs=review.ehr.records.map(r=>r.record_id||r.encounter_id);
+  container.append(node("p","EHR · "+review.ehr.status+(ehrRefs.length?" · "+ehrRefs.join(", "):""),"meta"));
+  container.append(node("p","Inpatient claims · "+claims.status,"meta"));
+  if(!claims.records.length)return;
+  for(const claim of claims.records){
+    const table=node("table",undefined,"review-table"),head=node("thead"),headers=node("tr"),body=node("tbody");
+    table.append(node("caption","Comparison with "+claim.claim_id+(claim.payer_id?" · "+claim.payer_id:"")));
+    for(const label of ["Field","ADT stay","Inpatient claim","Comparison"]){
+      const th=node("th",label);th.scope="col";headers.append(th);
+    }
+    head.append(headers);
+    for(const [field,adt,value,comparison] of [
+      ["Source record",episode.record_id||episode.visit_number,claim.record_id||claim.claim_id,label(claim.claim_source)],
+      ["Service facility ID",episode.organization_id,claim.service_organization_id,claim.facility_identity],
+      ["Billing NPI",claim.adt_facility_npi,claim.billing_npi,claim.billing_identity],
+      ["Admission",episode.admit,claim.admitted,claim.date_evidence?.admission],
+      ["Discharge",episode.discharge_known?episode.discharge:null,claim.discharged,claim.date_evidence?.discharge]
+    ]){
+      const row=node("tr"),name=node("th",field);name.scope="row";row.append(name);
+      for(const cell of [adt,value,comparison])row.append(node("td",cell||"Unavailable"));
+      body.append(row);
+    }
+    table.append(head,body);
+    const scroll=node("div",undefined,"table-scroll");scroll.append(table);container.append(scroll);
+    if(claim.facility_mapping_evidence)container.append(node("p","Approved facility mapping evidence · "+claim.facility_mapping_evidence,"meta"));
+    for(const link of claim.source_references||[])container.append(node("p","Source reference "+link.record_id+" links to "+link.linked_record_id,"meta"));
+  }
+}
+function showReconciliation(list){
+  if(!D.source_reconciliation)return;
+  E("episode-reconciliation").hidden=false;
+  const notice=E("mapping-notice"),problem=D.source_reconciliation.mapping_problem;
+  notice.textContent=problem||"";notice.hidden=!problem;
+  const episodes=new Map();
+  for(const c of list){
+    for(const [phase,review] of Object.entries(c.corroboration||{})){
+      const episode=phase==="index"?c.index:c.readmission, id=episode.visit_number;
+      if(!episodes.has(id))episodes.set(id,{episode,review,roles:new Set()});
+      episodes.get(id).roles.add(phase==="index"?"Index":"Return");
+    }
+  }
+  const rows=[...episodes.values()];
+  const confirmed=rows.filter(x=>x.review.claims.confirmed).length;
+  const pending=rows.filter(x=>x.review.claims.records.length&&!x.review.claims.confirmed).length;
+  const billing=rows.filter(x=>x.review.claims.records.some(r=>r.billing_identity==="agrees with unique ADT hospital NPI")).length;
+  const unavailable=rows.length-confirmed-pending;
+  E("reconciliation-summary").textContent=rows.length+" reviewed ADT stays · "+confirmed+
+    " confirmed claim links · "+pending+" awaiting review · "+billing+" with billing NPI agreement · "+
+    unavailable+" without a claim candidate";
+  const target=E("reconciliation-detail");target.replaceChildren();
+  const table=node("table",undefined,"review-table"),head=node("thead"),hr=node("tr"),body=node("tbody");
+  for(const column of ["ADT visit","Role","Facility","Admission","Claim evidence","Compare"]){
+    const th=node("th",column);th.scope="col";hr.append(th);
+  }
+  head.append(hr);
+  for(const {episode,review,roles} of rows){
+    const tr=node("tr");
+    for(const value of [episode.visit_number,[...roles].join(" / "),episode.organization_id,episode.admit,review.claims.status])
+      tr.append(node("td",value));
+    const cell=node("td"),button=node("button","Compare records");button.type="button";
+    button.setAttribute("aria-label","Compare records for "+episode.visit_number);
+    button.addEventListener("click",()=>{
+      const detail=node("section",undefined,"case"),title=node("h3",episode.visit_number);
+      title.tabIndex=-1;detail.append(title);showEpisodeEvidence(detail,episode,review);
+      target.replaceChildren(detail);title.focus();
+    });
+    cell.append(button);tr.append(cell);body.append(tr);
+  }
+  table.append(head,body);E("reconciliation-list").replaceChildren(rows.length?table:node("p","No ADT stays match these filters.","meta"));
+}
+function showCase(c){
+  const detail=node("details",undefined,"case");detail.open=true;
+  detail.append(node("summary",c.patient_id+" · "+c.days_to_return+" days from discharge to return"),
+    node("p","Age "+c.age_band+" · "+label(c.coverage)+" · "+c.sepsis_type.severity+" · discharged to "+label(c.index.discharge_disposition)+
+         " · "+c.prior_90d_adt_admissions+" earlier received inpatient admissions in the prior 90 days","meta"),
+    node("p","Index "+c.index.admit+" to "+c.index.discharge+" · return admitted "+c.readmission.admit+" · "+label(c.readmission.admit_reason)),
+    node("p","Index ADT record "+c.index.record_id+" · return ADT record "+c.readmission.record_id,"meta"));
+  const chart=c.chart;
+  const overlaps=[["Index",c.overlapping_index_stays||[]],["Return",c.overlapping_return_stays||[]]];
+  if(overlaps.some(([,rows])=>rows.length)){
+    detail.append(node("h3","Overlapping inpatient dates"),node("p","Review these overlapping records before interpreting the transition.", "notice"));
+    for(const [phase,rows] of overlaps)for(const stay of rows)detail.append(node("p",
+      [phase,stay.organization_id,stay.admit+" to "+stay.discharge,stay.visit_number,stay.record_id].join(" · "), "meta"));
+  }
+  showQuotes(detail,"Recorded reason for the return admission",chart.admission_rationale,"No linked clinical admission rationale was identified. See the recorded ADT admission label above.");
+  if(c.return_labs){
+    const lab=c.return_labs;
+    detail.append(node("h3","Return-stay "+lab.concept+" results"));
+    for(const r of lab.results)detail.append(node("p",[r.event_date,(r.value_censor||"")+r.value+" "+(r.unit||"(unit unavailable)"),r.record_id].join(" · ")));
+    if(!lab.results.length)detail.append(node("p","No linked final or corrected result received.","meta"));
+    if(!lab.discharge_date_known)detail.append(node("p","Review covers the admission day because the discharge date is unavailable.","meta"));
+    if(lab.unattached.encounter_link_unverified)detail.append(node("p",lab.unattached.encounter_link_unverified+" result records in the same date window lacked a matching encounter link.","meta"));
+    if(lab.unattached.facility_conflict)detail.append(node("p",lab.unattached.facility_conflict+" linked result records disagreed with the return facility.","meta"));
+  }
+  detail.append(node("p",attributionLabels[attributionStatus(chart)],"notice"));
+  if(chart.transition_evidence_coverage){
+    const coverage=chart.transition_evidence_coverage;
+    detail.append(node("h3","Transition evidence coverage"),node("p",coverage.label),
+      node("p","Review window "+coverage.window.join(" through ")+" · "+coverage.linked_record_ids.length+
+        " linked records · "+coverage.readable_linked_records+" readable · "+
+        coverage.eligible_signed_records+" eligible signed clinician notes","meta"));
+    if(coverage.records_with_signature_metadata>0&&coverage.eligible_signed_records===0)
+      detail.append(node("p","The received records include signature metadata. Clinician authorship and signature remain unverified for this return.","meta"));
+    if(coverage.next_action)detail.append(node("p",coverage.next_action,"notice"));
+  }
+  showQuotes(detail,"Current transition attribution",chart.explicit_link_to_prior_stay,"No supporting signed excerpt was identified.");
+  if(chart.contrary_transition_evidence?.length)
+    showQuotes(detail,"Current assessment against a transition contribution",chart.contrary_transition_evidence,"");
+  if(chart.historical_transition_evidence?.length)
+    showQuotes(detail,"Historical attribution",chart.historical_transition_evidence,"");
+  showQuotes(detail,"Index discharge follow-up and infection evidence",[...chart.index_followup_instructions,...chart.index_isolates],"No qualifying linked excerpt identified.");
+  showQuotes(detail,"Kept appointment entries in the first 7 days",
+    chart.kept_appointment_records_within_7_days.map(a=>({...a,quote:label(a.purpose)+" · "+label(a.final_status),
+      event_date:a.scheduled_date,record_id:a.appointment_id})), "No matching kept appointment entry was received.");
+  showQuotes(detail,"Care management",chart.care_management,"No received care-management entry in this case window.");
+  showQuotes(detail,"Social needs and potential barriers",
+      [...chart.social_screens.map(s=>({...s,quote:label(s.need)+" · "+(s.positive===1?"positive screen":s.positive===0?"negative screen":"status unclear")})),...chart.barrier_passages],
+      "No social screen or barrier passage identified in the reviewed records. Needs remain unknown.");
+  if(chart.unresolved_passages?.length)showQuotes(detail,"Passages awaiting interpretation",chart.unresolved_passages,"");
+  if(c.corroboration){
+    detail.append(node("h3","Independent encounter and claims evidence"));
+    for(const [phase,review] of Object.entries(c.corroboration)){
+      detail.append(node("h4",phase==="index"?"Index stay":"Return stay"));
+      showEpisodeEvidence(detail,phase==="index"?c.index:c.readmission,review);
+    }
+  }
+  const inventory=node("details");inventory.append(node("summary","Received document inventory"));
+  const list=node("ul");for(const d of [...chart.documents,...chart.unreadable_scans]){
+    const signature=d.received_signed_time||d.signed_date;
+    list.append(node("li",[d.event_date,d.document_type,d.record_id,d.phase||d.unreadable_reason,
+      "readable" in d?(d.readable?"readable":"text unavailable"):"unreadable",
+      signature?"Signature metadata "+signature:null,d.attribution_eligible?"Verified clinician role "+d.author_credential:null].filter(Boolean).join(" · ")));
+  }
+  if(!list.childElementCount)list.append(node("li","No documents catalogued in the case window."));inventory.append(list);detail.append(inventory);
+  E("case-detail").replaceChildren(detail);
+}
+function renderWorklist(returns){
+  const filter=E("evidence-filter").value;
+  const rows=returns.filter(c=>{
+    if(!filter)return true;
+    const status=attributionStatus(c.chart);
+    if(filter==="source_gap"){
+      const coverage=c.chart.transition_evidence_coverage;
+      return coverage&&coverage.state!=="signed_clinician_note_available";
+    }
+    if(filter==="interpretation")return status==="conflicting"||status==="needs_review";
+    return status===filter;
+  });
+  E("worklist-count").textContent=rows.length+" of "+returns.length+" return cases";
+  E("case-detail").replaceChildren();
+  const wrap=E("worklist");
+  if(!rows.length){
+    wrap.replaceChildren(node("p","No return cases match this worklist view.","meta"));
+    return;
+  }
+  const t=node("table",undefined,"review-table"),h=node("thead"),hr=node("tr"),b=node("tbody");
+  for(const col of ["Patient","Index discharge","Sepsis focus","Return","Days","Recorded admission label","Transition evidence","Coverage","Evidence"]){
+    const th=node("th",col);th.scope="col";hr.append(th);
+  }
+  h.append(hr);
+  for(const c of rows){
+    const tr=node("tr");
+    for(const v of [c.patient_id,c.index.discharge,c.sepsis_type.focus,c.readmission.admit,c.days_to_return,
+                    label(c.readmission.admit_reason),attributionLabels[attributionStatus(c.chart)],
+                    c.chart.transition_evidence_coverage?.label||"Coverage unavailable"]){
+      tr.append(node("td",v));
+    }
+    const td=node("td"),btn=node("button","Open case");
+    btn.setAttribute("aria-label","Review evidence for "+c.patient_id);btn.type="button";
+    btn.addEventListener("click",()=>showCase(c));
+    td.append(btn);tr.append(td);b.append(tr);
+  }
+  t.append(h,b);wrap.replaceChildren(t);
+}
+function render(){
+  const list=selected(), withReturn=list.filter(c=>c.readmission), events=new Set(withReturn.map(c=>c.readmission.visit_number));
+  const sepsis=new Set(withReturn.filter(c=>c.readmission.sepsis_index).map(c=>c.readmission.visit_number));
+  const pct=list.length?(100*withReturn.length/list.length).toFixed(1)+"%":"—";
+  E("kpis").replaceChildren(kpi("Index discharges",list.length,new Set(list.map(c=>c.patient_id)).size+" distinct patients"),
+    kpi("Observed inpatient returns",events.size,"First received inpatient return"),
+    kpi("30-day return rate",pct,withReturn.length+" of "+list.length+" index discharges"),
+    kpi("Sepsis-linked returns",sepsis.size,"Recorded sepsis code or admission label"));
+  E("breakdown").replaceChildren();const groups=new Map();
+  for(const c of list){const g=groups.get(c.sepsis_type.focus)||[0,0];g[1]++;g[0]+=Number(Boolean(c.readmission));groups.set(c.sepsis_type.focus,g)}
+  for(const [name,[n,total]] of groups){const row=node("div",undefined,"bar-row"),head=node("div",undefined,"bar-label");
+    head.append(node("span",name),node("span",n+" / "+total));const track=node("div",undefined,"bar-track"),fill=node("div",undefined,"bar-fill");
+    fill.style.width=100*n/total+"%";track.append(fill);row.append(head,track);E("breakdown").append(row)}
+  if(!groups.size)E("breakdown").append(node("p","No index discharges match these filters.","meta"));
+  const gh=[["Admission rationale",c=>c.chart.admission_rationale.length],
+   ["Current attribution documented",c=>attributionStatus(c.chart)==="documented"],
+   ["Conflicting signed assessments",c=>attributionStatus(c.chart)==="conflicting"],
+   ["Care-management record",c=>c.chart.care_management.length],
+   ["Social screen or barrier passage",c=>c.chart.social_screens.length||c.chart.barrier_passages.length]];
+  E("gaps").replaceChildren(...gh.flatMap(([name,get])=>[node("dt",name),node("dd",withReturn.filter(get).length+" / "+withReturn.length)]));
+  showReconciliation(list);
+  renderWorklist(withReturn);
+  allOptions(E("index-choice"),list.map(c=>[c.index.visit_number,c.patient_id+" · "+c.index.discharge+" · "+c.facility]),"Choose an index discharge");
+  E("draft").hidden=true;E("download").hidden=true;
+}
+E("draft-form").addEventListener("submit",evt=>{
+  evt.preventDefault();const c=D.cases.find(c=>c.index.visit_number===E("index-choice").value);if(!c)return;
+  const paragraphs=["DRAFT FOR CLINICIAN REVIEW — SYNTHETIC",
+    "Index discharge "+c.index.discharge+" | "+c.patient_id+" | "+c.facility,
+    "Recorded discharge destination "+label(c.index.discharge_disposition)+". Proposed owner "+E("owner").value+".",
+    "1. Confirm eligibility, patient consent, preferred language and reachable caregiver if authorized.",
+    "2. Review the discharge summary and the reconciled medicines against the signed plan. Route discrepancies to the pharmacist or prescriber.",
+    "3. Confirm follow-up ownership, appointment and transportation. Screen for support and access barriers that the chart has not resolved.",
+    "4. Personalize the approved recovery instructions and escalation contacts. Keep emergency access available.",
+    "5. Confirm the outreach schedule and acceptance by the receiving team before activation.",
+    "Approval pending. This draft does not create orders, send outreach, or record activities as completed."];
+  E("draft").textContent=paragraphs.join("\n\n");E("draft").hidden=false;E("download").hidden=false;
+});
+E("download").addEventListener("click",()=>{
+  const url=URL.createObjectURL(new Blob([E("draft").textContent],{type:"text/plain"})),a=node("a");
+  a.href=url;a.download="sepsis-discharge-support-draft.txt";a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
+});
+render();
+</script>
+</body>
+</html>

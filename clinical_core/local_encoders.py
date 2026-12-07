@@ -127,15 +127,21 @@ class LocalEncoder(_LazyPinnedRuntime):
         self.device = "cpu"
         self.limit = self._positions
         Path(cache).parent.mkdir(parents=True, exist_ok=True)
-        self.db = sqlite3.connect(cache)
+        self.lock = threading.RLock()
+        self.db = sqlite3.connect(cache, check_same_thread=False)
         self.db.execute("CREATE TABLE IF NOT EXISTS encoder_vectors (key TEXT PRIMARY KEY, dimensions INTEGER NOT NULL, vector BLOB NOT NULL)")
         self.db.commit()
         self.stats = {"cache_hits": 0, "texts_encoded": 0, "input_tokens": 0, "inference_seconds": 0.0}
 
     def close(self):
-        self.db.close()
+        with self.lock:
+            self.db.close()
 
     def windows(self, text, *, size=256, overlap=32):
+        with self.lock:
+            return self._windows(text, size=size, overlap=overlap)
+
+    def _windows(self, text, *, size, overlap):
         if not isinstance(text, str):
             raise ValueError("Expected source text")
         if not 0 <= overlap < size or size + self.tokenizer.num_special_tokens_to_add() > self.limit:
@@ -157,7 +163,7 @@ class LocalEncoder(_LazyPinnedRuntime):
         return result
 
     def encode(self, texts, *, batch_size=4):
-        with _model_use(self, 'retrieval_embedding'):
+        with self.lock, _model_use(self, 'retrieval_embedding'):
             return self._encode(texts, batch_size=batch_size)
 
     def _encode(self, texts, *, batch_size=4):
@@ -213,16 +219,18 @@ class LocalReranker(_LazyPinnedRuntime):
         self.identity = digest({"manifest": self.manifest, "runtime": "raw-logit-no-truncation/1"})
         self._runtime(path, encoder=False)
         self.limit = min(2048, self._positions - 2)
-        self.db = sqlite3.connect(cache)
+        self.lock = threading.RLock()
+        self.db = sqlite3.connect(cache, check_same_thread=False)
         self.db.execute("CREATE TABLE IF NOT EXISTS reranker_scores (key TEXT PRIMARY KEY, score REAL NOT NULL)")
         self.db.commit()
         self.stats = {"cache_hits": 0, "pairs_scored": 0, "input_tokens": 0, "inference_seconds": 0.0}
 
     def close(self):
-        self.db.close()
+        with self.lock:
+            self.db.close()
 
     def rank(self, query, evidence, *, top_k=8):
-        with _model_use(self, 'passage_reranking'):
+        with self.lock, _model_use(self, 'passage_reranking'):
             return self._rank(query, evidence, top_k=top_k)
 
     def _rank(self, query, evidence, *, top_k=8):

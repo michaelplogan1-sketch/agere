@@ -148,7 +148,7 @@ def fulfill(stack,question,result,*,original_question=None,generation=None):
             break
         seen.add(progress)
         if evaluation.active():break
-        if result.get('workflow') and result.get('program_results') and not source_review:
+        if result.get('workflow') and result.get('program_results') and not source_review and all(s.get('node_id') for s in result['workflow']):
             save_program_workflow(stack.path,key,result['workflow']);break
         if source_review and generation=='frontier':
             delivered={'steps':[{**step,'status':'blocked',
@@ -330,6 +330,14 @@ def materialize(path, key, *, allow_live=False, generation=None, send=None, sour
         for index, step in ordered:
             s = copy.deepcopy(step)
             s['index'] = index
+            # Compound requests have already executed their node-specific work.
+            # Never replay child actions when rendering a new parent-level report.
+            if s.get('node_id') and any(section.get('id') == s['node_id'] and
+                    (section.get('action_context') or {}).get('id') == s.get('context_id')
+                    for section in c['answer'].get('sections', [])):
+                s['materialized_in_child'] = True
+                steps.append(s)
+                continue
             if subscription_stopped:
                 s.update(status='blocked',reason='Claude subscription limit stopped this workflow; no later provider call was attempted.')
                 steps.append(s);continue
@@ -347,8 +355,9 @@ def materialize(path, key, *, allow_live=False, generation=None, send=None, sour
                 elif s.get('unresolved'):
                     s.update(status='needs_definition', reason='; '.join(s['unresolved']))
                 elif s['kind'] == 'deliverable':
-                    s['generation'] = generation
-                    if generation == 'frontier':
+                    step_generation = 'saved_report' if source_review else s.get('generation', generation)
+                    s['generation'] = step_generation
+                    if step_generation == 'frontier':
                         from ..clinical.request_plan import quote_text
                         brief = quote_text(s['quote']) if s.get('quote') else s['title']
                         if s.get('purpose') in ('inspection','proposal'):
@@ -359,7 +368,7 @@ def materialize(path, key, *, allow_live=False, generation=None, send=None, sour
                         reason = ('Frontier-generated view saved from this answer; structural evidence checks passed.' if d['status'] == 'delivered'
                                   else d.get('failure') or 'Generated view failed evidence/number checks. Open the studio to review the failure and costs.')
                     else:
-                        if generation == 'saved_report':
+                        if step_generation == 'saved_report':
                             from .saved_report import create
                         else:
                             from .mock_views import create
@@ -367,7 +376,7 @@ def materialize(path, key, *, allow_live=False, generation=None, send=None, sour
                         # Provider exceptions and their accounting never enter it.
                         try:
                             from ..clinical.request_plan import quote_text
-                            brief = quote_text(s['quote']) if generation == 'saved_report' and s.get('quote') else s['title']
+                            brief = quote_text(s['quote']) if step_generation == 'saved_report' and s.get('quote') else s['title']
                             d = create(path, {'context_id': key, 'template': s['template'], 'request': brief,
                                 **({'retained_inspection':True} if source_review else {})})
                         except Exception as exc:
@@ -377,7 +386,7 @@ def materialize(path, key, *, allow_live=False, generation=None, send=None, sour
                                 costs={'known_api_estimate_usd':0,'api_cost_known':True},new_paid_api_calls=0)
                             steps.append(s);continue
                         reason = ('Source-evidence inspection report saved with suspended readings and unresolved items explicit; no clinical acceptance or new model call.' if source_review else
-                                  'Reusable report saved from the exact answer, including analytical status and uncertainty; no model call for rendering.' if generation=='saved_report' else
+                                  'Reusable report saved from the exact answer, including analytical status and uncertainty; no model call for rendering.' if step_generation=='saved_report' else
                                   'Partial evidence view saved with unresolved requirements; patient work remains blocked.' if incomplete else
                                   'Local template saved from this exact answer; no frontier generation.')
                     if d.get('provider_failure'):
@@ -397,10 +406,17 @@ def materialize(path, key, *, allow_live=False, generation=None, send=None, sour
                                      reason='No confirmed patients meet the computed work criterion; unknowns remain unresolved.')
                             steps.append(s)
                             continue
+                        start_hf = (s.get('start_hf_review') is True and
+                                    (c.get('planner_receipt') or {}).get('route') == 'registered_hf_care_review')
                         A.create_work(path, {'context_id': key, 'program': s['program'], 'patient_ids': ids,
-                                             'owner': 'Synthetic care team', 'note': s['title'] + ' · simulation only; eligibility not established'})
+                                             'owner': s['owner'] if start_hf else 'Synthetic care team',
+                                             'note': s['title'] + ' · simulation only; eligibility not established'})
                         s.update(status='ready', patients=len(ids),
                                  reason='Review queue prepared. Open a task to run its simulated agent journey.')
+                        if start_hf:
+                            from .synthetic_actions import start_hf_agents
+                            s.update(start_hf_agents(path, c, program=s['program'], patient_ids=ids))
+                            s['reason'] = 'Simulations started. Open the work board to review exceptions and continue consent.'
                 elif s['kind'] == 'monitor':
                     if s['mode'] == 'work':
                         measured = work_measurement(path, c)
@@ -438,12 +454,13 @@ def materialize(path, key, *, allow_live=False, generation=None, send=None, sour
                 for step in steps:
                     if step.get('kind')=='deliverable' and step.get('status')=='ready':
                         step.update(status='blocked',reason=currency_failure)
+        chargeable = [s for s in steps if not s.get('materialized_in_child')]
         record = {'initialized': True, 'synthetic': True, 'context_id': key, 'steps': steps,
                   'external_dispatch_performed': False,
-                  'new_paid_api_calls': sum(s.get('new_paid_api_calls', 0) for s in steps),
+                  'new_paid_api_calls': sum(s.get('new_paid_api_calls', 0) for s in chargeable),
                   'known_api_estimate_usd': sum((s.get('costs') or {}).get('known_api_estimate_usd',
-                                                (s.get('costs') or {}).get('total_usd') or 0) for s in steps),
-                  'api_cost_known': all((s.get('costs') or {}).get('api_cost_known', True) for s in steps)}
+                                                (s.get('costs') or {}).get('total_usd') or 0) for s in chargeable),
+                  'api_cost_known': all((s.get('costs') or {}).get('api_cost_known', True) for s in chargeable)}
         current_cost = record['known_api_estimate_usd']
         current_calls = record['new_paid_api_calls']
         current_cost_known = record['api_cost_known']

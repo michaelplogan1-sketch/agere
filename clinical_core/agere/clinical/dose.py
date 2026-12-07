@@ -373,3 +373,24 @@ def current_dose_sql(as_of, lookback_days, *, note_changes=False):
     return ('(SELECT d.*,'+status('daily_mg','statement_state')+' AS reference_max_status,'+
             status('documented_daily_mg','documented_statement_state')+' AS documented_reference_max_status,'+
             "'Published reference upper bound; individual tolerance and conditional targets remain separate' AS reference_max_basis FROM "+source+' d)')
+
+
+def dispense_amount(drug, label_dose, label_frequency, quantity_dispensed, quantity_unit, days_supply):
+    """Return daily mg and its basis using only the linked dispensing source."""
+    if label_dose or label_frequency:
+        if re.search(r'\b(?:if|hold|unless|as needed|prn|taper|then|or)\b', str(label_dose)+' '+str(label_frequency),re.I):
+            return None,'variable dispense label'
+        mg=dose_mg(label_dose)
+        freq=per_day(label_frequency)
+        return (mg*freq if mg and freq else None,'dispense label')
+    name=drug or ''
+    unit=str(quantity_unit or '').casefold().rstrip('s')
+    if (unit and unit not in ('tablet','capsule','each','ea')) or not re.search(r'\b(?:tablet|capsule)s?\b',name,re.I):
+        return None,'unresolved quantity unit'
+    # Multi-ingredient strengths cannot be reduced to the first displayed ingredient.
+    if len(re.findall(r'\bmg\b',name,re.I))!=1 or re.search(r'\d[\d.]*\s*/\s*\d',name):
+        return None,'unresolved strength'
+    strength=dose_mg(name)
+    quantity=_positive(quantity_dispensed)
+    days=_positive(days_supply)
+    return (strength*quantity/days if strength and quantity and days else None,'strength times quantity / days supply')

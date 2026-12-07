@@ -67,7 +67,8 @@ def standard(parser, path, feed=None):
         return 'HL7 v2'
     if parser == 'fhir':
         m = re.search(rb'"resourceType"\s*:\s*"([A-Za-z]+)"', head)
-        return f"FHIR {m.group(1).decode()} (bulk ndjson)" if m else 'FHIR bulk ndjson'
+        encoding = 'JSON' if Path(path).suffix.lower() == '.json' else 'bulk ndjson'
+        return f"FHIR {m.group(1).decode()} ({encoding})" if m else f'FHIR {encoding}'
     if parser == 'ccda':
         m = re.search(rb'<title[^>]*>([^<]{1,60})<', head)
         return 'C-CDA R2.1 ' + (m.group(1).decode('utf-8', 'replace').strip() if m else 'clinical document')
@@ -162,6 +163,9 @@ def detect_source(spec):
                 out['kind'] = 'unknown'; out['reason'] = 'no file any native parser recognises'
             return out
         if p.is_file():
+            if p.suffix.lower() == '.zip' and (s.startswith(NATIVE) or '://' not in s):
+                out.update(kind='native_delivery', reason='ZIP archive of native source files')
+                return out
             tables = _tables(p)
             kind, sig = classify_tables(tables)
             out.update(kind=kind, tables=len(tables), signature=sig)
@@ -173,12 +177,11 @@ def detect_source(spec):
 
 
 def normalize_source(spec):
-    """A plain directory holding a native delivery becomes native://<dir> (the workspace then ingests it with the native
-    parsers instead of field-mapping a database). -> (spec, detection)."""
+    """Native deliveries use the native parsers instead of field-mapping a database."""
     det = detect_source(spec)
     s = str(spec)
     if det['kind'] == 'native_delivery' and not s.startswith(NATIVE):
-        s = NATIVE + str(_path_of(spec))
+        s = NATIVE + str(_path_of(spec).resolve())
     return s, det
 
 

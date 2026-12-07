@@ -26,7 +26,13 @@ def main():
     p=argparse.ArgumentParser();p.add_argument('--release',type=Path,required=True)
     p.add_argument('--output',type=Path,required=True);p.add_argument('--stage',choices=['sources','retrieval','readers','finish','all'],default='all')
     p.add_argument('--reuse-model-cache',type=Path)
-    a=p.parse_args();out=a.output.resolve();out.mkdir(parents=True,exist_ok=True)
+    p.add_argument('--reviewed-evidence',type=Path,action='append',default=[],
+                   help='ordered original-source review manifests to register before completing the candidate')
+    a=p.parse_args()
+    if a.reviewed_evidence and a.stage not in ('finish','all'):
+        p.error('--reviewed-evidence is applied when the candidate finishes')
+    manifests=[json.loads(path.read_text()) for path in a.reviewed_evidence]
+    out=a.output.resolve();out.mkdir(parents=True,exist_ok=True)
     if a.reuse_model_cache:
         if a.reuse_model_cache.is_dir():a.reuse_model_cache=a.reuse_model_cache/'model-cache.sqlite3'
         if not a.reuse_model_cache.is_file():p.error('Model cache must be an existing SQLite file or stack directory containing model-cache.sqlite3')
@@ -113,6 +119,14 @@ def main():
             if snap.get(key):not_current[key[:-len('_by_stream')]]=sum(snap[key].values())
         assert {k:v for k,v in accounted.items() if v}=={k:v for k,v in source['counts'].items() if k!='patients'},'ingested rows not reconciled'
         assert searchable==sum(coverage.values())
+        if manifests:
+            from clinical_core.agere.clinical import semantic_layer
+            from clinical_core.agere.tiered.versioned_evidence_import import install_all
+            from clinical_core.contracts import digest
+            semantic=semantic_layer.ensure(stack,allow_materialization=True)
+            registered=install_all(semantic,manifests)
+            write(out/'reviewed-evidence-registration.json',{'source_snapshot':snap,
+                'manifest_digests':[digest(item) for item in manifests],'registered':registered})
         result={'synthetic':True,'release':str(a.release.resolve()),'patients':len(roster),
                 'records':sum(coverage.values()),'source_categories':len(coverage),'searchable_records':searchable,
                 'snapshot':meta['snapshot'],'new_paid_api_calls':0,'new_model_weights':False,

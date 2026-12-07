@@ -208,7 +208,11 @@ class InTheApp(Base):
         with mock.patch.object(router, 'answer', lambda *a, **k: dict(unanswered)), mock.patch.object(takeover, 'answer', lambda *a, **k: dict(asked)), \
                 mock.patch.dict(os.environ, {'AGERE_TIERED_TAKEOVER': 'on'}):
             got = app._single(self.stack, 'How many notes mention a fall?')
-        self.assertEqual(got['clarification_checkpoint']['tiered']['kind'], 'conversation'); self.assertIn('- ED notes: ED notes', m.calls[0][1])
+        checkpoint = got['clarification_checkpoint']
+        self.assertEqual(checkpoint['tiered']['kind'], 'reading')
+        self.assertEqual(checkpoint['pause']['request']['question'], asked['ask'])
+        self.assertEqual([o['meaning'] for o in checkpoint['pause']['request']['options']], asked['options'])
+        self.assertEqual(m.calls, [])
 
     def test_too_many_documents_to_read_asks_the_person_to_narrow_it(self):
         wide = {'status': 'unanswered', 'final_tier': None, 'steps': [], 'seconds': 0.1, 'recipe': None, 'validation': None, 'missing': 'x',

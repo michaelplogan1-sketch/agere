@@ -177,6 +177,23 @@ class WorkspaceStackTests(unittest.TestCase):
         quotes = [e['text'] for e in detail['evidence']]
         self.assertTrue(quotes and all('diabetes' in q.lower() for q in quotes), quotes)
 
+    def test_prepared_workspace_teaches_public_facts_and_saves_the_ask_turn(self):
+        from clinical_core.agere.clinical import healthcare_learning
+
+        ws = native_workspace(self.root, slug='preexisting-knowledge', n=3)
+        path = ws.dir / workspace_stack.DIRNAME
+        before = workspace_stack.prepare(ws)
+        self.assertFalse((path / 'learning.sqlite3').exists())
+        question = 'Explain medication assertion and chronology.'
+        out = ws.converse({'question': question, 'conversation_id': None}, live=False)
+        self.assertEqual(out['status'], 'answered')
+        self.assertEqual(out['new_paid_api_calls'], 0)
+        self.assertEqual(out['conversation']['method'], 'source_bound_knowledge')
+        self.assertEqual(ws.conversation_history(out['conversation']['id'])[0]['question'], question)
+        self.assertEqual(workspace_stack.prepare(ws)['built_at'], before['built_at'])
+        self.assertEqual({rule['origin'] for rule in healthcare_learning.context(path, question)}, {'research_catalog'})
+        self.assertEqual(healthcare_learning.teach(path)['inserted'], 0)
+
     def test_engine_without_its_input_declines_as_unsupported(self):
         stack = workspace_stack.stack_for(self.ws, encoder=False)
         graph = {'interpretation': 'forecast', 'coverage': 'supported_observation', 'unmet_requirements': [],

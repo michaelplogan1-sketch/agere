@@ -12,25 +12,28 @@ from collections import Counter, defaultdict
 import json
 import re
 
-from . import care_actions as CA
+from . import care_actions as CA, discharge_followup
 
 VERSION = 'transitions-of-care/1'
 OP = 'transitions_of_care'
-FOCUS = ('missing_step', 'all', 'summary', 'readmitted')
+FOCUS = ('missing_step', 'all', 'summary', 'readmitted', 'plans')
 DENOMINATOR = ('known_discharges', 'all_stays')
 GROUP_BY = ('none', 'organization', 'disposition', 'type')
+PLAN_POPULATIONS = ('decision context', 'including deceased patients')
 VISIT_CONCEPTS = ('primary_care_visit', 'specialist_visit', 'telehealth_contact')
 REACHED = ('conversation_completed', 'patient_reached')
 PRODUCT = {'population': 'optional', 'view': 'loops',
            'use': 'TRANSITIONS OF CARE / post-discharge follow-up (TEAM, TCM): discharges in a window, follow-up visit within 7 or 14 '
                   'days, post-discharge contact within 2 business days, medication reconciliation within 30 days, 30-day readmission, '
-                  'by hospital or discharge disposition, and the next action for each discharge missing a step.'}
+                  'by hospital or discharge disposition; documented follow-up plans (destination, responsibility, timing and source quote); '
+                  'and proposed actions for missing steps.'}
 CONTRACT = {'inputs': ['optional earlier_set'],
-            'parameters': {'focus': 'missing_step|all|summary|readmitted', 'as_of': 'optional ISO date', 'denominator': 'known_discharges|all_stays', 'window_days': 365, 'follow_up_days': 7, 'stay_types': ['inpatient', 'observation'],
-                           'group_by': 'none|organization|disposition|type', 'top': 200},
+            'parameters': {'focus': 'missing_step|all|summary|readmitted|plans', 'as_of': 'optional ISO date', 'denominator': 'known_discharges|all_stays', 'window_days': 365, 'follow_up_days': 7, 'stay_types': ['inpatient', 'observation'],
+                           'group_by': 'none|organization|disposition|type', 'top': 200,
+                           'population_scope': 'optional; plans only; decision context or including deceased patients'},
             'meaning': 'Per discharge (known discharge date inside the window): reached contact within 4 days, kept ambulatory/telehealth '
                        'visit within follow_up_days (7 or 14), medication reconciliation within 30 days, readmission within 30 days; rates '
-                       'with Wilson intervals; each discharge missing a step gets a proposed action.'}
+                       'with Wilson intervals; plans view reads quoted follow-up and outreach instructions independently of completion.'}
 NATIVE = ('count', 'value')
 ASSUMPTIONS = ['Synthetic warehouse data; only discharges with a known discharge date count (unknown-date stays are listed separately).',
                'A contact counts only when the call reached the member (conversation_completed / patient_reached), not a voicemail or no-answer.',
@@ -38,20 +41,25 @@ ASSUMPTIONS = ['Synthetic warehouse data; only discharges with a known discharge
 
 
 def schema(obj, string, array):
-    return obj({'focus': string(FOCUS, 'missing_step: discharges missing a step; all; summary: rates only; readmitted: 30-day readmissions'),
+    return obj({'focus': string(FOCUS, 'missing_step: gaps; all; summary: rates; readmitted: 30-day readmissions; plans: documented follow-up and outreach instructions with source evidence'),
                 'as_of': {'type': 'string', 'description': 'ISO date the window ends on; empty = the snapshot date'},
                 'denominator': string(DENOMINATOR, 'known_discharges: only stays with a known discharge date; all_stays: stays with an unknown discharge date count as having no completed step'),
                 'window_days': {'type': 'integer', 'minimum': 7, 'maximum': 1830}, 'follow_up_days': {'type': 'integer', 'enum': [7, 14]},
                 'stay_types': array(string(('inpatient', 'observation')), 'Stay types; empty = both'),
-                'group_by': string(GROUP_BY), 'top': {'type': 'integer', 'minimum': 1, 'maximum': 5000}})
+                'group_by': string(GROUP_BY), 'top': {'type': 'integer', 'minimum': 1, 'maximum': 5000},
+                'population_scope': string(PLAN_POPULATIONS, 'Plans only; use the decision context unless the question explicitly includes deceased patients')})
 
 
 def validate(p):
-    allowed = {'focus', 'window_days', 'follow_up_days', 'stay_types', 'group_by', 'top', 'as_of', 'denominator'}
+    allowed = {'focus', 'window_days', 'follow_up_days', 'stay_types', 'group_by', 'top', 'as_of', 'denominator', 'population_scope'}
     if not isinstance(p, dict) or set(p) - allowed: raise ValueError('transitions_of_care parameters: ' + ', '.join(sorted(allowed)))
     out = {'focus': p.get('focus', 'missing_step'), 'as_of': p.get('as_of') or '', 'denominator': p.get('denominator', 'known_discharges'), 'window_days': p.get('window_days', 365), 'follow_up_days': p.get('follow_up_days', 7),
            'stay_types': sorted(set(p.get('stay_types') or [])), 'group_by': p.get('group_by', 'none'), 'top': p.get('top', 200)}
     if out['focus'] not in FOCUS: raise ValueError(f'focus: {FOCUS}')
+    if 'population_scope' in p:
+        if out['focus'] != 'plans' or p['population_scope'] not in PLAN_POPULATIONS:
+            raise ValueError('population_scope is available for documented discharge plans')
+        out['population_scope'] = p['population_scope']
     if out['as_of'] and not re.fullmatch(r'\d{4}-\d{2}-\d{2}', out['as_of']): raise ValueError('as_of: ISO date')
     if out['denominator'] not in DENOMINATOR: raise ValueError(f'denominator: {DENOMINATOR}')
     if type(out['window_days']) is not int or not 7 <= out['window_days'] <= 1830: raise ValueError('window_days 7..1830')
@@ -141,12 +149,20 @@ def run(db, patient_ids, p, as_of):
     for r in rows: g[key(r)].append(r)
     by_group = [{'group': k, 'discharges': len(v), 'visit_rate': round(sum(r[fv] for r in v) / len(v), 4), 'med_rec_rate': round(sum(r['med_rec_within_30d'] for r in v) / len(v), 4),
                  'readmit_rate': round(sum(r['readmitted_30d'] for r in v) / len(v), 4)} for k, v in sorted(g.items(), key=lambda kv: -len(kv[1]))]
+    followup_incomplete = False
+    if p['focus'] == 'plans':
+        summary['documented_followup'] = discharge_followup.attach(db, rows, as_of)
+        reader = summary['documented_followup']['model']
+        followup_incomplete = bool(reader['failed'] or reader['deferred'])
     sel = {'missing_step': [r for r in rows if r['gap']], 'readmitted': [r for r in rows if r['readmitted_30d']]}.get(p['focus'], rows)
     sel.sort(key=lambda r: (-len(r['next_actions']), r['discharge_date']), reverse=False)
     queue = CA.work_queue(rows, lambda r: len(r['next_actions']) + 2 * r['readmitted_30d'] + (1 if r['disposition'] in ('snf', 'irf', 'home_health') else 0), lambda r: r['organization'])
     return {'schema': VERSION, 'as_of': as_of, 'parameters': p, 'discharges': n, 'summary': summary, 'by_group': by_group, 'work_queue': queue, 'table': sel[:p['top']],
             'patient_ids': sorted({r['patient_id'] for r in sel}), 'unknown_discharge_stays': unknown,
-            'method': f"Discharges {lo} to {as_of}; visit within {p['follow_up_days']} days, reached contact within 4 days, med rec within 30 days."}
+            **({'do_not_cache': True} if followup_incomplete else {}),
+            'method': ('Source-linked discharge and follow-up instructions by patient and index stay.'
+                       if p['focus'] == 'plans' else
+                       f"Discharges {lo} to {as_of}; visit within {p['follow_up_days']} days, reached contact within 4 days, med rec within 30 days.")}
 
 
 def execute(path, patient_ids, params, as_of):
@@ -161,6 +177,11 @@ def execute(path, patient_ids, params, as_of):
 def headline(r):
     if r.get('unavailable'): return 'Transitions of care cannot be computed: ' + ', '.join(r['unavailable']) + ' absent from this warehouse'
     s, fv = r['summary'], f"visit_within_{r['parameters']['follow_up_days']}d"
+    if r['parameters']['focus'] == 'plans':
+        plans = s['documented_followup']
+        return (f"{plans['discharges_with_documented_plans']} discharges with documented follow-up plans, "
+                f"including {plans['discharges_with_outreach']} with outreach. "
+                f"{plans['discharges_without_documented_plan']} discharges have unknown plan details in the reviewed records")
     pc = lambda k: f"{s[k]['rate']:.0%}" if s[k]['rate'] is not None else 'n/a'
     return (f"{s['discharges']} discharges in the last {r['parameters']['window_days']} days: {pc(fv)} had a follow-up visit within {r['parameters']['follow_up_days']} days, "
             f"{pc('contact_within_4d')} a reached contact within 4 days, {pc('med_rec_within_30d')} a medication reconciliation within 30 days; "
@@ -169,20 +190,45 @@ def headline(r):
 
 def answer(report, plan, question):
     partial = plan.get('coverage') != 'supported_observation' or plan.get('unmet_requirements') or bool(report.get('unavailable'))
-    return {'status': 'partial' if partial else 'answered', 'answer_type': 'table', 'table': report['table'], 'count': len(report['patient_ids']),
-            'patient_ids': report['patient_ids'], 'value': headline(report) + '.', 'method': report['method'],
+    table = report['table']
+    value = headline(report) + '.'
+    limitations = list(ASSUMPTIONS)
+    if report['parameters']['focus'] == 'plans' and not report.get('unavailable'):
+        fields = ('patient_id', 'discharge_date', 'followup_plan_summary', 'documented_followup_status', 'documented_followup_plans')
+        table = [{**{k: row[k] for k in fields}, **row} for row in table]
+        model = report['summary']['documented_followup']['model']
+        if model['deferred'] or model['failed']:
+            partial = True
+            limitations.append('Some local model reads ended before they produced a usable result. Source-backed rule findings are included.')
+    return {'status': 'partial' if partial else 'answered', 'answer_type': 'table', 'table': table, 'count': len(report['patient_ids']),
+            'patient_ids': report['patient_ids'], 'value': value, 'method': report['method'],
             'definitions': [{'term': 'transition of care', 'basis': 'CMS TEAM / TCM: discharge, reached contact, follow-up visit (7/14 days), medication reconciliation (30 days)'}],
-            'limitations': ASSUMPTIONS, 'membership_role': 'selected', 'overall': {'transitions_of_care': {'summary': report['summary'], 'by_group': report['by_group'], 'work_queue': report.get('work_queue')}}}
+            'limitations': limitations, 'membership_role': 'selected', 'overall': {'transitions_of_care': {'summary': report['summary'], 'by_group': report['by_group'], 'work_queue': report.get('work_queue')}}}
 
 
 TOC = (r'\btransitions? of care\b|\bpost[- ]?discharge\b|\bafter (?:a )?(?:hospital )?discharge\b|\bdischarge follow[- ]?up\b|\bfollowed up (?:after|within)\b|'
        r'\b(?:7|seven|14|fourteen)[- ]day follow[- ]?up\b|\bteam model\b|\btcm\b|\bdischarged\b.*\b(?:follow|visit|seen|reconcil\w*)\b|\bdischarges?\b.*\b(?:follow|visit|seen|reconcil\w*|contact)\b')
 
 
+DOCUMENTED_PLANS = re.compile(
+    r'\bfollow[- ]?up (?:plans?|instructions|recommendations)\b|\bdischarge instructions\b.*\bfollow[- ]?up\b|'
+    r'\b(?:documented|recorded|recommended|planned|requested)\b[^?]{0,60}\b(?:follow[- ]?up|outreach)\b|'
+    r'\bwho was supposed to follow up\b|\bwith whom\b.*\bby when\b', re.I)
+PLAN_COMMAND = re.compile(
+    r'(?:(?:show|list) (?:the )?documented discharge follow[- ]up plans|'
+    r'who was supposed to follow up after discharge,? with whom,? and by when)'
+    r'(?: including deceased patients)?[.?]?', re.I)
+
+
+def is_plan_command(question):
+    return bool(PLAN_COMMAND.fullmatch(' '.join(question.split())))
+
+
 def route(question, profile, as_of):
     from .engine_suite import plan
     low = ' '.join(str(question).lower().split())
-    if not re.search(TOC, low): return None
+    plans = DOCUMENTED_PLANS.search(low) and re.search(r'\bdischarg\w*\b|\btransitions? of care\b', low)
+    if not plans and not re.search(TOC, low): return None
     if re.match(r'(?:what (?:is|are)|explain|define)\b', low) and not re.search(r'\b(?:our|we|my|patients|members|which|how many)\b', low): return None
     if re.search(r'\b(?:cost|spend|pmpm|why|drive[sn]?|predict\w*|risk of)\b', low): return None
     # time-to-event belongs to survival, care paths / network leakage to pathway
@@ -192,7 +238,8 @@ def route(question, profile, as_of):
     if re.search(r'\bby (?:pcp|practice|payer|plan|provider|age|sex)s?\b|\bper (?:pcp|practice|payer|provider)\b', low): return None  # grouping this engine cannot apply: the measure library groups by practice / payer
     params = {'follow_up_days': 7, 'group_by': 'none', 'as_of': str(as_of)[:10], 'denominator': 'known_discharges'}
     if re.search(r'\b(?:14|fourteen)[- ]day\b', low): params['follow_up_days'] = 14
-    if re.search(r'\breadmi\w*\b', low) and not re.search(r'\b(?:follow|visit|reconcil\w*|contact)\b', low): params['focus'] = 'readmitted'
+    if plans: params['focus'] = 'plans'
+    elif re.search(r'\breadmi\w*\b', low) and not re.search(r'\b(?:follow|visit|reconcil\w*|contact)\b', low): params['focus'] = 'readmitted'
     elif re.search(r'\bgaps?\b|\bdid not\b|\bwithout\b|\bno follow|\bnever\b|\bmissed?\b|\bnot\b', low): params['focus'] = 'missing_step'
     elif re.search(r'\bhow many\b|\brate\b|\bpercent\w*\b|\bsummary\b|\bwhat share\b|\bproportion\b', low): params['focus'] = 'summary'
     else: params['focus'] = 'missing_step'
@@ -202,7 +249,13 @@ def route(question, profile, as_of):
     if m and 7 <= int(m.group(1)) <= 1830: params['window_days'] = int(m.group(1))
     if re.search(r'\bobservation\b', low): params['stay_types'] = ['observation']
     params.setdefault('window_days', 365)
-    return plan(OP, params, 'Transitions of care (TEAM / TCM) follow-up completion', question, [f"focus {params['focus']}"])
+    purpose = ('Documented discharge follow-up plans: destination, outreach, responsible party, and timing with source quotes'
+               if plans else 'Transitions of care (TEAM / TCM) follow-up completion')
+    if plans:
+        from .decision_context import asks_deceased
+        if asks_deceased(low):
+            params['population_scope'] = 'including deceased patients'
+    return plan(OP, params, purpose, question, [f"focus {params['focus']}"])
 
 
 TEMPLATES = ['Which discharges did not get a follow-up visit within 7 days?', '14-day follow-up rate after discharge by hospital',

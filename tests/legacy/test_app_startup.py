@@ -20,13 +20,18 @@ class AppStartup(unittest.TestCase):
         # Live startup already requires a pinned materialized semantic policy.
         # Supply that prerequisite so these transport/ownership controls reach
         # their intended boundary; the production integrity guard stays intact.
-        from clinical_core.agere.clinical.semantic_layer import policy_identity
+        from clinical_core.agere.clinical.semantic_layer import VERSION, policy_identity
         stack=self.build/'stack';stack.mkdir()
+        snapshot={'as_of':'2030-05-27'}
+        source_digest='startup-test-fixture'
+        (stack/'run.json').write_text(json.dumps({'source_digest':source_digest,'snapshot':snapshot}))
         with sqlite3.connect(stack/'semantic.sqlite3') as db:
             db.execute('CREATE TABLE meta(key TEXT PRIMARY KEY,value TEXT)')
             with S.runtime_preflight(S.application_runtime({})['environment']):
                 policy=policy_identity()
-            db.execute('INSERT INTO meta VALUES (?,?)',('postprocessing_identity',policy))
+            db.executemany('INSERT INTO meta VALUES (?,?)',[
+                           ('version',VERSION),('source_digest',source_digest),
+                           ('as_of',snapshot['as_of']),('postprocessing_identity',policy)])
         self.selected=self.root/'selected.sqlite3';self.other=self.root/'other.sqlite3'
         for p in (self.selected,self.other):
             with contextlib.closing(BudgetLedger(p)) as ledger:ledger.reserve('in-flight','claude','model')

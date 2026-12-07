@@ -652,6 +652,55 @@
     ],
     "notes": "5+ daily the most common definition (46.4%); 10+ mostly called excessive polypharmacy."
    }
+  },
+  {
+   "id": "ACC-HFREF-2024",
+   "title": "2024 ACC Expert Consensus Decision Pathway for Treatment of Heart Failure With Reduced Ejection Fraction",
+   "short": "ACC HFrEF pathway 2024",
+   "publisher": "American College of Cardiology",
+   "year": 2024,
+   "citation": "Maddox TM et al. J Am Coll Cardiol. 2024. doi:10.1016/j.jacc.2023.12.024",
+   "url": "https://www.acc.org/latest-in-cardiology/ten-points-to-remember/2024/03/06/19/22/2024-acc-expert-consensus-hfref",
+   "kind": "expert consensus decision pathway",
+   "licence": "Publisher copyright applies. Kept: bibliographic metadata and original paraphrase of the public summary.",
+   "verified_against_source": true,
+   "verification": {
+    "at": "2026-12-07",
+    "read": ["ACC official summary of the 2024 pathway, points 1–2 and 4–7"],
+    "notes": "The official summary discusses feasibility, tolerability, individual barriers and shared decision-making. Review applies to that summary."
+   }
+  },
+  {
+   "id": "COREIM-GDMT-P2-2023",
+   "title": "Guideline Directed Medical Therapy Part II: 5 Pearls Segment",
+   "short": "Core IM GDMT Part II",
+   "publisher": "Core IM",
+   "year": 2023,
+   "citation": "Core IM, Guideline Directed Medical Therapy Part II, September 20, 2023",
+   "url": "https://www.coreimpodcast.com/2023/09/20/guideline-directed-medical-therapy-part-ii/",
+   "kind": "FOAMed commentary",
+   "licence": "Publisher terms apply. Kept: citation and location in the public show notes.",
+   "verified_against_source": true,
+   "verification": {
+    "at": "2026-12-07",
+    "read": ["Public show notes on GDMT, kidney disease, and medication tolerability"]
+   }
+  },
+  {
+   "id": "NEPHJC-KDIGO-CKD-2024",
+   "title": "The KDIGO CKD 2024 Guidelines Part 1: Evaluation and Risk Stratification",
+   "short": "NephJC CKD guideline discussion",
+   "publisher": "NephJC",
+   "year": 2024,
+   "citation": "NephJC, Evaluation and Risk Stratification, May 7, 2024",
+   "url": "https://www.nephjc.com/news/kdigo-ckd-part1",
+   "kind": "FOAMed commentary",
+   "licence": "Publisher terms apply. Kept: citation and location in the public journal-club discussion.",
+   "verified_against_source": true,
+   "verification": {
+    "at": "2026-12-07",
+    "read": ["Chapter 1 discussion on testing and chronicity"]
+   }
   }
  ]
 }

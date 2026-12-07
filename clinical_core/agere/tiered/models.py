@@ -10,6 +10,7 @@ import os
 import re
 import sqlite3
 import time
+from contextlib import closing
 from pathlib import Path
 
 from . import ledger, recipes, store
@@ -86,24 +87,48 @@ def is_limit(exc):
     return isinstance(exc, ProviderLimit) or 'limit' in str(exc).lower()
 
 
-def _claude(model, system, user, timeout=180):
+def _claude(model, system, user, timeout=180, *, account_attempt=False, effort=None, patient_records_session=None, investigation_session=None):
+    """Track each direct transport attempt when a question owns the call."""
+    from . import provider_availability
+    blocked = provider_availability.blocked('claude')
+    if blocked:
+        raise ProviderLimit('Claude subscription limit: '+blocked)
     started = time.monotonic()
     from .. import phi_route
+    from ..clinical import cost_telemetry
     route = phi_route.check(phi_route.route_for(os.environ.get('AGERE_CLAUDE_TRANSPORT', '')))   # candidate guard, off by default
-    try:
-        if os.environ.get('AGERE_CLAUDE_TRANSPORT', '').strip().lower() == 'api':
-            text, usage = _api(model, system, user)
-        else:
-            from .. import subscription_transport as transport
-            out = transport.run_cli(model, system, user, timeout=timeout)
-            text, usage = out.get('result') or '', out.get('usage') or {}
-    except (ProviderLimit, ProviderUnavailable):
-        raise
-    except Exception as exc:   # one of two kinds, so callers decide by type, not by reading the message
-        raise (ProviderLimit if is_limit(exc) else ProviderUnavailable)(f'{type(exc).__name__}: {str(exc)[:300]}') from exc
-    return text, {'model': model, 'tokens': ledger.tokens(usage), 'usd': ledger.claude_usd(model, usage), 'seconds': round(time.monotonic() - started, 2),
+    with cost_telemetry.direct_attempt(model) as details:
+        try:
+            if os.environ.get('AGERE_CLAUDE_TRANSPORT', '').strip().lower() == 'api':
+                text, usage = _api(model, system, user)
+            else:
+                from .. import subscription_transport as transport
+                options = {'effort':effort} if effort is not None else {}
+                if patient_records_session is not None:
+                    options['patient_records_session'] = patient_records_session
+                if investigation_session is not None:
+                    options['investigation_session'] = investigation_session
+                out = transport.run_cli(model, system, user, timeout=timeout, **options)
+                from ..economics import subscription_usage
+                text, usage = out.get('result') or '', subscription_usage(model,out)
+            details['usage'] = usage or None
+        except (ProviderLimit, ProviderUnavailable):
+            raise
+        except Exception as exc:   # one of two kinds, so callers decide by type, not by reading the message
+            failed = getattr(exc, 'subscription_cli_result', None) or {}
+            from ..economics import subscription_usage
+            details['usage'] = subscription_usage(model,failed) if isinstance(failed,dict) else None
+            raise (ProviderLimit if is_limit(exc) else ProviderUnavailable)(f'{type(exc).__name__}: {str(exc)[:300]}') from exc
+    if account_attempt or usage.get('subscription_list_price') or usage.get('subscription_aggregate'):
+        # Evidence readers use the current pricing table and expose unpriced usage.
+        from ..economics import usage_cost
+        usd = (usage_cost(model, usage) or {}).get('estimated_usd')
+    else:
+        usd = ledger.claude_usd(model, usage)
+    return text, {'model': model, 'tokens': ledger.tokens(usage), 'usd': usd, 'seconds': round(time.monotonic() - started, 2),
                   'route': route, 'cache_read': int(usage.get('cache_read_input_tokens') or 0), 'cache_write': int(usage.get('cache_creation_input_tokens') or 0),
-                  'input': int(usage.get('input_tokens') or 0)}
+                  'input': int(usage.get('input_tokens') or 0),
+                  **({'provider_turns':out.get('num_turns')} if investigation_session is not None and 'out' in locals() else {})}
 
 
 DEFINITIONS = os.environ.get('AGERE_TIERED_DEFINITIONS', 'nearest')   # 'nearest' (default from 2026-11-16, proof_v6): the closest few recipes' SQL; 'all': every recipe's
@@ -136,7 +161,7 @@ def nearest_definitions(question, k=None):
     return [rid for rid, s in sorted(score.items(), key=lambda kv: (-kv[1], kv[0])) if s > 0][:k]
 
 
-def definitions(question=None):
+def definitions(question=None, k=None):
     """The reference SQL the frontier writer is shown. 'all' sends every applicable recipe's SQL (about 98,000 characters
     with 51 recipes); 'nearest' sends every applicable recipe's name and title on one line each and the SQL of only the
     few closest to the question, as case-based text-to-SQL work retrieves the nearest solved cases."""
@@ -144,7 +169,7 @@ def definitions(question=None):
               and not recipes.RECIPES[rid].get('compute')]
     if DEFINITIONS != 'nearest' or question is None:
         return '\n'.join(f"- {rid}: {recipes.RECIPES[rid]['title']}\n  {recipes.RECIPES[rid]['sql']}" for rid in usable)
-    close = nearest_definitions(question)
+    close = nearest_definitions(question, k)
     lines = [f"- {rid}: {recipes.RECIPES[rid]['title']}\n  {recipes.RECIPES[rid]['sql']}" for rid in close]
     rest = [rid for rid in usable if rid not in close]
     if rest:
@@ -196,7 +221,10 @@ NO_READINGS_NOTE
 Rules:
 - Exactly one SELECT (WITH is allowed). No semicolons. Only the listed tables and columns.
 - Dates are ISO text; filter a calendar year with substr(date_col, 1, 4) = :year and a month with substr(date_col, 1, 7) = :month.
-- Every period or number the question states must be a parameter, never a literal in the SQL.
+- Bind the question's dates, numbers, and named clinical concepts, including tests and encounter types.
+  Use the applicable source's exact coded value as the parameter value. Fixed output labels and schema
+  flags needed to implement the calculation may remain literals. The requested rank size also varies.
+  For a top-N question use LIMIT :rank_limit and bind the requested N as an int.
 - Compare a text parameter without regard to case: lower(col) = lower(:name).
 - Give each result column a clear name. Order the rows deterministically.
 - Reuse the existing definitions below where they fit, so totals agree with them.
@@ -235,7 +263,9 @@ Rules:
 - Exactly one SELECT (WITH is allowed). No semicolons. Only the listed tables and columns.
 - Filter a calendar year with substr(date_col, 1, 4) = :year and a month with substr(date_col, 1, 7) = :month, adapting to how
   each column stores its dates.
-- Every period or number the question states must be a parameter, never a literal in the SQL.
+- Bind the question's dates, numbers, and named clinical concepts, including tests and encounter types.
+  Use the applicable source's exact coded value as the parameter value instead of guessing a new label.
+  For a requested top-N ranking use LIMIT :rank_limit and bind the requested N as an int.
 - Compare a text parameter without regard to case: lower(col) = lower(:name).
 - Give each result column a clear name. Order the rows deterministically.
 
@@ -263,6 +293,7 @@ def nearest_examples(question, k=3, exclude=()):
 # The coded columns whose values the SQL writer needs: read from the warehouse in use, so the prompt never carries one
 # warehouse's vocabulary to another (design review: these were the synthetic warehouse's values, typed in).
 VOCABULARY_COLUMNS = (('utilization_event', 'kind'), ('stay', 'type'), ('appointment', 'final_status'), ('appointment', 'outcome'),
+                      ('encounter', 'type_concept'), ('measurement', 'concept'), ('measurement', 'result_current'),
                       ('concept_patient', 'kind'), ('fill', 'drug_class'), ('document', 'source'), ('document', 'document_type'),
                       ('note_fact', 'fact_type'))
 
@@ -314,11 +345,11 @@ def warehouse_vocabulary(limit=40):
     return cache['text']
 
 
-def llm_recipe(question, error=None, model=None, examples=None):
-    """Tier 4. -> (recipe dict or None, step). error: one SQL execution error to correct, if any.
-    model: a different model for an independent second query (curriculum.confirm); the frontier model by default."""
+def recipe_system(question, k=None):
+    """-> (system prompt, text to put before the user message) for writing one recipe or reading plan for this question,
+    exactly as the frontier recipe writer is given them. The analyst rung (analyst.py) starts from the same prompt."""
     from . import catalogue
-    stable = False
+    prefix_user = ''
     if store.foreign():
         # A warehouse that is not this semantic layer and has no mapping: the same rules, its own tables and vocabulary, and
         # none of this layer's recipes, vocabulary or governed definitions, which name tables it does not have.
@@ -332,7 +363,7 @@ def llm_recipe(question, error=None, model=None, examples=None):
         # (rules, schema, vocabulary), so the provider's prompt cache can reuse it; the reference SQL chosen for this question and
         # the governed definitions it brings move to the start of the message.
         stable = STABLE_PREFIX.get() if STABLE_PREFIX.get() is not None else os.environ.get('AGERE_TIERED_STABLE_PREFIX', 'off') == 'on'
-        moved = definitions(question)
+        moved = definitions(question, k)
         system = (LLM_SYSTEM % (store.schema_text(), '(given at the start of the message)' if stable else moved, conditions)).replace('NO_READINGS_NOTE',
                   'This question is already one reading of an earlier question: answer it; do not return readings.' if NO_READINGS.get() else '') + warehouse_vocabulary()
         governed = catalogue.block(question) if catalogue.enabled() else ''
@@ -343,6 +374,9 @@ def llm_recipe(question, error=None, model=None, examples=None):
     from . import knowledge   # cited clinical definitions (enforced ones; candidates only in an evaluation run)
     clinical = knowledge.block(question)
     if clinical: system += '\n\n' + clinical
+    scope = _received_recipe_sources(question)
+    if scope:
+        prefix_user += scope + '\n\n'
     try:   # the data's own date, never today's: readings offered 2025 on data that runs to 2030 (the app's first conversations)
         db = store.connect()
         try:
@@ -353,12 +387,93 @@ def llm_recipe(question, error=None, model=None, examples=None):
                    'reading you offer, uses periods the data covers, never one after that date or before the data begins.')
     except Exception:
         pass
+    return system, prefix_user
+
+
+_RECEIVED_SOURCE_HINTS = (
+    (r'\breviews?\b.*\bsite-[a-z0-9-]+\b|\breceived\b.*\breviews?\b', 'received_care_review',
+     'This structured feed stores interdisciplinary review revisions, with exact original record_id. It is distinct from narrative notes. '
+     'Select the named site and topic using their uppercase codes, discipline in lowercase, and event_date as the review clock. '
+     'Use exact discipline spelling, including nursing, physical therapy, occupational therapy, and coding review. '
+     'One review is identified by patient_id, review_id, and event_date. Revision is the received version number, with all ties retained. '
+     'The as_of value in meta is the snapshot day for available_date. For counts, classify a review with multiple tied latest records '
+     'once as multiple latest records. Source statuses are confirmed, deferred, and not documented. Include all four categories, '
+     'including zeros, when requested for a represented scope. For review detail select exactly review_id, event_date, '
+     'status, finding_code and record_id in that order. Patient identity and revision determine which rows qualify. '
+     'Use exact record IDs without a document-reading plan. '
+     'Bind all site, topic, discipline and date inputs as parameters so the query works on new questions.'),
+    (r'medical claim adjudication', 'claim_adjudication',
+     'Each row is a recorded medical adjudication. event_date is the adjudication clock. payer_paid_delta_cents is signed. Both provider and payer feeds contribute. claim_source is a feed label and only limits a question that names a particular feed. Claim header and payer version projections have different grains.'),
+    (r'pharmacy claim transactions?', 'pharmacy_claim_event',
+     'Each row is a received pharmacy transaction. status is the source status, reject_reason holds a normalized reason such as REFILL_TOO_SOON or PRIOR_AUTHORIZATION_REQUIRED. event_date is the transaction clock.'),
+    (r'received procedure lines?', 'procedure_line',
+     'Rows are original received procedure lines across source streams. The counts_in_metrics flag has 1 for included, 0 for excluded, and a missing value supplies neither classification. Keep the source and service_date grain where requested.'),
+    (r'claim-billed evidence|screening mammography', 'cancer_screening',
+     'The screening projection carries screen evidence with result_status final or claim_billed. The normalized mammography test is bilateral_screening_mammography. The event_date is the screening clock.'),
+    (r'returned-to-stock', 'returned_fill',
+     'Each returned fill comes from pharmacy_dispenses or payer_pharmacy_claims. fill_key is the identity within source. The event_date is the return clock.'),
+    (r'known inpatient stays.*primary care encounter', 'stay',
+     'The stay relation has type inpatient, discharge_known, and discharge_date, at the received stay grain. The stay_episode view has a different episode construction. The trajectory between different kinds of events can join to encounter by patient_id.'),
+    (r'primary care encounter', 'encounter',
+     'Normalized primary care is encounter.type_concept primary_care_visit. event_date is the source event clock.'),
+)
+
+
+def _received_recipe_sources(question):
+    """Give an independent query writer only relevant source schema and grain metadata."""
+    selected = [(name,meaning) for pattern,name,meaning in _RECEIVED_SOURCE_HINTS if re.search(pattern,question,re.I)]
+    if not selected:
+        return ''
+    lines = []
+    try:
+        with closing(store.connect()) as db:
+            for name,meaning in selected:
+                columns = [row[1] for row in db.execute(f'PRAGMA table_info("{name}")')]
+                if columns:
+                    lines.append(f"{name}({', '.join(columns)}). {meaning}")
+    except (OSError, sqlite3.Error, store.RecipeError):
+        return ''
+    return 'Relevant received source metadata:\n'+'\n'.join(lines) if lines else ''
+
+
+def parse_recipe(out):
+    """A recipe or reading plan object from a model reply. -> recipe dict. Raises ValueError when it is not well formed."""
+    if not isinstance(out.get('sql'), str) or not isinstance(out.get('params', {}), dict): raise ValueError('Recipe needs sql and params')
+    recipe = {'sql': out['sql'], 'params': {k: v for k, v in (out.get('params') or {}).items()},
+              'grain': [g for g in out.get('grain') or [] if isinstance(g, str)], 'question_template': out.get('question_template')}
+    answer = out.get('answer')
+    if isinstance(answer, dict) and answer.get('shape') in ('number', 'list', 'table'):   # the analyst names what the answer is
+        recipe['answer'] = {'shape': answer['shape'], **({'column': str(answer['column'])} if isinstance(answer.get('column'), str) and answer['column'].strip() else {})}
+    if out.get('read') is not None:
+        read = out['read'] if isinstance(out['read'], dict) else {}
+        if not isinstance(read.get('statement'), str) or read.get('mode') not in ('count', 'list', 'extract'):
+            raise ValueError('A reading plan needs a statement and mode count, list or extract')
+        if read['mode'] == 'extract' and not isinstance(read.get('value'), str): raise ValueError('An extract plan names its value')
+        group = read.get('group')
+        if group is not None:
+            if (not isinstance(group,dict) or not isinstance(group.get('column'),str)
+                    or not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', group['column'])
+                    or group.get('unit') not in ('patients','documents') or group.get('rank','all') not in ('all','highest')):
+                raise ValueError('A reading group needs a selected column, unit patients or documents, and rank all or highest.')
+            if read['mode'] == 'extract': raise ValueError('Group counts require a count or list reading plan.')
+            group = {'column':group['column'],'unit':group['unit'],'rank':group.get('rank','all')}
+        recipe['read'], recipe['grain'] = {'statement': read['statement'], 'mode': read['mode'],
+                                           **({'value': read['value']} if read['mode'] == 'extract' else {}),
+                                           **({'group':group} if group else {}),
+                                           **({'kind': ' '.join(read['kind'].split())} if isinstance(read.get('kind'), str) and read['kind'].strip() else {})}, []
+    return recipe
+
+
+def llm_recipe(question, error=None, model=None, examples=None, k=None):
+    """Tier 4. -> (recipe dict or None, step). error: one SQL execution error to correct, if any.
+    model: a different model for an independent second query (curriculum.confirm); the frontier model by default."""
+    system, prefix_user = recipe_system(question, k)
     if examples is None and EXAMPLES and model in (None, LLM): examples = nearest_examples(question)
     shown = ''.join(f'\nSaved question: {t}\nIts verified SQL: {q}\n' for t, q in (examples or []))
     user = ('Verified saved queries for similar questions follow. They answer other questions: reuse their tables, joins and '
             'definitions only where this question asks the same thing, and write your own SQL for what differs.\n' + shown + '\n' if shown else '') + \
            'Question: ' + question + ('\n\nYour previous SQL failed to execute: ' + error + '\nReturn a corrected JSON object.' if error else '')
-    if not store.foreign() and stable: user = prefix_user + user
+    if prefix_user: user = prefix_user + user
     text, step = _claude(model or LLM, system, user)
     try:
         out = _json(text)
@@ -370,17 +485,7 @@ def llm_recipe(question, error=None, model=None, examples=None):
             if len(readings) >= 2:
                 return None, {**step, 'tier': 'llm', 'outcome': 'readings', 'readings': readings}
             raise ValueError('readings need at least two restated questions')
-        if not isinstance(out.get('sql'), str) or not isinstance(out.get('params', {}), dict): raise ValueError('Recipe needs sql and params')
-        recipe = {'sql': out['sql'], 'params': {k: v for k, v in (out.get('params') or {}).items()},
-                  'grain': [g for g in out.get('grain') or [] if isinstance(g, str)], 'question_template': out.get('question_template')}
-        if out.get('read') is not None:
-            read = out['read'] if isinstance(out['read'], dict) else {}
-            if not isinstance(read.get('statement'), str) or read.get('mode') not in ('count', 'list', 'extract'):
-                raise ValueError('A reading plan needs a statement and mode count, list or extract')
-            if read['mode'] == 'extract' and not isinstance(read.get('value'), str): raise ValueError('An extract plan names its value')
-            recipe['read'], recipe['grain'] = {'statement': read['statement'], 'mode': read['mode'],
-                                               **({'value': read['value']} if read['mode'] == 'extract' else {})}, []
-        return recipe, {**step, 'tier': 'llm', 'outcome': 'proposed'}
+        return parse_recipe(out), {**step, 'tier': 'llm', 'outcome': 'proposed'}
     except (ValueError, json.JSONDecodeError) as exc:
         return None, {**step, 'tier': 'llm', 'outcome': 'invalid_output', 'reason': str(exc)[:200]}
 

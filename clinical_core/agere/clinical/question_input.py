@@ -10,6 +10,10 @@ class QuestionNotUnderstood(ValueError):
         self.attempts = attempts or []
 
 
+class BoundedInvestigationIncomplete(QuestionNotUnderstood):
+    """The bounded Ask route ended without a completed answer."""
+
+
 def failure(exc):
     status = 'not_understood' if isinstance(exc, QuestionNotUnderstood) else 'internal_error'
     result = {'status': status, 'error': str(exc), 'data_absence_established': False}

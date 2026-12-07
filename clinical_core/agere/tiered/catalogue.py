@@ -154,10 +154,17 @@ VOCABULARY = (
 )
 
 
+def facility_scope_text(question):
+    """Committee, team and board names identify the audience, not a site restriction."""
+    return re.sub(r"\bour\s+(?:hospital|health system)(?:'s|’s)?\s+(?:quality\s+|safety\s+|clinical\s+)?(?:committee|board|team)\b",
+                  ' the requesting committee ', str(question).lower())
+
+
 def relevant(question):
     """-> the definitions whose words appear in the question, in catalogue order."""
     q = ' ' + str(question).lower() + ' '
-    return [(name, text) for name, words, text in DEFINITIONS if re.search(words, q)]
+    return [(name, text) for name, words, text in DEFINITIONS
+            if re.search(words, facility_scope_text(q) if name == 'our facilities' else q)]
 
 
 def vocabulary(question):

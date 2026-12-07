@@ -3,7 +3,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch, Mock
 
-from clinical_core.agere.clinical import bottled, economical_planner as p
+from clinical_core.agere.clinical import bottled, economical_planner as p, verify
 
 PROFILE = {'streams': {}}
 GOOD = "```sql\n-- DEFINITION: diabetic patients\nSELECT count(DISTINCT patient_id) AS patients FROM condition WHERE concept = 'diabetes'\n```"
@@ -49,6 +49,31 @@ class Rule(unittest.TestCase):
     def test_signature_ignores_column_and_row_order(self):
         self.assertEqual(bottled.signature([[1, 'a'], [2.00001, 'b']]), bottled.signature([['b', 2.0], ['a', 1]]))
         self.assertNotEqual(bottled.signature([[1]]), bottled.signature([[2]]))
+
+    def test_named_results_disagree_when_values_are_assigned_to_different_fields(self):
+        original={'rows':[{'systolic':128,'diastolic':78}]}
+        reordered={'rows':[{'diastolic':78,'systolic':128}]}
+        swapped={'rows':[{'systolic':78,'diastolic':128}]}
+        self.assertEqual(verify.signature(original,bind_fields=True),verify.signature(reordered,bind_fields=True))
+        self.assertNotEqual(verify.signature(original,bind_fields=True),verify.signature(swapped,bind_fields=True))
+
+    def test_bottled_sql_votes_require_agreement_on_named_values(self):
+        question='Show the recorded values for both blood pressure fields.'
+        with tempfile.TemporaryDirectory() as temp:
+            root=Path(temp)
+            fixture(root)
+            correct="SELECT 128 AS systolic, 78 AS diastolic FROM patient WHERE patient_id='P1'"
+            reordered="SELECT 78 AS diastolic, 128 AS systolic FROM patient WHERE patient_id='P1'"
+            wrong="SELECT 78 AS systolic, 128 AS diastolic FROM patient WHERE patient_id='P1'"
+            absent="SELECT event_date FROM patient"
+            first,second,third,invalid=[bottled.check(root,PROFILE,question,sql,[]) for sql in (correct,reordered,wrong,absent)]
+        self.assertTrue(first['ok'],first)
+        self.assertTrue(second['ok'],second)
+        self.assertTrue(third['ok'],third)
+        self.assertIsNotNone(bottled.decide([first,second],2)[0])
+        self.assertIsNone(bottled.decide([first,third],2)[0])
+        self.assertFalse(invalid['ok'],invalid)
+        self.assertIn('no such column',invalid['rejected'])
 
     def test_rule_reads_environment(self):
         with patch.dict(os.environ, {'AGERE_BOTTLED_K': '5', 'AGERE_BOTTLED_AGREE': '9'}):

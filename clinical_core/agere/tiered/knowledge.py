@@ -45,10 +45,12 @@ import sys
 import time
 from pathlib import Path
 
-DIRECTORY = Path(os.environ.get('AGERE_TIERED_KNOWLEDGE_DIR', 'config/agere/clinical_knowledge'))
+DIRECTORY = Path(os.environ.get('AGERE_TIERED_KNOWLEDGE_DIR',
+                                Path(__file__).resolve().parents[3] / 'config/agere/clinical_knowledge'))
 ENABLED = contextvars.ContextVar('agere_knowledge', default=None)   # None: follow AGERE_TIERED_KNOWLEDGE
 MODES = ('off', 'reviewed', 'candidates')
 MAX_SERVED = 4   # concepts given to one prompt: the closest few, so a broad question does not carry the whole store
+EDUCATIONAL = 'FOAMed commentary'
 
 
 def mode():
@@ -89,7 +91,7 @@ def concept(cid):
 
 def content_hash(c):
     """The hash a review approves: everything in the concept and the text of every source it cites."""
-    cited = {s['id']: sources().get(s['id']) for s in c.get('sources', [])}
+    cited = {s['id']: sources().get(s['id']) for s in [*c.get('sources', []), *c.get('education', [])]}
     return hashlib.sha256(json.dumps({'concept': c, 'sources': cited}, sort_keys=True).encode()).hexdigest()[:16]
 
 
@@ -107,7 +109,15 @@ def validate(c):
             try: re.compile(c[part].get('when_question') or ''); re.compile(c[part].get('when_sql') or '')
             except re.error as exc: problems.append(f'{part} pattern: {exc}')
     for s in c.get('sources') or []:
-        if s.get('id') not in sources(): problems.append(f"cites {s.get('id')}, which is not in the source store")
+        src = sources().get(s.get('id'))
+        if src is None:
+            problems.append(f"cites {s.get('id')}, which is not in the source store")
+        elif src['kind'] == EDUCATIONAL:
+            problems.append(f"{s['id']} belongs in the educational references")
+    for s in c.get('education') or []:
+        src = sources().get(s.get('id'))
+        if src is None or src['kind'] != EDUCATIONAL or not s.get('where'):
+            problems.append(f"educational reference {s.get('id')} needs a registered FOAMed source and a location")
     tests = c.get('tests') or {}
     if not tests.get('retrieves'): problems.append('needs at least one question it must be retrieved for')
     if not tests.get('ignores'): problems.append('needs at least one question it must not be retrieved for')
@@ -190,6 +200,10 @@ def status(c):
     if failures:
         return 'candidate', f'{len(failures)} test case(s) failing: ' + '; '.join(failures[:3])
     if r and r.get('decision') == 'approve' and r.get('hash') == h:
+        if r.get('basis') == 'owner_attestation_of_completed_clinical_review':
+            return 'enforced', f"completed clinical review attested by {r.get('by')} on {r.get('at', '')[:10]}"
+        if r.get('basis') == 'owner_release_authorization':
+            return 'enforced', f"released by {r.get('by')} on {r.get('at', '')[:10]}"
         return 'enforced', f"approved by {r.get('by')} on {r.get('at', '')[:10]}"
     if r and r.get('hash') != h:
         return 'candidate', f"changed since {r.get('by')}'s review on {r.get('at', '')[:10]}: needs review again"
@@ -203,7 +217,7 @@ def served():
     allowed = ('enforced', 'candidate') if m == 'candidates' else ('enforced',)
     key = ('served', m, _load()['key'])
     if key not in _cache:
-        _cache[key] = [c for c in concepts() if status(c)[0] in allowed]
+        _cache[key] = [c for c in concepts() if not validate(c) and status(c)[0] in allowed]
     return _cache[key]
 
 
@@ -338,20 +352,59 @@ def context(question):
 def reader_note(statement):
     """One short paragraph for a document reader: the clinical definition behind the statement it judges, or ''."""
     found = relevant(statement, k=2)
-    if not found: return ''
-    return 'Clinical definition (for judging meaning only; the document must still state it): ' + ' '.join(
-        f"{c['name']} ({short_cite(c)}): {c['summary']}" for c in found)
+    from ..clinical import healthcare_learning
+
+    summaries = [f"{c['name']} ({short_cite(c)}): {c['summary']}" for c in found]
+    summaries.extend(f"{row['title']}: {row['context']}" for row in healthcare_learning.reader_context(statement))
+    return ('Interpretation context (record evidence is required): ' + ' '.join(summaries)) if summaries else ''
+
+
+def dependencies(question):
+    """Exact source editions used by the current interpretation."""
+    from ..clinical import healthcare_learning
+
+    return {**{c['id']: content_hash(c) for c in relevant(question)},
+            **healthcare_learning.recipe_dependencies(question)}
+
+
+def references(question, k=MAX_SERVED):
+    """Bounded interpretation context with the source edition for each concept."""
+    return [{**_reference(c), 'summary': c['summary'], 'content_hash': content_hash(c)}
+            for c in relevant(question, k=k)]
+
+
+def requested_guideline(question):
+    """Source-scoped explanation for an explicitly named guideline."""
+    publishers = {'acc': 'ACC-', 'kdigo': 'KDIGO-'}
+    named = {prefix for name, prefix in publishers.items() if re.search(r'\b' + name + r'\b', question, re.I)}
+    if not named:
+        return []
+    years = {int(year) for year in re.findall(r'\b20\d{2}\b', question)}
+    return [{**_reference(c), 'summary': c['summary'], 'content_hash': content_hash(c)}
+            for c in relevant(question)
+            if any(ref['id'].startswith(tuple(named)) and years <= {sources()[ref['id']]['year']}
+                   for ref in c['sources'])]
 
 
 def cited(question):
     """-> [{'concept','name','status','sources':[{'title','citation','url'}]}] for the concepts this question used."""
-    out = []
-    for c in relevant(question):
-        srcs = [sources()[s['id']] for s in c.get('sources', []) if s['id'] in sources()]
-        out.append({'concept': c['id'], 'name': c['name'], 'status': status(c)[0],
-                    'sources': [{'title': s['title'], 'citation': s['citation'], 'url': s['url'], **({'where': x.get('where')} if x.get('where') else {})}
-                                for s, x in zip(srcs, [x for x in c.get('sources', []) if x['id'] in sources()])]})
-    return out
+    return [_reference(c) for c in relevant(question)]
+
+
+def _reference(c):
+    entry = {'concept': c['id'], 'name': c['name'], 'status': status(c)[0],
+             'sources': [_citation(ref) for ref in c['sources']]}
+    if c.get('education'):
+        entry['educational_references'] = [_citation(ref) for ref in c['education']]
+    return entry
+
+
+def _citation(ref):
+    source = sources()[ref['id']]
+    fields = {name: source[name] for name in ('title', 'citation', 'url')}
+    if ref.get('where'):
+        fields['where'] = ref['where']
+    return fields
 
 
 def stated(question):
@@ -396,6 +449,9 @@ def _show(c):
         lines.append(f"  source: {src.get('title')} - {src.get('citation')} {src.get('url')}" + (f" ({s['where']})" if s.get('where') else '')
                      + ('' if src.get('verified_against_source') else '  [not yet checked against the published text]'))
         lines.append(f"    licence: {src.get('licence')}")
+    for ref in c.get('education', []):
+        src = _citation(ref)
+        lines.append(f"  educational commentary: {src['title']} ({src['where']}) {src['url']}")
     lines += [f'  in this warehouse: {b}' for b in binding(c)]
     return '\n'.join(lines)
 

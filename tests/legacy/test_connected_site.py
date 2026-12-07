@@ -46,7 +46,7 @@ const wrong={patient_profiles:{patients:{'P-1':{patient_id:'P-2',display_name:'W
         pages=[ask_view.page(),action_center.page(),learning_workbench.page()]
         for page in pages:
             with self.subTest(page=page[:80]):
-                for label in ['Wollstonecraft','Saved answers','Patients','Sources','Gallery','Source review']:
+                for label in ['Wollstonecraft','Saved answers','Patient populations','Sources','Gallery','Source review']:
                     self.assertIn(label,page)
                 self.assertNotRegex(page,r'<script[^>]+src=|@import')
                 self.assertIn('aria-label="Main navigation"',page)
@@ -64,22 +64,38 @@ const wrong={patient_profiles:{patients:{'P-1':{patient_id:'P-2',display_name:'W
         self.assertIn('/ask?context='+context+'#gallery',nav)
         self.assertNotIn('patient=',nav)
         self.assertNotIn('context=',application_shell.navigation('work','malformed-context'))
-        source=Path('clinical_core/agere/assets/explore.js').read_text()
-        code=source[source.index('function syncAppLinks('):source.index('function renderPatientLibrary(')]
-        setup=r'''
-const assert=require('node:assert/strict');
-const links=['work','deliverables','review'].map(appLink=>({dataset:{appLink}}));
-let activeContext={id:'ANS-'+ 'e'.repeat(24)};
-const document={querySelectorAll:()=>links};
+        self.assertIn('href="/ask?app=ckd#program"',nav)
+        source=Path('clinical_core/agere/assets/application_shell.js').read_text()
+        code=source[source.index('function workspaceHref('):source.index('const workspaceNavigation')]
+        setup=r'''const assert=require('node:assert/strict');
+const location={origin:'http://127.0.0.1:8941'};
+const context='ANS-'+ 'e'.repeat(24);
 '''
         checks=r'''
-syncAppLinks();assert.equal(links[0].href,'/action-center?context='+activeContext.id);
-assert.equal(links[1].href,'/ask?context='+activeContext.id+'#gallery');
-assert.ok(links.every(a=>!a.href.includes('patient=')));
-activeContext=null;syncAppLinks();assert.equal(links[0].href,'/action-center');
-activeContext={id:'bad&context=other'};syncAppLinks();assert.equal(links[1].href,'/ask#gallery');
+assert.equal(workspaceHref('/action-center',context),'/action-center?context='+context);
+assert.equal(workspaceHref('/ask#gallery',context),'/ask?context='+context+'#gallery');
+assert.equal(workspaceHref('/my-chart/oracle',context),'/my-chart/oracle?context='+context);
+assert.equal(workspaceHref('/ask?app=ckd#program',context,false),'/ask?app=ckd#program');
+assert.equal(workspaceHref('/ask#gallery','bad&context=other'),'/ask#gallery');
 '''
         result=subprocess.run([shutil.which('node'),'-e',setup+code+checks],capture_output=True,text=True)
+        self.assertEqual(result.returncode,0,result.stderr)
+
+    def test_reopening_only_restores_a_matching_latest_conversation_turn(self):
+        source=Path('clinical_core/agere/assets/explore.js').read_text()
+        code=source[source.index('function transcriptTurn('):source.index('async function openSavedContext(')]
+        check=r'''
+const assert=require('node:assert/strict');
+const previous={question:'First question',answer_summary:{action_context:{id:'old'}}};
+const latest={question:'And in 2028?',answer_summary:{action_context:{id:'current'}}};
+const thread={id:'thread',turns:[previous,latest]};
+assert.equal(verifiedConversationTurns(thread,'thread','current')[0].question,'First question');
+assert.equal(verifiedConversationTurns(thread,'thread','old'),null);
+assert.equal(verifiedConversationTurns(thread,'other','current'),null);
+assert.equal(verifiedConversationTurns(null,'thread','current'),null);
+assert.deepEqual(verifiedConversationTurns({id:'thread',turns:[latest]},'thread','current'),[]);
+'''
+        result=subprocess.run([shutil.which('node'),'-e',code+check],capture_output=True,text=True)
         self.assertEqual(result.returncode,0,result.stderr)
 
     def test_patient_dossier_waits_for_original_evidence_hydration(self):

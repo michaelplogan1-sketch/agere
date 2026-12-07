@@ -20,6 +20,47 @@ YEAR = r'(?P<year>20\d{2})'
 MONTH = r'(?P<month>20\d{2}-\d{2})'
 
 
+# Share the governed visit denominator with the boarding coverage analysis.
+_ED_ADMISSIONS = """WITH admitted AS (
+  SELECT visit_group_id, COALESCE(organization_id,'Unknown facility') AS facility_id,
+         substr(COALESCE(ed_arrival,start_date),1,7) AS month,
+         admit_decision, ed_departure, time_precision, boarding_minutes
+  FROM hospital_visit
+  WHERE has_ed=1 AND has_inpatient=1 AND substr(COALESCE(ed_arrival,start_date),1,4)=:year
+)"""
+_ED_BOARDING_COVERAGE = _ED_ADMISSIONS + """,
+  clocks AS (
+    SELECT a.*, (a.ed_departure IS NOT g.ed_departure) AS substituted,
+           CASE WHEN a.admit_decision IS NULL OR a.ed_departure IS NULL THEN 'missing'
+                WHEN COALESCE(a.time_precision,'') <> 'minute' THEN 'low_precision'
+                WHEN a.boarding_minutes IS NULL THEN 'invalid'
+                ELSE 'usable' END AS clock_state
+    FROM admitted a JOIN visit_group g USING (visit_group_id)
+  ), valid AS (
+    SELECT facility_id, month, boarding_minutes, 'all' AS sample FROM clocks WHERE clock_state='usable'
+    UNION ALL
+    SELECT facility_id, month, boarding_minutes, 'recorded' FROM clocks WHERE clock_state='usable' AND NOT substituted
+  ), ranks AS (
+    SELECT *, ROW_NUMBER() OVER (PARTITION BY facility_id,month,sample ORDER BY boarding_minutes) AS rn,
+              COUNT(*) OVER (PARTITION BY facility_id,month,sample) AS n
+    FROM valid
+  ), medians AS (
+    SELECT facility_id,month,sample, ROUND(AVG(boarding_minutes),1) AS median_minutes
+    FROM ranks WHERE rn IN ((n+1)/2,(n+2)/2) GROUP BY facility_id,month,sample
+  )
+  SELECT a.facility_id,a.month,COUNT(*) AS admitted_ed_visits,
+         SUM(a.clock_state='usable') AS usable_boarding_times,
+         SUM(a.clock_state='missing') AS missing_required_clocks,
+         SUM(a.clock_state='low_precision') AS low_precision_clocks,
+         SUM(a.clock_state='invalid') AS invalid_boarding_intervals,
+         SUM(a.substituted) AS substituted_departures,
+         m.median_minutes AS median_boarding_minutes,
+         orig.median_minutes AS median_recorded_departure_only_minutes
+  FROM clocks a LEFT JOIN medians m ON m.facility_id=a.facility_id AND m.month=a.month AND m.sample='all'
+  LEFT JOIN medians orig ON orig.facility_id=a.facility_id AND orig.month=a.month AND orig.sample='recorded'
+  GROUP BY a.facility_id,a.month ORDER BY a.facility_id,a.month"""
+
+
 def _alt(mapping):
     return '(?P<%s>' + '|'.join(sorted((re.escape(s) for names in mapping.values() for s in names), key=len, reverse=True)) + ')'
 
@@ -413,6 +454,51 @@ RECIPES = {
     # --- Value-based care. Cost per member per month, the attributed panel, high-cost members and measure-style care gaps.
     # The measures follow the shape of common quality measures but are simplified to what this warehouse holds and are not
     # certified measure results; each title states the rule. Spend is payer paid amounts on claims that count in metrics.
+    'quarterly_payer_paid_pmpm': {
+        'title': 'Current final-paid medical claims, by service date, per attributed member-month for a payer and quarter',
+        'params': {'payer': {'type': 'vocabulary', 'query': 'SELECT DISTINCT payer_id FROM member_month WHERE payer_id IS NOT NULL'},
+                   'quarter': {'type': 'int', 'min': 1, 'max': 4}, 'year': {'type': 'year'}},
+        'sql': '''WITH bounds AS (
+                    SELECT printf('%04d-%02d', :year, 3*:quarter-2) AS first_month,
+                           printf('%04d-%02d', :year, 3*:quarter) AS last_month
+                  ), mm AS (
+                    SELECT DISTINCT patient_id, month FROM member_month, bounds
+                    WHERE payer_id=:payer AND month BETWEEN first_month AND last_month AND attribution_practice_id IS NOT NULL
+                  ), paid AS (
+                    SELECT sum(paid_cents) AS cents FROM payer_claim, bounds
+                    WHERE payer_id=:payer AND substr(service_from,1,7) BETWEEN first_month AND last_month
+                      AND counts_in_metrics = 1 AND version_status='current' AND final_status='paid'
+                  )
+                  SELECT round(cents / 100.0 / nullif((SELECT count(*) FROM mm), 0), 2) AS paid_dollars_per_attributed_member_month FROM paid''',
+        'grain': [],
+        'patterns': [
+            r'for (?P<payer>[\w -]+),? (?:what (?:was|is)|show) (?:the )?(?:current )?final[- ]paid medical (?:spend(?:ing)?|cost) per attributed member[- ]month (?:in|for|during) q(?P<quarter>[1-4]) (?P<year>20\d{2})(?:[?.] use service dates and (?P=payer) member[- ]months in the quarter)?(?:[?.] report (?:dollars )?to the nearest cent)?',
+            r'(?:what (?:was|is)|show) (?:the )?(?:current )?final[- ]paid medical (?:pmpm|spend(?:ing)? per attributed member[- ]month) for (?P<payer>[\w -]+) (?:in|for|during) q(?P<quarter>[1-4]) (?P<year>20\d{2})',
+        ]},
+    'change_in_monthly_payer_paid_pmpm': {
+        'title': 'Change in current final-paid medical dollars per enrolled member-month for a single payer, by service month',
+        'params': {'payer': {'type': 'vocabulary', 'query': 'SELECT DISTINCT payer_id FROM member_month WHERE payer_id IS NOT NULL'},
+                   'first': {'type': 'calendar_month'}, 'last': {'type': 'calendar_month'}, 'year': {'type': 'year'}},
+        'sql': '''WITH periods AS (
+            SELECT 1 AS ord, printf('%04d-%02d', :year, :first) AS month
+            UNION ALL SELECT 2, printf('%04d-%02d', :year, :last)
+          ), rates AS (
+            SELECT ord, month,
+              (SELECT count(DISTINCT m.patient_id) FROM member_month m
+               WHERE m.payer_id=:payer AND m.month=p.month) AS member_months,
+              (SELECT coalesce(sum(c.paid_cents),0) FROM payer_claim c
+               WHERE c.payer_id=:payer AND substr(c.service_from,1,7)=p.month
+                 AND c.counts_in_metrics=1 AND c.version_status='current' AND c.final_status='paid') AS cents
+            FROM periods p
+          )
+          SELECT round(b.cents/100.0/b.member_months-a.cents/100.0/a.member_months, 2) AS change_usd_per_member_month,
+                 a.month AS from_month, b.month AS to_month, a.member_months AS from_member_months, b.member_months AS to_member_months
+          FROM rates a JOIN rates b ON a.ord=1 AND b.ord=2 WHERE a.member_months>0 AND b.member_months>0''',
+        'grain': [], 'empty': 'One or both comparison months have no recorded member-month denominator for this payer',
+        'patterns': [
+            r'for (?P<payer>[\w -]+),? (?:by how many dollars did|how (?:much )?did) (?:current )?final[- ]paid medical (?:spend(?:ing)? per member[- ]month|pmpm) change from (?P<first>[a-z]+) to (?P<last>[a-z]+) (?P<year>20\d{2})(?:[?.] use current claims by service month and (?P=payer) member[- ]months in the same month)?(?:[?.] report (?P=last) minus (?P=first)(?:,? rounded to cents)?(?:,? with the sign)?)?',
+            r'(?:show|calculate) (?:the )?change in (?:current )?final[- ]paid medical pmpm for (?P<payer>[\w -]+) from (?P<first>[a-z]+) to (?P<last>[a-z]+) (?P<year>20\d{2})',
+        ]},
     'pmpm_by_line_of_business': {
         'title': "Cost per member per month in one year by line of business: member months, members, payer paid dollars on claims that count in metrics, and paid per member per month",
         'params': {'year': {'type': 'year'}},
@@ -498,6 +584,22 @@ RECIPES = {
         'patterns': [r'how (?:did|does) (?:aco|mssp) spend(?:ing)? (?:in|for) ' + YEAR + r' (?:split|break down) by claim type', r'what (?:was|is) (?:aco|mssp) spend(?:ing)? by claim type (?:in|for) ' + YEAR]},
     # ---- hospital operations core (2026-11-16): ED throughput and boarding, the ED timeliness eCQM thresholds the data can
     # evaluate, discharge timing, and sepsis and heart failure hospitalizations, all over the governed hospital_visit view.
+    'ed_admissions_by_month': {
+        'title': 'Observed ED visits leading to inpatient admission, by arrival month and calendar year',
+        'params': {'year': {'type':'year'}},
+        'sql': _ED_ADMISSIONS + ' SELECT month,COUNT(*) AS admitted_ed_visits FROM admitted GROUP BY month ORDER BY month',
+        'grain': ['month'],
+        'patterns': [r'how many ed visits (?:led to|ended in) inpatient admission by month (?:in|during) ' + YEAR,
+                     r'monthly counts of ed visits leading to inpatient admission in ' + YEAR]},
+    'ed_boarding_coverage_by_month_facility': {
+        'title': 'ED boarding for admitted visits by facility and month, with missing, low-precision and invalid clocks, '
+                 'substituted departures and median comparisons with and without substituted departures',
+        'params': {'year': {'type':'year'}},
+        'sql': _ED_BOARDING_COVERAGE,
+        'grain': ['facility_id','month'],
+        'nullable': ('median_boarding_minutes','median_recorded_departure_only_minutes'),
+        'patterns': [r'for ed visits leading to inpatient admission in ' + YEAR +
+                     r', show ed boarding by facility and month with missing, low-precision, invalid and substituted timestamps']},
     'ed_length_of_stay': {
         'title': 'Emergency department length of stay in one year (arrival to departure, by arrival year, or visit date when no arrival time), for patients discharged, admitted and placed in observation: ED visits, visits with usable minute-level times, the median and mean minutes, and visits whose times are implausible (excluded)',
         'params': {'year': {'type': 'year'}},
@@ -976,11 +1078,23 @@ def needs_whole_stays(question, sql):
 
 
 
+_KDIGO_EDITION = re.compile(
+    r'\bKDIGO[ \t]+(?:\([ \t]*)?20\d{2}(?![\w-])'
+    r'|(?<![\w-])20\d{2}[ \t]+KDIGO(?=[ \t]+(?:CKD|guidelines?|recommendations?)\b)',
+    re.I,
+)
+
+
+def without_kdigo_edition(question):
+    """Mask explicit KDIGO edition references for checks of record dates."""
+    return _KDIGO_EDITION.sub(' ', str(question))
+
+
 def years_without_data(question, db=None):
     """Code only. Years the question names that the warehouse recorded no care or coverage in (stays, visits, claims, member
     months, appointments, fills, results; not diagnosis onset dates). -> (missing years, the years held), or ([], ...)."""
     # A year, not any number: not an identifier (P-2031) or a count ("more than 2000 visits").
-    asked = sorted(set(y for y, after in re.findall(r'(?<![\w-])(20\d{2})(?![\w-])(\s+[a-z]+)?', str(question))
+    asked = sorted(set(y for y, after in re.findall(r'(?<![\w-])(20\d{2})(?![\w-])(\s+[a-z]+)?', without_kdigo_edition(question))
                        if not (after and re.match(r'\s+(?:visits?|patients?|claims?|members?|admissions?|stays?|encounters?|cases?|people|dollars?|times?|days?|hours?|minutes?)$', after, re.I))))
     if not asked: return [], []
     held_years = store.scoped('data_years')   # per warehouse; filled once from its own records
@@ -1017,49 +1131,126 @@ def years_without_data(question, db=None):
     return [y for y in asked if y not in years], held
 
 
-def unknown_filter_values(sql, params, db=None):
-    """A filter on a text value that occurs nowhere in its column ("GLP-1 agonist" when drug_class holds glp1_agonist) returns
-    zero rows that look like an answer. -> a message naming the value and the column's real values, or None. Code only.
-    Only = and IN on text are checked, and only against the tables the query reads (CTEs and unknown names are left alone);
-    NOT IN, ranges, numbers and dates are not checked."""
+# The fallback may inspect warehouse-wide category vocabulary for a scoped
+# query. It must not use that lookup to inspect patient identifiers or text.
+CATEGORY_COLUMNS = frozenset({
+    'concept', 'drug_class', 'icd10', 'icd10_category', 'snomed', 'kind',
+    'claim_type', 'final_status', 'network_status', 'version_status', 'result_status',
+    'note_type', 'note_status', 'document_type', 'source', 'stream',
+})
+
+
+def _literal_filters(sql, params, columns, categories_only):
+    """Yield (table, column, operator, value) for resolved text predicates."""
+    import sqlglot
+    from sqlglot import exp
+    from sqlglot.optimizer.scope import Scope, traverse_scope
+
+    try:
+        scopes = list(traverse_scope(sqlglot.parse_one(sql, read='sqlite')))
+    except (sqlglot.errors.ParseError, sqlglot.errors.TokenError):
+        return
+
+    def unwrap(node):
+        while isinstance(node, (exp.Alias, exp.Paren, exp.Lower, exp.Upper)):
+            node = node.this
+        return node
+
+    def bound(node, scope, visited=frozenset()):
+        node = unwrap(node)
+        if not isinstance(node, exp.Column):
+            return None
+        name, table = node.name.casefold(), node.table.casefold()
+        key = (id(scope), table, name)
+        if key in visited:
+            return None
+        found = set()
+        for alias, (_, source) in scope.selected_sources.items():
+            if table and alias.casefold() != table:
+                continue
+            if isinstance(source, exp.Table) and name in columns(source.name.casefold()):
+                found.add((source.name.casefold(), name))
+            elif isinstance(source, Scope) and isinstance(source.expression, exp.Select):
+                for index, item in enumerate(source.expression.selects):
+                    label = source.outer_columns[index] if index < len(source.outer_columns) else item.alias_or_name
+                    if label.casefold() == name:
+                        binding = bound(item, source, visited | {key})
+                    elif item.is_star:
+                        binding = bound(exp.column(name, table=getattr(item, 'table', None)), source, visited | {key})
+                    else:
+                        continue
+                    if binding:
+                        found.add(binding)
+        if len(found) == 1:
+            return next(iter(found))
+        if not found and table and scope.parent is not None:
+            return bound(node, scope.parent, visited | {key})
+        return None
+
+    def literal(node):
+        node = unwrap(node)
+        if isinstance(node, exp.Literal) and node.is_string:
+            return node.this
+        if isinstance(node, exp.Placeholder):
+            value = params.get(node.name)
+            return value.get('value') if isinstance(value, dict) else value
+        return None
+
+    supported = (exp.EQ, exp.In, exp.Like, exp.Glob, exp.NEQ) if categories_only else (exp.EQ, exp.In, exp.Like, exp.Glob)
+    for scope in scopes:
+        try:
+            for predicate in scope.find_all(*supported):
+                if not categories_only and not isinstance(predicate, exp.EQ) and (
+                        predicate.args.get('negate') or isinstance(predicate.parent, exp.Not)):
+                    continue
+                col, tests = predicate.this, [predicate.expression]
+                if isinstance(predicate, exp.In):
+                    tests = predicate.expressions  # IN (SELECT ...) has no literal list
+                elif isinstance(predicate, (exp.EQ, exp.NEQ)) and isinstance(unwrap(tests[0]), exp.Column):
+                    col, tests = tests[0], [col]
+                op = 'GLOB' if isinstance(predicate, exp.Glob) else 'LIKE' if isinstance(predicate, exp.Like) else '='
+                values = [literal(node) for node in tests]
+                values = [v for v in values if isinstance(v, str) and 0 < len(v.strip('%*?_ ')) <= 80]
+                if not values:
+                    continue
+                source = bound(col, scope)
+                if source and (not categories_only or source[1] in CATEGORY_COLUMNS):
+                    yield from ((*source, op, value) for value in values)
+        except sqlglot.errors.OptimizeError:
+            continue  # SQLite decides whether this query can run.
+
+
+def unknown_filter_values(sql, params, db=None, *, categories_only=False):
+    """Report a text predicate outside the referenced column's warehouse vocabulary."""
+    own = db is None
     conn = db or store.connect()
-    q = lambda sql_, args=(): conn.execute(sql_, args).fetchall()
-    text = ' '.join(str(sql).split())
-    read = list(dict.fromkeys(t.lower() for t in re.findall(r'\b(?:from|join)\s+"?([a-z_][a-z0-9_]*)"?', text, re.I)))
     column_tables = store.scoped('column_tables')
-    def columns(t):
-        if t not in column_tables:
-            try:
-                column_tables[t] = {c[1].lower() for c in q(f'PRAGMA table_info("{t}")')}
-            except Exception:
-                column_tables[t] = set()
-        return column_tables[t]
-    pairs = []
-    for m in re.finditer(r"(?:lower\(\s*)?(?:[a-z_][a-z0-9_]*\.)?([a-z_][a-z0-9_]*)\s*\)?\s*=\s*(?:lower\(\s*)?(?::([a-z_][a-z0-9_]*)|'([^']*)')", text, re.I):
-        pairs.append((m.group(1), params.get(m.group(2)) if m.group(2) else m.group(3)))
-    for m in re.finditer(r"(?<!not )\b(?:[a-z_][a-z0-9_]*\.)?([a-z_][a-z0-9_]*)\s+in\s*\(([^()]*)\)", text, re.I):
-        for item in re.findall(r"'([^']*)'|:([a-z_][a-z0-9_]*)", m.group(2)):
-            pairs.append((m.group(1), item[0] or params.get(item[1])))
-    # A code pattern (GLOB or LIKE) that matches nothing: "patients with a fall" counted ICD-10 W00-W19, which this warehouse never
-    # codes, and returned 0 as if nobody fell; falls are recorded only in the notes (the app's first conversations, 2026-11-17).
-    for m in re.finditer(r"(?<!not )\b(?:[a-z_][a-z0-9_]*\.)?([a-z_][a-z0-9_]*)\s+(glob|like)\s+(?::([a-z_][a-z0-9_]*)|'([^']*)')", text, re.I):
-        column, op, value = m.group(1), m.group(2).upper(), params.get(m.group(3)) if m.group(3) else m.group(4)
-        if not isinstance(value, str) or not value.strip('%*?_ ') or len(value) > 80: continue
-        tables = [t for t in read if column.lower() in columns(t)]
-        if not tables: continue
-        if any(q(f'SELECT 1 FROM "{t}" WHERE "{column}" {op} ? LIMIT 1', (value,)) for t in tables): continue
-        return (f"No row of {tables[0]}.{column} matches {op} '{value}': this warehouse does not record that in coded data, so a count "
-                'of 0 would be wrong. If the question is about something notes or documents describe, return a reading plan over the '
-                'document table instead.')
-    for column, value in pairs:
-        if not isinstance(value, str) or not value.strip() or len(value) > 80: continue
-        if re.fullmatch(r'[\d\-.:/ ]+', value): continue                     # numbers, years, months, dates
-        tables = [t for t in read if column.lower() in columns(t)]
-        if not tables: continue
-        if any(q(f'SELECT 1 FROM "{t}" WHERE lower(CAST("{column}" AS TEXT)) = lower(?) LIMIT 1', (value,)) for t in tables): continue
-        seen = q(f'SELECT DISTINCT "{column}" FROM "{tables[0]}" WHERE "{column}" IS NOT NULL LIMIT 15')
-        return f"The value '{value}' does not occur in column {column} of {tables[0]}; its values look like: " + ', '.join(str(r[0]) for r in seen)
-    return None
+
+    def columns(table):
+        if table not in column_tables:
+            quoted = '"' + table.replace('"', '""') + '"'
+            column_tables[table] = {row[1].casefold() for row in conn.execute(f'PRAGMA table_info({quoted})')}
+        return column_tables[table]
+
+    try:
+        for table, column, op, value in _literal_filters(sql, params or {}, columns, categories_only):
+            if op == '=' and re.fullmatch(r'[\d\-.:/ ]+', value) and column not in CATEGORY_COLUMNS:
+                continue
+            field = '"' + column.replace('"', '""') + '"'
+            relation = '"' + table.replace('"', '""') + '"'
+            predicate = f'lower(CAST({field} AS TEXT)) = lower(?)' if op == '=' else f'{field} {op} ?'
+            if conn.execute(f'SELECT 1 FROM {relation} WHERE {predicate} LIMIT 1', (value,)).fetchone():
+                continue
+            if op != '=':
+                return (f"No row of {table}.{column} matches {op} '{value}': this warehouse does not record that in coded data, "
+                        'so a count of 0 would be wrong. If the question is about notes or documents, return a reading plan '
+                        'over the document table.')
+            seen = conn.execute(f'SELECT DISTINCT {field} FROM {relation} WHERE {field} IS NOT NULL LIMIT 15').fetchall()
+            return f"The value '{value}' does not occur in column {column} of {table}; its values look like: " + ', '.join(str(r[0]) for r in seen)
+        return None
+    finally:
+        if own:
+            conn.close()
 
 
 def narrowed_vocabulary(question, params, db=None):
@@ -1091,6 +1282,12 @@ def normalize(recipe_id, raw, db=None):
         if kind == 'year':
             if not re.fullmatch(r'20\d{2}', text): return None
             out[name] = text
+        elif kind == 'calendar_month':
+            import calendar
+            month_names = {label.casefold(): i for i in range(1, 13) for label in (calendar.month_name[i], calendar.month_abbr[i])}
+            month = int(text) if text.isdigit() and len(text) <= 2 else month_names.get(text)
+            if month is None or not 1 <= month <= 12: return None
+            out[name] = month
         elif kind == 'month':
             if not re.fullmatch(r'20\d{2}-(0[1-9]|1[0-2])', text): return None
             out[name] = text
@@ -1202,10 +1399,17 @@ def validate(question, sql, params, columns, rows, *, grain=None, total=None, db
         missing = [g for g in grain if g not in columns]
         keys = [tuple(r[columns.index(g)] for g in grain) for r in rows] if not missing else []
         add('grain_unique', not missing and len(keys) == len(set(keys)), f"grain {grain}" + (f' missing {missing}' if missing else ''))
-    wanted = set(re.findall(r'(?<![\d-])20\d{2}(?:-\d{2})?(?![\d])', question))
+    wanted = set(re.findall(r'(?<![\d-])20\d{2}(?:-\d{2})?(?![\d])', without_kdigo_edition(question)))
     seen = sql + ' ' + ' '.join(str(v) for v in (params or {}).values())
     absent = sorted(w for w in wanted if w not in seen and w[:4] not in seen)
     add('time_window_bound', not absent, 'question periods not in the recipe: ' + ', '.join(absent) if absent else ', '.join(sorted(wanted)))
+    from . import governed
+    explicit_window = governed.explicit_window_issue(question, [(sql, params or {})])
+    if explicit_window:
+        add('explicit_date_window', False, explicit_window)
+    if db is not None and 'member_month' in sql.lower() and "-01'" in sql:
+        add('calendar_month_grain', governed.calendar_month_ranges(sql, db) == sql,
+            'A membership interval must use bounds at the storage grain of the selected source.')
     if total and total['column'] in columns:
         _, _, ref = execute(total['recipe'], {k: params[k] for k in RECIPES[total['recipe']]['params']}, db)
         got = sum(r[columns.index(total['column'])] or 0 for r in rows)

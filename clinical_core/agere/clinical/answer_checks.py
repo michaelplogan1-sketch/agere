@@ -1264,6 +1264,8 @@ def check(stack, question, graph, receipt, result, *, ledger=None, catalog=None,
     elif verdict['accept'] and audited_analyst(tier, receipt, graph):
         verdict['annotations'].append('Cross-check: replaced by the deterministic definitions audit of the analyst\'s SQL '
                                       f"({receipt['definitions_audit'].get('action')}); free-form answer.")
+    elif verdict['accept'] and tier == 'discharge_plan_reader':
+        verdict['annotations'].append('The exact discharge-plan command and the cited source wording were checked in code.')
     elif verdict['accept'] and tier in DETERMINISTIC_READERS:
         # The chart reader answers from deterministic SQL and calibrated, quote-backed note readings: a System One reading of its
         # result summary is the weak check (Codex review 2026-10-23) and refuted correct note answers; its own checks stand.
@@ -1292,7 +1294,8 @@ def check(stack, question, graph, receipt, result, *, ledger=None, catalog=None,
     run('release_drift_guard', lambda: release_drift.annotate(stack, question, graph, answer))  # QC-DRIFT: definitions that drifted this release
     run('answer_shape_review', lambda: _shape(question, graph, result, verdict, receipt))
     run('source_defect_annotation', lambda: verdict['annotations'].extend(__import__(__package__ + '.dq_detectors', fromlist=['annotate']).annotate(stack, question, graph, answer)))
-    if verdict['accept'] and not reviewed and not spec_confirmed(receipt) and not audited_analyst(tier, receipt, graph): _s1_gate.apply_check(stack, question, graph, verdict, ledger=ledger)  # System One: answers the question as asked?
+    if verdict['accept'] and tier != 'discharge_plan_reader' and not reviewed and not spec_confirmed(receipt) and not audited_analyst(tier, receipt, graph):
+        _s1_gate.apply_check(stack, question, graph, verdict, ledger=ledger)  # System One: answers the question as asked?
     from . import normalization_check as _norm  # Jev second check on the normalized codes the plan reads (annotation only)
     run('jev_normalization_check', lambda: _norm.annotate_verdict(stack, graph, answer, verdict, ledger=ledger))
     from . import answer_verifier as _av, semantic_entropy as _se, label_choice as _lc  # learned verifier, sampled-agreement entropy, score label

@@ -301,6 +301,8 @@ def handle(method, path, body=None, *, root=None, credentials=None, on_usage=Non
                 if any(k in body for k in ('clarification_response', 'answer_context_id')) or body.get('conversation_id'):
                     raise ValueError('This request cannot continue the saved analysis through another pipeline')
                 out = intent_router.handle(ws, q, answer_type=body.get('answer_type') or None)
+            from .clinical.answer_check import checked_public
+            out = checked_public(out.get('question') or q, out)
             if on_usage:
                 on_usage(ws.slug, {'question': (out.get('question') or q)[:300], 'cost_usd': out.get('cost_usd'), 'seconds': round(__import__('time').time() - t0, 2),
                                    'decision': out.get('decision'), 'context_id': (out.get('action_context') or {}).get('id')})

@@ -1,11 +1,28 @@
 """Governed definitions as code checks: each wrong reading seen on a frozen scorecard is rejected; the governed reading passes."""
 import unittest
+import sqlite3
 
 from clinical_core.agere.tiered import governed, recipes, store
 from tests.core.needs_data import needs_warehouse
 
 
 class Checks(unittest.TestCase):
+    def test_membership_range_preserves_periods_and_other_source_dates(self):
+        with sqlite3.connect(':memory:') as db:
+            db.execute('CREATE TABLE member_month (month TEXT)')
+            db.executemany('INSERT INTO member_month VALUES (?)', [('2031-01',), ('2031-02',), ('2031-03',)])
+            query = ("SELECT m.month FROM member_month AS m WHERE m.month >= '2031-01-01' "
+                     "AND m.month < '2031-03-01' ORDER BY m.month")
+            bound = governed.calendar_month_ranges(query, db)
+            self.assertEqual(db.execute(bound).fetchall(), [('2031-01',), ('2031-02',)])
+            for untouched in (query.replace("2031-01-01", "2031-01-15"),
+                              query.replace(' AND ', ' OR '),
+                              query.replace('FROM member_month AS m', 'FROM another_source AS m'),
+                              "WITH member_month AS (SELECT '2031-01-01' AS month) " + query):
+                self.assertEqual(governed.calendar_month_ranges(untouched, db), untouched)
+            db.execute("INSERT INTO member_month VALUES ('2031-02-14')")
+            self.assertEqual(governed.calendar_month_ranges(query, db), query)
+
     def wrong(self, q, sql):
         self.assertTrue(governed.check(q, sql), f'should be rejected: {sql}')
 

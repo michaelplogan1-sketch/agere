@@ -2,14 +2,22 @@ import json
 """Tiered core, no model calls: recipe matching, validation, bottle matching and promotion status, eval scoring,
 and the document-reading tier with its readers replaced by fixed judgments."""
 import os,sqlite3,tempfile,unittest
+import fcntl
 from pathlib import Path
 from unittest import mock
 from clinical_core.agere.tiered import bottles as BS,evaluate as EV,read as RD,recipes as R,router,store
 
 
 class Core(unittest.TestCase):
+    def promote_reviewed(self, bottle_store, bottle_id):
+        recipe=bottle_store.details(bottle_id)
+        review={'model':'fixture-reviewer','verdict':'confirmed'}
+        self.assertTrue(bottle_store.record_review(bottle_id,recipe['review_key'],review,{'sql':recipe['sql']}))
+        self.assertEqual(bottle_store.set_status(bottle_id,'promoted','Fixture independent review'),'promoted')
+
     @classmethod
     def setUpClass(cls):
+        cls.verify=mock.patch.object(RD,'VERIFY',False);cls.verify.start()   # these test the reading cascade itself; verification is tested in test_tiered_analyst
         cls.dir=tempfile.TemporaryDirectory();path=Path(cls.dir.name)/'semantic.sqlite3'
         db=sqlite3.connect(path)
         db.executescript('''CREATE TABLE meta(key,value);INSERT INTO meta VALUES('version','t/1'),('source_digest','abc');
@@ -33,7 +41,7 @@ class Core(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
-        cls.no_model.stop();cls.env.stop();cls.dir.cleanup();__import__('clinical_core.agere.tiered.store', fromlist=['x']).clear_caches()
+        cls.verify.stop();cls.no_model.stop();cls.env.stop();cls.dir.cleanup();__import__('clinical_core.agere.tiered.store', fromlist=['x']).clear_caches()
 
     def test_tier1_answers_a_matching_question_with_no_model_and_validates_it(self):
         out=router.answer('How many ED visits were there in 2029?',tiers=('recipes',))
@@ -61,11 +69,13 @@ class Core(unittest.TestCase):
             b=BS.Bottles(Path(d)/'b.sqlite3')
             recipe={'sql':"SELECT COUNT(*) AS n FROM utilization_event WHERE kind='inpatient' AND substr(event_date,1,4)=:year",
                     'params':{'year':{'type':'year','value':'2029'}},'grain':[],'question_template':'How many inpatient utilization events happened in {year}?'}
-            bid,why=b.add('How many inpatient utilization events happened in 2029?',recipe,{'ok':True},{'tier':'llm'});self.assertIsNone(why)
+            question='How many inpatient utilization events happened in 2029?'
+            bid,why=b.add(question,recipe,{'ok':True},{'tier':'llm','model':'fixture-author','question':question});self.assertIsNone(why)
             self.assertIsNone(b.match('How many inpatient utilization events happened in 2028?',statuses=('promoted',)))
             out=router.answer('How many inpatient utilization events happened in 2028?',tiers=('bottles',),bottles=b)
             self.assertEqual(out['status'],'unanswered')
-            b.set_status(bid,'promoted','test')
+            self.assertEqual(b.set_status(bid,'promoted','test without independent review'),'provisional')
+            self.promote_reviewed(b,bid)
             out=router.answer('How many inpatient utilization events happened in 2029?',tiers=('bottles',),bottles=b)
             self.assertEqual((out['final_tier'],out['rows']),('bottles',[[1]]))
             self.assertIsNone(b.match('How many inpatient utilization events happened in twenty29?'))
@@ -162,7 +172,9 @@ class Core(unittest.TestCase):
             b=BS.Bottles(Path(d)/'b.sqlite3')
             plan={'sql':"SELECT record_id FROM document WHERE patient_id = :patient ORDER BY 1",'params':{'patient':{'type':'text','value':'P-1'}},'grain':[],
                   'read':{'statement':'The report describes an infiltrate.','mode':'list'},'question_template':"Which of patient {patient}'s scans report an infiltrate?"}
-            bid,why=b.add("Which of patient P-1's scans report an infiltrate?",plan,{'ok':True},{'tier':'llm'});self.assertIsNone(why);b.set_status(bid,'promoted','test')
+            question="Which of patient P-1's scans report an infiltrate?"
+            bid,why=b.add(question,plan,{'ok':True},{'tier':'llm','model':'fixture-author','question':question});self.assertIsNone(why)
+            self.promote_reviewed(b,bid)
             self.assertEqual(b.match("which of patient P-1's scans report an infiltrate")[1],{'patient':'P-1'})
             a,c=self._readers()
             with a,c:out=router.answer("Which of patient P-1's scans report an infiltrate?",tiers=('bottles',),bottles=b)
@@ -252,7 +264,7 @@ class Core(unittest.TestCase):
             self.assertEqual(b.add(q,plan("SELECT 2 WHERE :year = '2029'"),{'ok':True},{'tier':'llm'}),(None,'a bottle with this pattern already exists'))
             b.set_status(bid,'rejected','test')
             self.assertEqual(b.add(q,plan("SELECT 2 WHERE :year = '2029'"),{'ok':True},{'tier':'llm'}),(bid,None))  # a rejected plan is replaced
-            hit=b.match(q);self.assertEqual((hit[0]['sql'],b.match(q,statuses=('promoted',))),("SELECT 2 WHERE :year = '2029'",None))
+            hit=b.match(q,statuses=('provisional',));self.assertEqual((hit[0]['sql'],b.match(q)),("SELECT 2 WHERE :year = '2029'",None))
 
     def test_a_follow_up_on_selected_patients_runs_inside_that_group_by_code(self):
         from clinical_core.agere.tiered import app as A,followup as F,store as ST
@@ -287,10 +299,14 @@ class Core(unittest.TestCase):
                 with wrote(['How many ED visits were there in 2029?','how many ed visits were there in 2029','Show monthly ED visits in 2029','x']):
                     self.assertEqual(C.generate(2)['new'],2)  # duplicates and unusable lines dropped
                 b=BS.Bottles(C.BOTTLES);sql="SELECT COUNT(*) AS n FROM utilization_event WHERE kind = 'ed_visit' AND substr(event_date, 1, 4) = :year"
-                plan=lambda q,t,s:b.add(q,{'sql':s,'params':{'year':{'type':'year','value':'2029'}},'grain':[],'question_template':t},{'ok':True},{'tier':'llm','question':q})[0]
+                plan=lambda q,t,s:b.add(q,{'sql':s,'params':{'year':{'type':'year','value':'2029'}},'grain':[],'question_template':t},{'ok':True},{'tier':'llm','model':'fixture-author','question':q})[0]
                 good=plan('Count ED events in 2029','Count ED events in {year}',sql);bad=plan('Count the ED events of 2029','Count the ED events of {year}',sql)
-                second=lambda s:(({'sql':s,'params':{'year':{'type':'year','value':'2029'}},'grain':[],'question_template':'x'},{'usd':0.0}))
-                with mock.patch.object(M,'llm_recipe',side_effect=[second("SELECT COUNT(*) FROM utilization_event WHERE kind='ed_visit' AND event_date LIKE :year || '%'"),second("SELECT COUNT(*) FROM utilization_event WHERE substr(event_date,1,4) = :year")]):
+                queries=iter(["SELECT COUNT(*) FROM utilization_event WHERE kind='ed_visit' AND event_date LIKE :year || '%'",
+                              "SELECT COUNT(*) FROM utilization_event WHERE substr(event_date,1,4) = :year"])
+                def second(question,*,model,examples):
+                    return ({'sql':next(queries),'params':{'year':{'type':'year','value':'2029'}},
+                             'grain':[],'question_template':'x'},{'usd':0.0,'model':model})
+                with mock.patch.object(M,'llm_recipe',side_effect=second):
                     self.assertEqual(C.confirm(),{'confirmed':1,'unconfirmed':1})
                 status={x['id']:x['status'] for x in BS.Bottles(C.BOTTLES).full()};self.assertEqual((status[good],status[bad]),('confirmed','provisional'))
                 self.assertEqual(C.merge(),{'merged as provisional':1})
@@ -321,7 +337,10 @@ class Core(unittest.TestCase):
         finally:
             for c in common:c.stop()
         with tempfile.TemporaryDirectory() as d,mock.patch.object(LN,'OUT',Path(d)),mock.patch.object(LN,'LOCK',Path(d)/'lock'):
-            (Path(d)/'lock').write_text('1');self.assertEqual(LN.auto(),{'decision':'already_running'});self.assertFalse(LN.spawn_auto())
+            with LN.LOCK.open('a') as worker:
+                fcntl.flock(worker,fcntl.LOCK_EX | fcntl.LOCK_NB)
+                self.assertEqual(LN.auto(),{'decision':'already_running'})
+                self.assertFalse(LN.spawn_auto())
 
     def test_medication_reasons_are_typed_judgments_on_passages_code_finds(self):
         from clinical_core.agere.tiered import reasons as RS,split as SP
@@ -343,21 +362,14 @@ class Core(unittest.TestCase):
         self.assertIsNone(RS.by_code({'text':'carvedilol 12.5 mg tablet: reports use on 0 of 14 days. Reports running out.'}))
         parts,how=SP.known("Why isn't patient P-HF07 on all four GDMT pillars?");self.assertEqual((len(parts),how['usd']),(4,0.0));self.assertIsNone(SP.known('Why is the sky blue?'))
 
-    def test_narrative_numbers_come_only_from_the_result_and_a_bad_text_is_discarded(self):
+    def test_narrative_uses_computed_cells_and_sums_only_a_reconciled_total(self):
         from clinical_core.agere.tiered import narrative as N
         cols,rows=['month','events'],[['2029-01',120],['2029-02',95],['2029-03',1430]]
-        f=N.facts(cols,rows);self.assertEqual((f['events']['total'],f['events']['highest'],f['events']['lowest']['row']),(1645,{'value':1430,'row':'2029-03'},'2029-02'))
-        with mock.patch.object(N.models,'_claude',side_effect=AssertionError('one row needs no model')):
-            self.assertEqual(N.write('How many?',['events'],[[1501]]),('events: 1,501.',{'by':'code','usd':0.0,'tokens':0}))
-            self.assertIn('2 of the 18 documents read state it',N.write('q',['a','b','c','d'],[[18,2,16,0]],{'mode':'count'},'X.')[0])
-        said=lambda text:mock.patch.object(N.models,'_claude',return_value=('{"summary": "%s"}'%text,{'usd':0.001,'tokens':40}))
-        with said('ED visits in 2029 totalled 1,645 across 3 months, peaking in 2029-03 at 1,430.'):
-            text,how=N.write('Show monthly ED visits in 2029',cols,rows);self.assertEqual(how['by'],'small_model');self.assertIn('1,645',text)
-        for bad in ('Visits rose 87% to 1,430 in 2029-03 after 120 in 2029-01.','About 1,600 visits in total were recorded across the three months shown.'):
-            with said(bad):
-                text,how=N.write('Show monthly ED visits in 2029',cols,rows)
-                self.assertEqual(how['by'],'code');self.assertIn('discarded',how['small_model']);self.assertIn('Total events: 1,645',text)
-        self.assertEqual(N.unsupported_numbers('rate 0.1234 over 2 rows','q',['p','rate'],[['a',0.1234],['b',0.2]],{'rows':2}),[])
+        self.assertEqual(N.by_code(['events'],[[1501]]),'events: 1,501.')
+        self.assertIn('2 of the 18 documents read state it',N.by_code(['a','b','c','d'],[[18,2,16,0]],{'mode':'count'},'X.'))
+        self.assertEqual(N.by_code(cols,rows),'3 rows. Highest events: 1,430 (2029-03).')
+        self.assertEqual(N.by_code(cols,rows,reconciled_total='events'),
+                         '3 rows. Total events: 1,645. Highest events: 1,430 (2029-03).')
 
     def test_eval_scoring_ignores_names_and_order_but_not_values_or_row_count(self):
         ref=[['a',1],['b',2]]

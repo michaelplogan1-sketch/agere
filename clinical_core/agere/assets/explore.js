@@ -1,43 +1,31 @@
 /* Presentation and navigation over the existing warehouse and saved-answer APIs. */
-const uiPaths={
- compass:'<circle cx="12" cy="12" r="9"/><path d="m16 8-3 5-5 3 3-5 5-3z"/>',
- folder:'<path d="M3 7V5h6l2 2h10v13H3z"/>',
- board:'<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16M15 4v16M6 8v5M12 8v8M18 8v3"/>',
- database:'<ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v14c0 4 16 4 16 0V5M4 12c0 4 16 4 16 0"/>',
- activity:'<path d="M3 17V7m6 10V4m6 13v-7m6 7V2M2 21h20"/>',
- search:'<circle cx="10" cy="10" r="6"/><path d="m15 15 6 6"/>',
- users:'<circle cx="9" cy="8" r="3"/><path d="M3 21v-3a6 6 0 0 1 12 0v3M17 5a3 3 0 0 1 0 6M21 21v-3a6 6 0 0 0-3-5"/>',
- cost:'<path d="M12 2v20M17 6H9a4 4 0 0 0 0 8h6a3 3 0 0 1 0 6H6"/>',
- clock:'<circle cx="12" cy="12" r="9"/><path d="M12 7v6l4 2"/>',
- curve:'<path d="M3 3v18h18M6 7h4v4h4v5h6"/>',
- check:'<path d="m12 3 8 3v6c0 5-8 9-8 9s-8-4-8-9V6zM8 12l3 3 5-6"/>',
- file:'<path d="M14 3H5v18h14V8zM14 3v6h5M8 13h8M8 17h5"/>'
-};
-function uiIcon(name){return '<svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true">'+(uiPaths[name]||uiPaths.file)+'</svg>'}
-function hydrateUI(){document.querySelectorAll('[data-ui-icon]').forEach(e=>e.innerHTML=uiIcon(e.dataset.uiIcon))}
 const ideas=[
  {topic:'Costs',title:'Review population performance',detail:'Choose contract inputs, compare cost and quality, and prepare review work.',question:'Show contract performance',icon:'check',color:'mint'},
- {topic:'Costs',title:'Where is the money going?',detail:'Compare allowed cost per member, by coverage.',question:'What was allowed PMPM by coverage in 2029?',icon:'cost',color:'mint'},
- {topic:'Patients',title:'Find the right population',detail:'Combine conditions, exclusions, and care teams.',question:'Count patients with diabetes and without CKD by PCP',icon:'users',color:'blue'},
+ {topic:'Costs',title:'Compare cost by coverage',detail:'Compare allowed cost per member, by coverage.',question:'What was allowed PMPM by coverage in 2029?',icon:'cost',color:'mint'},
+ {topic:'Patients',title:'Identify a patient population',detail:'Combine conditions, exclusions, and care teams.',question:'Count patients with diabetes and without CKD by PCP',icon:'users',color:'blue'},
  {topic:'Operations',title:'Understand missed visits',detail:'Explore appointment patterns across practices.',question:'Count appointments where kept = 0 by practice',icon:'clock',color:'peach'},
- {topic:'Outcomes',title:'Look beyond a single number',detail:'Explore readmissions over time, by coverage.',question:'Show a Kaplan-Meier readmission curve after discharge during 2029, grouped by coverage, out to 90 days.',icon:'curve',color:'lavender'},
+ {topic:'Outcomes',title:'Compare readmission trends',detail:'Explore readmissions over time, by coverage.',question:'Show a Kaplan-Meier readmission curve after discharge during 2029, grouped by coverage, out to 90 days.',icon:'curve',color:'lavender'},
  {topic:'Costs',title:'Investigate claim denials',detail:'Compare denied claims across payers.',question:'Count claims where ever_denied = 1 in 2029 by payer',icon:'file',color:'rose'},
- {topic:'Operations',title:'Turn a finding into a next step',detail:'Build a capacity-limited review worklist.',question:'Which patients should care managers call if we have 10 slots?',icon:'board',color:'sand'}
+ {topic:'Operations',title:'Prepare a review worklist',detail:'Build a capacity-limited review worklist.',question:'Which patients should care managers call if we have 10 slots?',icon:'board',color:'sand'}
 ];
 let savedAnalyses=[],sourceAtlas=null,sourceError=null,currentPage='explore',activeContext=null,activeTab='overview',lastDialogFocus=null,conversationEpoch=0;
 function showPage(name,focus=false){
  if(!['explore','gallery','saved','patients','data','program'].includes(name))name='explore';
  currentPage=name;document.body.dataset.page=name;
  ['explore','gallery','saved','patients','data','program'].forEach(n=>$('#page-'+n).hidden=n!==name);
- document.querySelectorAll('.app-nav [data-page]').forEach(e=>{if(e.dataset.page===name)e.setAttribute('aria-current','page');else e.removeAttribute('aria-current')});
- $('#page-name').textContent={explore:'Ask your data',gallery:'Gallery',saved:'Saved answers',patients:'Patients',data:'Sources',program:'CKD program'}[name];
+ document.querySelectorAll('.wc-shell-links [data-page], .wc-shell-links [data-app-link=program]').forEach(e=>{if((e.dataset.page||e.dataset.appLink)===name)e.setAttribute('aria-current','page');else e.removeAttribute('aria-current')});
+ const title={explore:'Ask your data',gallery:'Gallery',saved:'Saved answers',patients:'Patient populations',data:'Sources',program:'CKD program example'}[name];
+ $('#page-name').textContent=title;document.title='Wollstonecraft · '+title;
+ $('.skip-link').href=name==='explore'?'#q':'#main';
  if(name==='gallery')loadGallery(true).catch(()=>{});if(name==='saved')renderSaved();if(name==='data')loadSources();if(name==='patients')renderPatientLibrary();syncAppLinks();
  if(focus){$('#main').focus({preventScroll:true});window.scrollTo({top:0,behavior:'instant'})}
 }
+function currentContextId(){
+ const id=activeContext?.id||new URLSearchParams(location.search).get('context');
+ return /^ANS-[0-9a-f]{24}$/.test(id||'')?id:null;
+}
 function syncAppLinks(){
- const id=activeContext?.id,valid=/^ANS-[0-9a-f]{24}$/.test(id||'');
- const routes={work:'/action-center',deliverables:'/ask#gallery',review:'/learn'};
- document.querySelectorAll('[data-app-link]').forEach(a=>{const [path,fragment]=routes[a.dataset.appLink].split('#');a.href=path+(valid?'?context='+encodeURIComponent(id):'')+(fragment?'#'+fragment:'')});
+ workspaceNavigation.context(currentContextId());
 }
 function renderPatientLibrary(){
  const picker=$('#patient-library-answer'),turn=state.turns[state.active],answer=turn?.data?.answer||{};
@@ -109,15 +97,33 @@ function updateScopeNote(){
  $('#scope-note').textContent=unavailable?'This saved answer has no conversation link. Start a new conversation to ask a question.':state.cid?'Follow-ups stay in this conversation. Start a new conversation for a fresh context.':'Ask in your own words. Include the population and period when they matter.';
  $('#askb').disabled=unavailable||state.busy;$('#q').readOnly=unavailable||state.busy;
 }
+function transcriptTurn(row){
+ const summary=row.answer_summary||{};
+ return {question:row.question,resolved:row.resolved_question,error:row.error||null,summary:summary.headline||'',
+  status:summary.status,action_context:summary.action_context,
+  ...(summary.clarification?{data:{answer:summary,clarification:summary.clarification}}:{})};
+}
+function verifiedConversationTurns(thread,cid,contextId){
+ const turns=thread?.turns;
+ if(thread?.id!==cid||turns?.at(-1)?.answer_summary?.action_context?.id!==contextId)return null;
+ return turns.slice(0,-1).map(transcriptTurn);
+}
 async function openSavedContext(id){
- const epoch=++conversationEpoch;
+ const epoch=++conversationEpoch,previousCid=state.cid;
  setResultMode(true);$('#answer').innerHTML='<div class="working-state"><div class="working-title"><span class="working-ring"></span>Opening saved analysis…</div></div>';
  try{
   const d=await fetchJSON('/api/stack/action-context?context='+encodeURIComponent(id));if(epoch!==conversationEpoch)return;
-  const c=d.context;state.cid=d.conversation?.id||c.conversation_id||null;store.set('agere-conversation',state.cid);
+  const c=d.context,savedCid=d.conversation?.id||c.conversation_id||null,candidateCid=savedCid||previousCid;
+  let previousTurns=null;
+  if(!c.stale&&!c.invalidated&&candidateCid){
+   const thread=await fetchJSON('/api/stack/conversation?id='+encodeURIComponent(candidateCid)).catch(()=>null);
+   if(epoch!==conversationEpoch)return;
+   previousTurns=verifiedConversationTurns(thread,candidateCid,c.id);
+  }
+  state.cid=previousTurns?candidateCid:savedCid;store.set('agere-conversation',state.cid);
   const t={question:c.original_question||c.question,resolved:c.question,archive:true,savedConversationUnavailable:!state.cid||c.stale||c.invalidated,archiveBlocked:c.stale||c.invalidated,data:{workflow:d.workflow?.steps||[],review_programs:d.programs||{},patient_profiles:c.patient_profiles||{},source:c.source,answer:c.answer,tiered_core:c.tiered_core,cost_receipt:c.cost_receipt,cost_telemetry:c.cost_telemetry,verification_progress:c.verification_progress,graph:c.graph,results:c.results,planner_receipt:c.planner_receipt,planning_economics:c.planning_economics,action_context:{id:c.id,stale:c.stale,invalidated:c.invalidated,source_review_required:c.source_review_required,supports_patient_work:c.supports_patient_work,supports_evidence_review:c.supports_evidence_review,patients:c.patient_ids.length,input_patients:c.input_patients,result_scope_available:c.result_scope_available,population_scopes:c.population_scopes,population_scope_discovery_available:c.population_scope_discovery_available},new_paid_api_calls:c.planner_receipt?.new_paid_api_calls}};
   t.archiveNotice=c.invalidated?'This saved answer was invalidated. Its history is available, but it cannot be used for new work or scoped follow-ups.':c.stale?'The warehouse has changed since this answer. Start a new analysis to use current data.':null;
-  state.turns=[t];renderTurn(0);
+  state.turns=[...(previousTurns||[]),t];renderTurn(state.turns.length-1);
  }catch(e){if(epoch!==conversationEpoch)return;$('#answer').innerHTML='<h2 class="headline">This analysis couldn’t open.</h2><p>'+esc(e.message)+'</p><button class="btn" data-page="saved">Back to saved analyses</button>'}
 }
 function showAnswerTab(name){
@@ -156,7 +162,12 @@ function setupExplorer(){
  document.addEventListener('click',e=>{
   const b=e.target.closest('button[data-page],a[data-page],[data-topic],[data-idea],[data-close-dialog],[data-answer-tab],[data-reload-saved],[data-reload-sources],[data-source-question]');
   if(!b)return;
-  if(b.dataset.page){showPage(b.dataset.page,true);history.replaceState(null,'','/ask'+(activeContext?'?context='+encodeURIComponent(activeContext.id):'')+(b.dataset.page==='explore'?'':'#'+b.dataset.page))}
+  if(b.dataset.page){
+   const page=b.dataset.page,id=currentContextId(),url=workspaceHref('/ask'+(page==='explore'?'':'#'+page),id);
+   if(id&&!activeContext&&['explore','patients'].includes(page)){
+    openSavedContext(id).then(()=>{showPage(page,true);history.replaceState(null,'',url)});
+   }else{showPage(page,true);history.replaceState(null,'',url)}
+  }
   if(b.dataset.topic)renderIdeas(b.dataset.topic);
   if(b.dataset.idea!=null)draftQuestion(ideas[Number(b.dataset.idea)].question);
   if(b.dataset.closeDialog)$('#'+b.dataset.closeDialog).close();
@@ -168,7 +179,8 @@ function setupExplorer(){
  document.addEventListener('input',e=>{if(e.target.id==='result-search')renderResultData(e.target.value)});
  document.addEventListener('change',e=>{if(e.target.id==='result-all-columns')renderResultData($('#result-search').value)});
  document.addEventListener('click',e=>{
-  const b=e.target.closest('[data-open-answer-tab],[data-record-toggle],[data-record-page]');if(!b)return;
+  const b=e.target.closest('[data-open-answer-tab],[data-record-toggle],[data-record-page],[data-focus-composer]');if(!b)return;
+  if(b.hasAttribute('data-focus-composer')){$('#q').focus();$('#q').scrollIntoView({block:'center'});return}
   if(b.dataset.openAnswerTab){showAnswerTab(b.dataset.openAnswerTab);$('#tab-'+b.dataset.openAnswerTab).focus();$('#tab-'+b.dataset.openAnswerTab).scrollIntoView({block:'start',behavior:'smooth'})}
   if(b.dataset.recordToggle){const row=document.getElementById(b.dataset.recordToggle),open=b.getAttribute('aria-expanded')!=='true';b.setAttribute('aria-expanded',String(open));row.hidden=!open;b.textContent=open?'Hide details':'View details'}
   if(b.dataset.recordPage!=null){renderResultData($('#result-search').value,+b.dataset.recordPage);$('#result-data').scrollIntoView({block:'start',behavior:'smooth'})}
@@ -235,6 +247,7 @@ function setupExplorer(){
  $('#patient-library-back').onclick=()=>{showPage('explore',true);history.replaceState(null,'','/ask?context='+encodeURIComponent(activeContext.id))};
  const params=new URLSearchParams(location.search),initialPage=location.hash.slice(1)||'explore',patient=params.get('patient');
  if(params.get('app')==='ckd'){openCommandCenter(params.get('context'));return}
+ if(params.get('new')==='1'){newConversation();return}
  if(params.get('draft')){draftQuestion(params.get('draft'));return}
- if(initialPage==='gallery'){showPage('gallery');if(params.get('artifact'))loadGallery().then(()=>openCreation(params.get('context'),params.get('artifact'))).catch(()=>{});}else if(params.get('context'))openSavedContext(params.get('context')).then(()=>{showPage(initialPage);const url=new URL(location.href);url.hash=initialPage==='explore'?'':initialPage;if(patient)url.searchParams.set('patient',patient);history.replaceState(null,'',url);if(patient&&initialPage==='patients')state.patientLibrary?.openPatient(patient)});else{loadConversation();showPage(initialPage)}
+ if(initialPage==='gallery'&&(!params.get('context')||params.get('artifact'))){showPage('gallery');if(params.get('artifact'))loadGallery().then(()=>openCreation(params.get('context'),params.get('artifact'))).catch(()=>{});}else if(params.get('context'))openSavedContext(params.get('context')).then(()=>{showPage(initialPage);const url=new URL(location.href);url.hash=initialPage==='explore'?'':initialPage;if(patient)url.searchParams.set('patient',patient);history.replaceState(null,'',url);if(patient&&initialPage==='patients')state.patientLibrary?.openPatient(patient)});else{loadConversation();showPage(initialPage)}
 }

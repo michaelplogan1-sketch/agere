@@ -49,6 +49,13 @@ async function openCreation(context,id){
 }
 function requestedOutputs(t){
  const steps=t.data?.workflow||[],context=t.data?.action_context?.id;if(!steps.length||!context)return '';
+ const hfStarts=steps.filter(s=>s.start_hf_review===true);
+ if(hfStarts.length){
+  return '<section class="answer-creations"><div class="section-row"><h3>Simulated follow-up</h3><a class="text-button" href="/action-center?context='+encodeURIComponent(context)+'">Open work board ↗</a></div>'+
+   hfStarts.map(s=>'<div class="output-row"><span class="output-symbol" aria-hidden="true">↗</span><div><strong>'+esc(s.title)+'</strong><small>'+
+    esc(s.status==='ready'?fmt(s.agents_started,0)+' started · '+fmt(s.simulated_reached,0)+' awaiting consent · '+fmt(s.needs_attention,0)+' need an ownership review':s.reason||fieldLabel(s.status))+
+    '</small></div><span class="output-status">'+esc(fieldLabel(s.status))+'</span></div>').join('')+'</section>';
+ }
  return '<section class="answer-creations" data-answer-creations><div class="section-row"><h3>Created from this answer</h3><button class="text-button" data-page="gallery">View gallery ↗</button></div>'+steps.map(s=>'<div class="output-row"><span class="output-symbol" aria-hidden="true">'+(s.kind==='deliverable'?'▤':'↗')+'</span><div><strong>'+esc(s.title)+'</strong><small>'+esc(s.kind==='deliverable'?(s.generation==='saved_report'?'Saved report':s.status==='ready'?'Saved page':fieldLabel(s.status)):fieldLabel(s.kind)+' · '+fieldLabel(s.status))+'</small></div>'+(s.deliverable_id&&s.status==='ready'?'<button class="btn small" data-gallery-open="'+esc(s.deliverable_id)+'" data-gallery-context="'+esc(context)+'">Open ↗</button>':'<span class="output-status">'+esc(s.status==='ready'?'Prepared':fieldLabel(s.status||'Not created'))+'</span>')+(/\bckd\b/i.test(s.title+' '+(s.quote||''))&&/program|nephrolog/i.test(s.title+' '+(s.quote||''))?'<a class="btn small" href="/ask?app=ckd&context='+encodeURIComponent(context)+'#program">Program workspace ↗</a>':'')+'</div>').join('')+'</section>';
 }
 function setupGallery(){

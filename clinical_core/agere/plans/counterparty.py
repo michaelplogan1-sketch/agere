@@ -37,6 +37,23 @@ PATHWAY_STEPS = {'safety_check', 'dose_step_proposal', 'prescription', 'patient_
                  'device_activation', 'home_lab_draw', 'readings_window', 'escalation', 'monitoring_review'}
 PATHWAY_COUNTERPARTIES = {'safety_check': ('sim:lab_vitals_feed', 'latest labs and vitals (workspace data)'),
                           'escalation': ('sim:care_team_inbox', 'care-team inbox')}
+A1C_DEMO_STEPS = {
+    'a1c_clinician_approval': ('approved', 'Simulated clinician approves the home testing option.'),
+    'a1c_kit_delivery': ('delivered', 'Simulated home-use A1c kit delivery.'),
+    'a1c_result_receipt': ('result_received', 'Simulated result receipt. No laboratory value was written to the chart.'),
+    'a1c_pcp_handoff': ('acknowledged', 'Simulated PCP acknowledgement of the result and medication review request.'),
+    'a1c_pcp_disposition': ('disposition_recorded', 'Simulated PCP review disposition recorded.'),
+}
+HF_REVIEW_DEMO_STEPS = {
+    'answer_demo_hf_lab': {
+        'hf_lab_plan_review': ('approved', 'Simulated clinician approves a lab follow-up plan.'),
+        'hf_lab_result_receipt': ('result_received', 'Simulated result receipt. No lab value was added to source evidence.'),
+    },
+    'answer_demo_hf_device': {
+        'hf_device_review_request': ('acknowledged', 'Simulated cardiology team accepts the request to review device evidence.'),
+        'hf_device_disposition': ('disposition_recorded', 'Simulated cardiology disposition records evidence still needed for device review.'),
+    },
+}
 
 
 def uniform(*parts):
@@ -122,6 +139,16 @@ class SimulatedCounterparty:
 
     def _dispose(self, step, attempt, u, request):
         r = self.rates
+        hf_review = HF_REVIEW_DEMO_STEPS.get(self.program['id'], {}).get(step)
+        if hf_review:
+            outcome, reason = hf_review
+            return outcome, reason, None, [], None
+        if self.program['id'] == 'answer_demo_home_a1c' and step in A1C_DEMO_STEPS:
+            recipient = request.get('to')
+            if step in ('a1c_pcp_handoff', 'a1c_pcp_disposition') and not recipient:
+                return 'pcp_missing', 'The source roster does not identify the responsible PCP.', None, [], None
+            outcome, reason = A1C_DEMO_STEPS[step]
+            return outcome, reason, None, [], {'to': recipient} if recipient else None
         if step == 'patient_outreach':
             p, mods = self.p('reach', self.outreach.get('p_reach', 0.5))
             return ('reached', 'patient answered and spoke with the program', p, mods, None) if u < p else \

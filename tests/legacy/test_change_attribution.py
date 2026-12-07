@@ -46,6 +46,13 @@ class Model(unittest.TestCase):
         self.assertEqual(a['attribution'], 'local_feed')
         self.assertGreater(a['probabilities']['local_feed'], 0.9)
 
+    def test_baseline_adjustment_counts_every_testable_cell(self):
+        baseline=self.rep['simple_baseline']
+        self.assertEqual(baseline['tested_cells'],len(self.g)*len(self.s)*len(self.rep['window_months']))
+        flagged=self.by[('g4','s3',self.m[-3])]['stable_count_comparison']
+        self.assertGreaterEqual(flagged['adjusted_p_value'],flagged['p_value'])
+        self.assertGreater(flagged['baseline_days'],flagged['report_days'])
+
     def test_no_change_no_anomalies(self):
         r = np.random.default_rng(5)
         mu = np.exp(r.normal(4, 0.5, (5, 4)))[:, :, None] * np.ones(20)
@@ -63,8 +70,8 @@ class Warehouse(unittest.TestCase):
     def fixture(self, outage=True):
         tmp = tempfile.TemporaryDirectory(); self.addCleanup(tmp.cleanup)
         db = sqlite3.connect(Path(tmp.name) / 'semantic.sqlite3')
-        db.executescript('CREATE TABLE record(record_id TEXT, patient_id TEXT, stream TEXT, event_date TEXT, organization_id TEXT, payload TEXT);'
-                         'CREATE TABLE member_month(patient_id TEXT, month TEXT, line_of_business TEXT);')
+        db.executescript('CREATE TABLE record(record_id TEXT, patient_id TEXT, stream TEXT, event_date TEXT, organization_id TEXT, payload TEXT, available_date TEXT);'
+                         'CREATE TABLE member_month(record_id TEXT, patient_id TEXT, month TEXT, line_of_business TEXT);')
         r = np.random.default_rng(1); rows = []; n = 0
         months = C.months_for('2030-05-27', 3, 18)
         for pr in range(4):
@@ -76,7 +83,7 @@ class Warehouse(unittest.TestCase):
                         if outage and st == 'labs' and mi == len(months) - 1: lam = 0.3
                         for _ in range(r.poisson(lam)):
                             rows.append((f'r{n}', pid, st, f'{m}-10', f'WH-PRACTICE-{pr}', '{}')); n += 1
-        db.executemany('INSERT INTO record VALUES(?,?,?,?,?,?)', rows); db.commit(); db.close()
+        db.executemany('INSERT INTO record VALUES(?,?,?,?,?,?,?)', [(*r,r[3]) for r in rows]); db.commit(); db.close()
         return tmp.name
 
     def test_execute_attributes_lab_outage(self):
@@ -85,6 +92,38 @@ class Warehouse(unittest.TestCase):
         self.assertTrue(all(a['attribution'] == 'source_outage' and a['stream'] == 'labs' for a in r['anomalies']))
         ans = C.answer(r, {'coverage': 'supported_observation'}, 'q')
         self.assertIn('feed outage', ans['value'])
+
+    def test_historical_analysis_excludes_late_arrivals_and_new_report_groups(self):
+        path=self.fixture()
+        with sqlite3.connect(Path(path)/'semantic.sqlite3') as db:
+            db.executemany('INSERT INTO record VALUES (?,?,?,?,?,?,?)',[
+                (f'late-{i}','P0-0','labs','2030-04-10','WH-PRACTICE-0','{}','2030-06-08') for i in range(100)
+            ]+[
+                (f'new-{i}',f'N{i}','labs','2030-04-10','WH-PRACTICE-NEW','{}','2030-04-10') for i in range(100)
+            ])
+        result=C.execute(path,None,{'focus_streams':['labs'],'group_by':'source_system'},'2030-05-27')
+        self.assertNotIn('WH-PRACTICE-NEW',result['groups'])
+        self.assertIn('WH-PRACTICE-NEW',result['source_scope']['omitted_low_volume_groups'])
+        wanted=next(row for row in result['anomalies'] if row['group']=='WH-PRACTICE-0' and row['stream']=='labs')
+        self.assertLess(wanted['observed'],30)
+        cited=wanted['evidence']['observed_record_ids']
+        self.assertEqual(wanted['observed'],len(cited))
+        with sqlite3.connect(Path(path)/'semantic.sqlite3') as db:
+            expected=[r[0] for r in db.execute("SELECT record_id FROM record WHERE stream='labs' AND organization_id='WH-PRACTICE-0' "
+                      "AND event_date LIKE '2030-04-%' AND available_date<='2030-05-27' ORDER BY record_id")]
+        self.assertEqual(cited,expected)
+
+    def test_missing_requested_stream_cannot_substitute_another(self):
+        with self.assertRaisesRegex(ValueError,'requested source streams'):
+            C.execute(self.fixture(),None,{'streams':['imaging_reports']},'2030-05-27')
+
+    def test_unassigned_patient_records_keep_the_same_group_in_citations(self):
+        path=self.fixture()
+        with sqlite3.connect(Path(path)/'semantic.sqlite3') as db:
+            db.execute("UPDATE record SET organization_id='NO-HOME-ORG' WHERE patient_id LIKE 'P0-%'")
+        result=C.execute(path,None,{'focus_streams':['labs']},'2030-05-27')
+        anomaly=next(row for row in result['anomalies'] if row['group']=='no_home_practice')
+        self.assertEqual(anomaly['observed'],len(anomaly['evidence']['observed_record_ids']))
 
     def test_monitor_annotation_never_raises(self):
         out = C.annotate_monitor({'feeds': [{'stream': 'labs'}]}, self.fixture(), '2030-05-27')
@@ -100,6 +139,12 @@ class Warehouse(unittest.TestCase):
 
 
 class Routes(unittest.TestCase):
+    def test_explicit_iso_date_range_is_bound_without_recent_month_substitution(self):
+        q='Was the drop in lab volume real or a feed outage from 2030-02-01 through 2030-04-30?'
+        graph,_=C.route(q,None,'2030-05-27')
+        self.assertEqual(graph['nodes'][0]['parameters']['period'],{'start':'2030-02-01','end':'2030-04-30'})
+        self.assertIsNone(C.route(q+' Compare with 2029.',None,'2030-05-27'))
+
     def test_acceptance_and_no_stealing(self):
         from clinical_core.agere.clinical.local_compiler import compile as lc
         prof = json.loads((STACK / 'source-profile.json').read_text()) if (STACK / 'source-profile.json').exists() else {}

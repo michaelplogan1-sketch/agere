@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en" data-theme="light"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Patient charts · Wollstonecraft</title>
+<style>/* CHART_CSS */</style>
+</head><body>
+<main id="main" class="chart-workspace" data-chart-source="{{chart_identity}}">
+ <nav class="chart-source-links" aria-label="Chart sources">
+  <span>Registered charts</span>{{source_links}}
+ </nav>
+ <header class="chart-intro">
+  <div><h1>{{chart_title}}</h1><p>{{chart_description}}</p></div>
+  <a class="wc-control" href="{{atlas_path}}">Open chart source <span aria-hidden="true">↗</span></a>
+ </header>
+ <form id="chart-question" class="chart-composer">
+  <label for="q">Question for this chart</label>
+  <textarea id="q" rows="2" maxlength="2000" required>{{chart_example}}</textarea>
+  <div class="chart-composer-footer"><span>Scope: this chart only</span><button class="wc-control wc-primary" type="submit">Ask this chart <span aria-hidden="true">↑</span></button></div>
+ </form>
+ <p id="chart-status" class="chart-status" role="status"></p>
+ <article id="chart-answer" class="chart-answer" aria-labelledby="heading" hidden>
+  <header><p id="chart-original" class="chart-original"></p><h2 id="heading"></h2></header>
+  <div class="chart-answer-body">
+   <p id="result" class="chart-answer-text"></p>
+   <div id="chart-limits" class="chart-limits" hidden><h3>Limits of this answer</h3><ul></ul></div>
+   <form id="resume" class="chart-continuation" hidden>
+    <h3>Continue the original question</h3><p id="resumePrompt"></p><div id="choices"></div>
+    <label for="detail">Clarification</label><div class="chart-continuation-controls"><input id="detail" type="text" maxlength="1000"><button class="wc-control wc-primary" type="submit">Continue with saved evidence</button></div>
+   </form>
+  </div>
+  <section id="chart-evidence" class="chart-evidence" aria-labelledby="chart-evidence-title" hidden>
+   <h3 id="chart-evidence-title">Evidence</h3><div id="rows"></div>
+  </section>
+  <div class="chart-receipt"><small id="cost"></small></div>
+ </article>
+</main>
+<script>/* CHART_JS */</script>
+</body></html>

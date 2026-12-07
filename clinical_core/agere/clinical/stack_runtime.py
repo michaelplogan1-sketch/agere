@@ -16,6 +16,9 @@ class Stack:
     shared_request_planning = True
     def __init__(self,path,*,allow_live=False,rerank=True):
         from .warehouse_concurrency import configure
+        if allow_live:
+            from . import semantic_layer
+            semantic_layer.ensure(path)
         self.database_concurrency=configure(path)
         self.path=Path(path);self.retriever=Retriever(path,rerank=rerank);self.allow_live=allow_live
         self.receipts=self.path/'provider-receipts';self.receipts.mkdir(exist_ok=True)
@@ -282,10 +285,13 @@ class Stack:
             if pending is not None:pending.cancel()  # an execution error: the started check is not needed
             ledger.close()
     def ask(self,question,*,live=False):
-        if not live:return {'schema':VERSION,'synthetic':True,'question':question,'route':'local_retrieval',
+        from . import ask_context, answer_release
+        from .answer_check import checked_public
+        if not live:return checked_public(question, {'schema':VERSION,'synthetic':True,'question':question,'route':'local_retrieval',
                             'retrieval':self.retriever.search(question),'new_paid_api_calls':0,
-                            'scope':'Ranked evidence examples. Use economical planning to select supported analytic operations.'}
-        return self.compose(question)
+                            'scope':'Ranked evidence examples. Use economical planning to select supported analytic operations.'})
+        with ask_context.request(self, question) as context:
+            return answer_release.finalize(question, self.compose(question), context)
     def synthesize_context(self,context_id):
         from .reconciliation import synthesize_context as synthesize
         ledger=BudgetLedger(default_ledger_path())

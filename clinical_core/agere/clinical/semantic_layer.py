@@ -8,6 +8,7 @@ systems and label variants), and measurement values carry both the received
 value/unit and the canonical unit conversion.
 """
 from collections import defaultdict
+from contextlib import closing
 from pathlib import Path
 import hashlib, json, os, re, sqlite3, time
 
@@ -704,6 +705,10 @@ def _standards(out, people):
     out.execute("""UPDATE measurement SET (loinc, reference_range, abnormal_flag) =
                      (SELECT l.loinc, l.rr, l.flag FROM lab_codes l WHERE l.record_id = measurement.record_id)
                    WHERE source_table = 'labs' AND record_id IN (SELECT record_id FROM lab_codes)""")
+    out.execute("""UPDATE measurement AS m SET loinc=(
+                       SELECT json_extract(r.payload,'$.source_vital_observations.'||m.name||'.loinc')
+                       FROM record r WHERE r.record_id=m.record_id AND r.patient_id=m.patient_id)
+                   WHERE m.source_table='vitals' AND m.loinc IS NULL""")
     out.execute("UPDATE measurement SET loinc_source = 'source' WHERE loinc IS NOT NULL")
     out.executescript("""
     CREATE TABLE encounter_diagnosis(encounter_id TEXT, patient_id TEXT, rank INTEGER, icd10 TEXT, type TEXT, record_id TEXT,
@@ -1288,6 +1293,12 @@ def build(path):
                         [(c, k, pid, n, f, l) for (c, k, pid), (n, f, l) in cp.items()])
         out.executescript(INDEXES)
         out.execute("CREATE INDEX record_patient_stream ON record(patient_id, stream)")
+        meta = json.loads((path / 'run.json').read_text())
+        warehouse = path.parent / 'warehouse.sqlite3'
+        from . import adjudication_history, fill_events
+        history = adjudication_history.has_history(warehouse)
+        retired = (_retired_source_records(out, warehouse, meta['snapshot']['release'])
+                   if history and meta.get('schema') == 'agere-native-stack/1' else None)
         _standards(out, people)  # source standard codes first: the dictionary in _normalize only fills their gaps
         _derived(out)  # after indexes: derived entities read the record table by stream and patient
         _deaths(out)
@@ -1295,7 +1306,6 @@ def build(path):
         _drug_class_vocabulary(out)
         _claim_codes(out)
         _entities(out, path)
-        meta = json.loads((path / 'run.json').read_text())
         feeds = population_feeds.build(out, people, meta['snapshot']['as_of'], path)  # after claims/entities: reads claim NPIs, organization
         _coverage_and_fills(out, meta['snapshot']['as_of'])  # after feeds: enrollment spans, fill reversals
         from . import population_events
@@ -1304,15 +1314,14 @@ def build(path):
         feeds['concept_patient_conditions'] = {'rows': build_concept_patient_conditions(out)}  # the same evidence by library concept
         # Build log steps 8, 9, 11: adjudication history (every version, with CARC), record corrections across streams and
         # canonical picked-up fills. History needs the build's received warehouse, which keeps superseded versions.
-        from . import adjudication_history, fill_events
-        warehouse = path.parent / 'warehouse.sqlite3'
-        if adjudication_history.has_history(warehouse):
+        if history:
             feeds['adjudication_history'] = adjudication_history.build(out, warehouse)
             feeds['record_correction'] = adjudication_history.build_corrections(out, warehouse)
             if meta.get('schema') == 'agere-native-stack/1':
                 # Native staging retires superseded versions from the record store, so payer_claim's first status and
                 # version count come from the history (other builds keep their established values).
                 feeds['payer_claim_history'] = adjudication_history.reconcile_payer_claim(out)
+                feeds['retired_source_records'] = retired
         feeds['fill_events'] = fill_events.build(out)
         from . import visit_groups  # governed hospital-visit table (wave 2): one row per ED / observation / inpatient visit
         feeds['visit_groups'] = visit_groups.build(out, meta['snapshot']['as_of'])
@@ -1325,6 +1334,24 @@ def build(path):
     finally:
         src.close(); out.close()
     return finish_materialization(path, tmp, started=started)
+
+
+def _retired_source_records(out, warehouse, release):
+    """Retain native source versions for exact history reads, apart from current facts."""
+    out.execute('''CREATE TABLE retired_source_record(record_id TEXT PRIMARY KEY, patient_id TEXT NOT NULL,
+        stream TEXT NOT NULL, event_date TEXT, available_date TEXT, payload TEXT NOT NULL)''')
+    with closing(sqlite3.connect(Path(warehouse).resolve().as_uri() + '?mode=ro', uri=True)) as src:
+        rows = src.execute('''SELECT r.id,r.patient,r.stream,r.event,r.arrival,r.payload
+            FROM records r JOIN records newer ON newer.release=r.release AND newer.supersedes=r.id
+             AND newer.patient=r.patient AND newer.stream=r.stream
+            WHERE r.release=? AND r.identity='matched' AND newer.identity='matched' ''', (release,))
+        out.executemany('''INSERT OR IGNORE INTO retired_source_record
+            SELECT :id,:person,:stream,:event,:arrival,:payload
+            WHERE EXISTS (SELECT 1 FROM patient WHERE patient_id=:person)
+            AND NOT EXISTS (SELECT 1 FROM record WHERE record_id=:id)''',
+            (dict(zip(('id','person','stream','event','arrival','payload'),row)) for row in rows))
+    out.execute('CREATE INDEX retired_source_record_patient ON retired_source_record(patient_id,stream,available_date)')
+    return out.execute('SELECT count(*) FROM retired_source_record').fetchone()[0]
 
 
 def postprocessing_policy():
@@ -1411,7 +1438,9 @@ def ensure(path, *, allow_materialization=False):
             row = dict(db.execute('SELECT key, value FROM meta').fetchall())
         finally:
             db.close()
-        if row.get('version') == VERSION and row.get('source_digest') == meta['source_digest']:
+        if (row.get('version') == VERSION and row.get('source_digest') == meta['source_digest']
+                and bool(row.get('source_digest')) and bool(row.get('as_of'))
+                and row['as_of'] == meta.get('snapshot', {}).get('as_of')):
             if row.get('postprocessing_identity') == policy_identity(): return target
             if not allow_materialization:
                 raise MaterializationRequired(

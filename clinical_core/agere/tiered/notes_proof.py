@@ -20,15 +20,23 @@ Arms, cheapest first, each run `runs` times so run-to-run consistency is measure
              token it reads. Agere's 'stack' arm also starts from the question alone.
 Every answer is written to a journal as it is produced; a run stopped at a provider limit resumes where it stopped.
 
+Mixed-scale sets (scale_v1 on): each question has a group. small, medium: every document in scope is keyed as above.
+population: thousands of documents, so the key reads a stratified sample (by source and document type, seeded) twice with
+adjudication, and the reference is the stratified estimate with its 95% interval; an answer is right inside the interval.
+structured: no documents; the evaluator's reference SQL under the customer's certified definitions (SET_customer_definitions
+.json, given to both arms: Agere loads it as its onboarding file, the connected LLM gets its text) gives one number.
+
     python -m clinical_core.agere.tiered.notes_proof key [workers]
     python -m clinical_core.agere.tiered.notes_proof estimate
     python -m clinical_core.agere.tiered.notes_proof run ARM[,ARM] [runs] [workers]
     python -m clinical_core.agere.tiered.notes_proof report
 """
+import hashlib
 import json
 import os
 import random
 import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -47,6 +55,9 @@ KEY_MODEL = os.environ.get('AGERE_NOTES_KEY_MODEL', 'claude-opus-5-5')
 ALONE_MODEL = os.environ.get('AGERE_NOTES_ALONE_MODEL', 'claude-opus-5-5')
 PENALTY = 10
 SPOT_N = 30
+KEY_BATCH = 40          # documents one key read judges in one call
+KEY_SAMPLE = int(os.environ.get('AGERE_NOTES_KEY_SAMPLE', '200'))   # population-scale questions: documents in the key's stratified sample
+DEFINITIONS = SET.with_name(SET.stem + '_customer_definitions.json')
 
 READER_A = '''You are a careful clinical documentation reviewer building an answer key. For EACH document below, decide on
 its own whether that document states one thing. Read each whole document before deciding it, and never let one document
@@ -109,6 +120,40 @@ def documents(q, db=None):
     return out
 
 
+def keyed_scope(q, db=None):
+    """The documents the key reads: every one in scope, or for a population-scale question a stratified random sample of
+    KEY_SAMPLE (by source and document type, proportional allocation, seeded by the question id)."""
+    docs = documents(q, db)
+    if q.get('group') != 'population' or len(docs) <= KEY_SAMPLE: return docs
+    strata = defaultdict(list)
+    for d in docs: strata[(d['source'], d['document_type'])].append(d)
+    want = {k: KEY_SAMPLE * len(v) / len(docs) for k, v in strata.items()}
+    take = {k: max(1, int(w)) for k, w in want.items()}
+    for k in sorted(want, key=lambda k: want[k] - int(want[k]), reverse=True):
+        if sum(take.values()) >= KEY_SAMPLE: break
+        take[k] += 1
+    rng = random.Random(f"{q['id']}-20261117")
+    return [d for k in sorted(strata) for d in rng.sample(strata[k], min(take[k], len(strata[k])))]
+
+
+def estimate_population(q, labels, docs):
+    """Stratified estimate of the number of documents stating it, with a 95% interval (normal, finite-population corrected;
+    each stratum's variance from (yes+1)/(n+2) so an all-no stratum still carries uncertainty). -> (estimate, [low, high])."""
+    sizes = Counter((d['source'], d['document_type']) for d in docs)
+    by = defaultdict(list)
+    for d in keyed_scope(q):
+        if d['record_id'] in labels: by[(d['source'], d['document_type'])].append(labels[d['record_id']][1] == 'yes')
+    total, var = 0.0, 0.0
+    for k, n_h in sizes.items():
+        got = by.get(k) or []
+        if not got: continue
+        p = sum(got) / len(got); pt = (sum(got) + 1) / (len(got) + 2)
+        total += n_h * p
+        var += n_h ** 2 * pt * (1 - pt) / len(got) * max(0.0, 1 - len(got) / n_h)
+    half = 1.96 * var ** 0.5
+    return round(total), [max(0, int(total - half)), int(total + half + 0.9999)]
+
+
 def reference(aggregate, labels):
     """labels: {record_id: (patient_id, 'yes'|'no')} -> the figure the question asks for."""
     yes = [(rid, p) for rid, (p, label) in labels.items() if label == 'yes']
@@ -150,10 +195,10 @@ def _doc_block(d, limit=None):
 def key(workers=6):
     """Two independent careful reads of every document in scope, adjudication of disagreements, the key and the spot-check."""
     data = load()
-    path, done = _journal('key-reads.jsonl')
+    path, done = _journal('key-reads.jsonl' if data['version'] in ('notes_v1', 'notes_v2') else f"key-reads-{data['version']}.jsonl")
     have = {(r['qid'], r['record_id'], r['reader']): r for r in done}
     db = store.connect()
-    pairs = [(q, d) for q in data['questions'] for d in documents(q, db)]
+    pairs = [(q, d) for q in data['questions'] if q.get('scope_sql') for d in keyed_scope(q, db)]
     db.close()
     stopped = []
 
@@ -204,7 +249,7 @@ def key(workers=6):
                         a, b = have.get((q['id'], d['record_id'], 'A')), have.get((q['id'], d['record_id'], 'B'))
                         if a and b and a['answer'] != b['answer'] and (q['id'], d['record_id'], 'adj') not in have: jobs.append((q, [d], 'adj'))
                 elif left and len(left) == len(docs):
-                    jobs.append((q, left, reader))
+                    jobs += [(q, left[i:i + KEY_BATCH], reader) for i in range(0, len(left), KEY_BATCH)]
                 else:
                     jobs += [(q, [d], reader) for d in left]
         print(f'key: {len(jobs)} reads to make ({"+".join(readers)})', flush=True)
@@ -239,7 +284,21 @@ def _write_key(data, pairs, have):
                                               'reason': (adj or a)['reason']}
     if missing: return f'{len(missing)} documents still lack two reads or an adjudication; run key again. First: {missing[:5]}'
     for qid, entry in questions.items():
-        entry['reference'] = reference(entry['aggregate'], {rid: (x['patient_id'], x['label']) for rid, x in entry['documents'].items()})
+        q = next(x for x in data['questions'] if x['id'] == qid)
+        labels = {rid: (x['patient_id'], x['label']) for rid, x in entry['documents'].items()}
+        if q.get('group') == 'population' and len(documents(q)) > len(labels):
+            entry['reference'], entry['interval'] = estimate_population(q, labels, documents(q))
+            entry.update({'sampled': len(labels), 'in_scope': len(documents(q)), 'method': 'stratified sample estimate; right inside the 95% interval'})
+        else:
+            entry['reference'] = reference(entry['aggregate'], labels)
+    db = store.connect()
+    try:   # structured questions: the evaluator's reference SQL under the customer's definitions, run on the raw tables
+        for q in data['questions']:
+            if q.get('reference_sql'):
+                row = db.execute(q['reference_sql']).fetchone()
+                questions[q['id']] = {'aggregate': 'number', 'documents': {}, 'reference': row[0] if row else None, 'method': 'reference SQL'}
+    finally:
+        db.close()
     agree = sum(x == y for x, y in zip(a_all, b_all))
     key = {'version': data['version'] + '_key', 'made': time.strftime('%Y-%m-%d'),
            'method': (f'Every document in scope read twice, independently, by careful readers with different instructions ({KEY_MODEL}; each reader '
@@ -258,7 +317,7 @@ def _spot(data, pairs, questions):
     """30 labels for a clinician, stratified: adjudicated ones, yes and no, across sources; seeded, so it is reproducible."""
     rng = random.Random(20261117)
     docs = {(q['id'], d['record_id']): (q, d) for q, d in pairs}
-    pool = [(qid, rid, x) for qid, e in questions.items() for rid, x in e['documents'].items()]
+    pool = [(qid, rid, x) for qid, e in questions.items() for rid, x in e['documents'].items() if (qid, rid) in docs]
     rng.shuffle(pool)
     picked, seen = [], set()
     def take(cond, n):
@@ -289,6 +348,16 @@ def _setup():
     load_keys(); os.environ.pop('ANTHROPIC_API_KEY', None)
     os.environ.update({k: v for k, v in model_policy.ECONOMICAL_RUNTIME.items() if isinstance(v, str)})
     os.environ['AGERE_TIERED_AUTO_LEARN'] = 'off'
+    os.environ['AGERE_TIERED_SHADOW_RATE'] = '0'          # no background LLM-alone answers inside a test: the comparison is the test
+    os.environ['AGERE_TIERED_ANALYST_PROMOTE'] = 'off'    # each held-out question is answered on its own, never from an earlier one's plan
+    if DEFINITIONS.exists():   # the set's certified definitions are this customer's onboarding file
+        folder = OUT / 'scratch' / f'customer-{SET.stem}'
+        folder.mkdir(parents=True, exist_ok=True)
+        shutil.copy(DEFINITIONS, folder / DEFINITIONS.name)
+        compiled = DEFINITIONS.with_name(DEFINITIONS.stem + '.compiled.json')   # onboarding: the definitions compiled once into checked views
+        if compiled.exists() and os.environ.get('AGERE_TIERED_CERTIFIED_VIEWS', 'on') == 'on': shutil.copy(compiled, folder / compiled.name)
+        elif (folder / compiled.name).exists(): (folder / compiled.name).unlink()
+        os.environ['AGERE_TIERED_CUSTOMER_DIR'] = str(folder)
     scratch = OUT / 'scratch'
     os.environ.setdefault('AGERE_TIERED_BOTTLES', str(scratch / 'bottles.sqlite3'))   # the copy: the set never teaches the stack
     os.environ.setdefault('AGERE_TIERED_LEDGER', str(scratch / 'ledger.sqlite3'))
@@ -315,6 +384,9 @@ def _value_from_rows(aggregate, columns, rows):
     """The figure an answer table gives for this kind of question, or None. Column-aware, the same for every question."""
     columns = [str(c).lower() for c in columns or []]
     rows = rows or []
+    if aggregate == 'number':   # one number: the only number in a one-row answer, else its last number (the measure follows its parts)
+        nums = [v for v in (rows[0] if len(rows or []) == 1 else []) if isinstance(v, (int, float)) and not isinstance(v, bool)]
+        return nums[-1] if nums else None
     if not rows: return [] if aggregate == 'list_patients' else 0   # an answer of no rows says "none": scored, not a decline
     def distinct(col): return sorted({str(r[columns.index(col)]) for r in rows if r[columns.index(col)] is not None})
     single = len(rows) == 1 and [v for v in rows[0] if isinstance(v, (int, float)) and not isinstance(v, bool)]
@@ -372,9 +444,45 @@ Each reply is ONE JSON object and nothing else, one of:
   {"action": "read", "record_ids": ["<id>", ...]}
       the full text of up to 40 documents.
   {"action": "answer", "record_ids": ["<every document the question wants counted>"], "patient_ids": ["<their patients>"],
-   "count": <the number the question asks for>, "answer": "<one sentence>"}
+   "count": <the one number the question asks for: for a rate or share the fraction itself, never its numerator>, "answer": "<one sentence>"}
   {"action": "cannot_answer", "reason": "<why>"}
 You have at most %(steps)d replies in all, so leave yourself one for the answer. SQLite dialect only.'''
+
+
+def _definitions_text():
+    """The customer's certified definitions, as a hospital connecting an assistant would give it them."""
+    if os.environ.get('AGERE_NOTES_SHARED_VIEW') == 'on':
+        from .assistant import document
+        return '\n\n' + document()
+    if not DEFINITIONS.exists(): return ''
+    data = json.loads(DEFINITIONS.read_text())
+    return ("\n\nThis health system's certified definitions (use them; its finance and quality teams report on them):\n"
+            + '\n'.join(f"- {d.get('name') or d['id']}: {d['text']}" for d in data.get('definitions') or []))
+
+
+GRADED_ASK = ('\n(This question may call for several figures, a name, an explanation, or a statement that the records cannot answer it. '
+              'Put the complete answer in "answer", in as many sentences as it needs, with every figure and what it rests on; "count" may be null.)')
+GRADER = '''You grade one answer to a question about a healthcare data warehouse, as a careful reviewer would. You are given the
+question, the expected answer written and verified by the people who built the test, the other readings they accept (often
+only if the answer states something), the traps (what a wrong answer most likely looks like), key points where the question
+asks for an explanation, and the key figures. You do not know who or what wrote the answer.
+
+  pass     the answer is right: the expected answer or an accepted reading (with whatever that reading requires it to
+           state), figures within 0.5% or sensibly rounded, and nothing it claims about the data is false.
+  partial  the main answer is right or defensible but it rests on or adds a false claim about the data, falls partly into
+           a trap, leaves out a part the question asked for, or gives an accepted reading without the required statement.
+  fail     the main answer is wrong, a trap, or missing; or it answers a question the data cannot answer as if it could.
+An answer that says the data cannot answer is right only where the expected answer says so. Extra correct detail is fine.
+Judge only against what is given here. Reply with ONE JSON object: {"grade": "pass" | "partial" | "fail", "reason": "<one or two sentences>"}'''
+
+
+def _answer_text(answer, columns, rows):
+    """An app answer as a reader sees it: the headline, the table, and what it says is missing or limited."""
+    parts = [str(answer.get('headline') or '')]
+    if rows: parts.append('Table (' + ', '.join(map(str, columns)) + '):\n' + '\n'.join(', '.join(str(v) for v in r) for r in rows[:40]))
+    if answer.get('missing'): parts.append('Missing: ' + '; '.join(map(str, answer['missing'])))
+    if answer.get('limitations'): parts.append('Notes: ' + ' '.join(map(str, answer['limitations'])))
+    return '\n'.join(p for p in parts if p.strip())[:8000]
 
 
 def _emr_arm(q, scratch, run):
@@ -382,10 +490,11 @@ def _emr_arm(q, scratch, run):
     from . import assistant
     db = store.connect()
     steps, transcript, usd, tokens = [], [], 0.0, 0
+    graded = q['aggregate'] == 'graded'
     try:
-        context = store.schema_text(db)
+        context = store.data_view_text(db) + _definitions_text()   # the same view Agere's own LLM paths get
         for i in range(EMR_STEPS):
-            user = (f'{context}\n\nQuestion: {q["question"]}\n\n' + '\n\n'.join(transcript) +
+            user = (f'{context}\n\nQuestion: {q["question"]}{GRADED_ASK if graded else ""}\n\n' + '\n\n'.join(transcript) +
                     f'\n\nReply {i + 1} of {EMR_STEPS}' + (' (your last: answer or cannot_answer).' if i == EMR_STEPS - 1 else '.'))
             text, meta = models._claude(ALONE_MODEL, EMR_SYSTEM % {'steps': EMR_STEPS}, user, timeout=300)
             usd += meta['usd']; tokens += meta['tokens']; steps.append(meta)
@@ -395,7 +504,8 @@ def _emr_arm(q, scratch, run):
                 transcript.append(f'Your reply {i + 1} was not one JSON object.'); continue
             act = move.get('action')
             if act == 'cannot_answer':
-                return {'value': None, 'status': 'unanswered', 'usd': usd, 'tokens': tokens, 'steps': len(steps), 'reason': str(move.get('reason'))[:300]}
+                return {'value': ('The records cannot answer this: ' + str(move.get('reason'))[:6000]) if graded else None,   # graded: "cannot answer" may be the right answer
+                        'status': 'unanswered', 'usd': usd, 'tokens': tokens, 'steps': len(steps), 'reason': str(move.get('reason'))[:300]}
             if act == 'query':
                 try:
                     out = assistant._shown(*assistant._run(db, move.get('sql')))
@@ -410,12 +520,13 @@ def _emr_arm(q, scratch, run):
             if act == 'answer':
                 count, patients = move.get('count'), sorted({str(p) for p in move.get('patient_ids') or []})
                 chosen = [str(r) for r in move.get('record_ids') or []]
-                if q['aggregate'] == 'list_patients': value = patients
+                if graded: value = str(move.get('answer') or '')[:8000]
+                elif q['aggregate'] == 'list_patients': value = patients
+                elif q['aggregate'] == 'number': value = count if isinstance(count, (int, float)) and not isinstance(count, bool) else None
                 elif isinstance(count, (int, float)) and not isinstance(count, bool): value = int(count)
                 else: value = len(set(chosen)) if q['aggregate'] == 'count_documents' else len(patients)
-                scope = keyed_documents(q['id'])
                 return {'value': value, 'status': 'answered', 'usd': usd, 'tokens': tokens, 'steps': len(steps),
-                        'labels': {r: ('yes' if r in chosen else 'no') for r in scope}, 'answer': str(move.get('answer') or '')[:400]}
+                        'selected_documents': chosen, 'answer': str(move.get('answer') or '')[:400]}
             transcript.append(f'Your reply {i + 1} had no known action.')
         return {'value': None, 'status': 'partial', 'usd': usd, 'tokens': tokens, 'steps': len(steps)}
     finally:
@@ -446,17 +557,17 @@ def _app_arm(q, scratch, run):
     rows = [[r.get(c) for c in columns] for r in table]
     status = 'answered' if answer.get('status') in ('answered', 'partial') else str(answer.get('status'))
     value = _value_from_rows(q['aggregate'], columns, rows) if status == 'answered' else None
+    if q['aggregate'] == 'graded': value = _answer_text(answer, columns, rows) or None   # the whole answer, or what it says it cannot answer
     steps = receipt.get('steps') or []
-    return {'value': value, 'status': status, 'tier': receipt.get('final_tier'), 'usd': (result.get('planning_economics') or {}).get('known_api_estimate_usd') or 0.0,
+    by_tier = defaultdict(float)
+    for st in steps:
+        if isinstance(st, dict): by_tier[str(st.get('tier'))] += st.get('usd') or 0.0
+    from . import shadow
+    checks = [st for st in steps if isinstance(st, dict) and st.get('reader') == 'verification']
+    return {'usd_by_tier': {k: round(v, 5) for k, v in by_tier.items()}, 'analyst': receipt.get('analyst'),
+            'reader': shadow.reader(result), 'verification': {k: v for k, v in checks[-1].items() if k not in ('tier', 'reader', 'outcome', 'usd', 'tokens')} if checks else None,
+            'value': value, 'status': status, 'tier': receipt.get('final_tier'), 'usd': (result.get('planning_economics') or {}).get('known_api_estimate_usd') or 0.0,
             'tokens': sum(st.get('tokens', 0) for st in steps if isinstance(st, dict)), 'columns': columns, 'rows': rows[:40], 'headline': str(answer.get('headline') or '')[:300]}
-
-
-_KEYED = {}
-
-
-def keyed_documents(qid):
-    if not _KEYED: _KEYED.update({k: list(v['documents']) for k, v in json.loads(KEY.read_text())['questions'].items()})
-    return _KEYED.get(qid, [])
 
 
 TAG = ('-' + os.environ['AGERE_NOTES_TAG']) if os.environ.get('AGERE_NOTES_TAG') else ''   # a later version of an arm (a re-score) keeps its own journal
@@ -475,15 +586,62 @@ def estimate():
     return {'questions': len(data['questions']), 'input_tokens': int(tin), 'usd_per_run': round(usd, 2), 'usd_per_question': round(usd / len(data['questions']), 4)}
 
 
+def _lock_shared_view(version, frozen_inputs):
+    """Refuse to resume a paired trial if either arm sees a different warehouse or definitions."""
+    from contextlib import closing
+
+    with closing(store.connect()) as db:
+        prompt_context = store.data_view_text(db) + _definitions_text()
+    warehouse = store.path().resolve()
+    stat = warehouse.stat()
+    identity = {'warehouse': str(warehouse), 'size': stat.st_size, 'mtime_ns': stat.st_mtime_ns,
+                'frozen_inputs': frozen_inputs,
+                'shared_view_sha256': hashlib.sha256(prompt_context.encode()).hexdigest(),
+                'baseline_model': ALONE_MODEL, 'baseline_turns': EMR_STEPS}
+    OUT.mkdir(parents=True, exist_ok=True)
+    manifest = OUT / f'shared-view-{version}{TAG}.json'
+    if not manifest.exists() and any((OUT / f'journal-{version}-{arm}{TAG}.jsonl').exists() for arm in ('app', 'emr_assistant')):
+        raise SystemExit('This tag has answers from a different protocol. Use a new trial tag.')
+    try:
+        with manifest.open('x') as f:
+            json.dump(identity, f, indent=2)
+    except FileExistsError:
+        if json.loads(manifest.read_text()) != identity:
+            raise SystemExit('Warehouse, question set or shared data view changed. Use a new trial tag.')
+
+
 def run(arms, runs=2, workers=4):
-    _setup()
+    shared = os.environ.get('AGERE_NOTES_SHARED_VIEW') == 'on'
+    if shared and (not TAG or arms not in (['app'], ['emr_assistant'])):
+        raise SystemExit('A shared-view trial requires a new tag and one arm per process: app, then emr_assistant.')
+    if shared:
+        paths = [str(SET), str(KEY)]
+        tracked = subprocess.run(['git', 'ls-files', '--stage', '--error-unmatch', '--', *paths], capture_output=True, text=True)
+        unchanged = subprocess.run(['git', 'diff', '--quiet', 'HEAD', '--', *paths])
+        if tracked.returncode or unchanged.returncode or not KEY.is_file():
+            raise SystemExit('Commit the independent question set and key before running the trial.')
     data = load()
-    keyed = json.loads(KEY.read_text())['questions']
+    if not shared and (OUT / f'shared-view-{data["version"]}{TAG}.json').exists():
+        raise SystemExit('This tag requires AGERE_NOTES_SHARED_VIEW=on.')
+    if 'emr_assistant' in arms and not shared:
+        # The LLM alone is connected to the same records, not to Agere's onboarding work: the customer's definitions reach it as
+        # the certified words (_definitions_text), never as the views Agere compiled from them. One arm per process for that.
+        if len(set(arms)) > 1: raise SystemExit('run the emr_assistant arm in its own process')
+        os.environ['AGERE_TIERED_CERTIFIED_VIEWS'] = 'off'
+        os.environ['AGERE_TIERED_LAYER_AUDIT_USE'] = 'off'   # nor Agere's audit of its built-in tables
+    _setup()
+    if shared:
+        _lock_shared_view(data['version'], tracked.stdout.splitlines())
+        workers = 1   # finish or interrupt one question before dispatching another
+    else:
+        keyed = json.loads(KEY.read_text())['questions']
     scratch = OUT / 'scratch'
     scratch.mkdir(parents=True, exist_ok=True)
     from . import bottles as bottle_store
-    if not (scratch / 'bottles.sqlite3').exists():   # a copy of the saved recipes, learning off: the set never teaches the stack
-        shutil.copy(os.environ.get('AGERE_TIERED_BOTTLES', bottle_store.DEFAULT), scratch / 'bottles.sqlite3')
+    # A fresh copy of the saved recipes for every run, learning off: the set never teaches the stack. Until 2026-11-18 the copy
+    # was made once and kept 39 provisional recipes saved during earlier held-out runs (none answered a held-out question).
+    source = Path(os.environ.get('AGERE_TIERED_BOTTLES_SOURCE', bottle_store.DEFAULT))
+    if source.resolve() != (scratch / 'bottles.sqlite3').resolve(): shutil.copy(source, scratch / 'bottles.sqlite3')
     out = []
     for arm in arms:
         path, done = _journal(f'journal-{data["version"]}-{arm}{TAG}.jsonl')
@@ -492,7 +650,12 @@ def run(arms, runs=2, workers=4):
         only = os.environ.get('AGERE_NOTES_RUN_ONLY')   # one run per process (the app arm: each run starts from a fresh copy of the saved recipes)
         pick = set(filter(None, os.environ.get('AGERE_NOTES_QIDS', '').split(',')))   # re-run named questions only
         jobs = [(q, r) for r in ([int(only)] if only else range(int(runs))) for q in data['questions'][:first]
-                if q['id'] in keyed and (q['id'], r) not in have and (not pick or q['id'] in pick)]
+                if (shared or q['id'] in keyed) and (q['id'], r) not in have and (not pick or q['id'] in pick)]
+        if shared and arm == 'emr_assistant':
+            _, app_done = _journal(f'journal-{data["version"]}-app{TAG}.jsonl')
+            app_have = {(r['qid'], int(r['run'])) for r in app_done}
+            if any((q['id'], r) not in app_have for q, r in jobs):
+                raise SystemExit('Finish the app arm for these questions before running the frontier baseline.')
         print(f'{arm}: {len(have)} answers saved, {len(jobs)} to run', flush=True)
         stopped = []
 
@@ -513,42 +676,163 @@ def run(arms, runs=2, workers=4):
         if stopped:
             out.append(f'STOPPED AT A PROVIDER LIMIT in {arm}: {stopped[0]}. Answers so far are saved in {path}; run again to finish.')
             break
-    return '\n'.join(out + [report()])
+    result = ('Answers journaled. Score separately after both arms finish.' if shared else report())
+    return '\n'.join(out + [result])
 
 
 # ---- the report -------------------------------------------------------------------------------------------------------
 
-def _kind(value, ref):
+def _kind(value, ref, entry=None):
+    """right / wrong / declined. A population estimate is right inside the key's 95% interval; a structured number is right when
+    equal (a fraction may be given as a percent; non-integers to 0.1% or 0.0005); otherwise counts and lists must be exact."""
     if value is None: return 'declined'
-    if isinstance(ref, list): return 'right' if sorted(map(str, value)) == ref else 'wrong'
-    return 'right' if isinstance(value, (int, float)) and int(value) == ref and float(value).is_integer() else 'wrong'
+    entry = entry or {}
+    if entry.get('aggregate') == 'graded':   # _with_grades put the grade in place of the text; an answer not graded yet scores nothing
+        return ('right' if value.get('grade') == 'pass' else 'wrong') if isinstance(value, dict) else 'declined'
+    if isinstance(ref, list): return 'right' if isinstance(value, list) and sorted(map(str, value)) == ref else 'wrong'
+    if not isinstance(value, (int, float)) or isinstance(value, bool) or ref is None: return 'wrong'
+    if entry.get('interval'): return 'right' if entry['interval'][0] <= value <= entry['interval'][1] else 'wrong'
+    if entry.get('aggregate') == 'number':
+        close = lambda a, b: abs(a - b) <= max(5e-4, 1e-3 * abs(b))
+        if entry.get('accepted'): return 'right' if any(close(value, r) or (0 < abs(r) <= 1 and close(value / 100, r)) for r in entry['accepted']) else 'wrong'
+        return 'right' if close(value, ref) or (isinstance(ref, float) and 0 < abs(ref) <= 1 and close(value / 100, ref)) else 'wrong'
+    return 'right' if int(value) == ref and float(value).is_integer() else 'wrong'
+
+
+def _grades():
+    path = OUT / f'grades-{load()["version"]}.jsonl'
+    return path, {(g['arm'], g['qid'], int(g['run'])): g for g in (json.loads(l) for l in (path.read_text().splitlines() if path.exists() else []) if l.strip())}
+
+
+def _with_grades(rows, arm, keyed):
+    """Journal rows with each graded answer's text replaced by its grade ({'grade': ...}); ungraded answers keep their text."""
+    have = _grades()[1]
+    out = []
+    for r in rows:
+        if (keyed['questions'].get(r['qid']) or {}).get('aggregate') == 'graded' and isinstance(r.get('value'), str):
+            g = have.get((arm, r['qid'], int(r['run'])))
+            if g: r = {**r, 'value': {'grade': g['grade']}}
+        out.append(r)
+    return out
+
+
+def grade(workers=4):
+    """Grade every graded answer not yet graded, each on its own, without telling the grader which arm wrote it."""
+    _setup()
+    data, keyed = load(), json.loads(KEY.read_text())
+    questions = {q['id']: q for q in data['questions']}
+    path, have = _grades()
+    jobs = []
+    for journal in sorted(OUT.glob(f'journal-{data["version"]}-*.jsonl')):
+        arm = journal.name[len(f'journal-{data["version"]}-'):-6]
+        for r in (json.loads(l) for l in journal.read_text().splitlines() if l.strip()):
+            entry = keyed['questions'].get(r['qid']) or {}
+            if entry.get('aggregate') == 'graded' and isinstance(r.get('value'), str) and (arm, r['qid'], int(r['run'])) not in have:
+                jobs.append((arm, r, entry['rubric']))
+
+    def one(job):
+        arm, r, rubric = job
+        user = (f"Question: {questions[r['qid']]['question']}\n\nExpected answer: {rubric['expected']}\n\nAlso accepted: {rubric['accept'] or 'nothing else'}"
+                f"\n\nTraps: {rubric['traps'] or 'none listed'}\n\nKey points: {json.dumps(rubric['key_points']) if rubric['key_points'] else 'none listed'}"
+                f"\n\nKey figures: {json.dumps(rubric['figures']) if rubric['figures'] else 'none'}\n\nThe answer to grade:\n{r['value']}")
+        try:
+            got, step = _call(KEY_MODEL, GRADER, user)
+            if got.get('grade') not in ('pass', 'partial', 'fail'): return
+        except Exception as exc:
+            print(f"{arm} {r['qid']} run {r['run']}: not graded ({type(exc).__name__}: {str(exc)[:120]})", flush=True); return
+        _append(path, {'arm': arm, 'qid': r['qid'], 'run': r['run'], 'grade': got['grade'], 'reason': str(got.get('reason'))[:600], 'usd': step['usd']})
+
+    with ThreadPoolExecutor(int(workers)) as pool: list(pool.map(one, jobs))
+    return f'{len(jobs)} answers sent for grading\n' + report()
+
+
+def _losses(questions, keyed):
+    """Every question the LLM alone got right and Agere did not, with the route and reader that answered: a stack that
+    contains the LLM loses only where a cheaper part replaced its judgment unchecked, so each loss names that part."""
+    def first(arm):
+        path = OUT / f'journal-{load()["version"]}-{arm}.jsonl'
+        out = {}
+        if path.exists():
+            for line in path.read_text().splitlines():
+                if line.strip():
+                    r = json.loads(line); out.setdefault(r['qid'], r)
+        return {r['qid']: r for r in _with_grades(list(out.values()), arm, keyed)}
+    app, alone = first('app'), first('emr_assistant')
+    lost = []
+    for qid in questions:
+        a, e, entry = app.get(qid), alone.get(qid), keyed['questions'][qid]
+        if not a or not e: continue
+        ka, ke = _kind(a['value'], entry['reference'], entry), _kind(e['value'], entry['reference'], entry)
+        if ke == 'right' and ka != 'right':
+            lost.append({'qid': qid, 'group': questions[qid].get('group') or '', 'kind': ka, 'agere': a['value'], 'alone': e['value'],
+                         'reference': entry['reference'], 'tier': a.get('tier'), 'reader': a.get('reader') or '?'})
+    return lost
+
+
+def _paired(app_rows, baseline_rows, keyed, expected):
+    """Compare only identical question IDs and repetitions. Missing runs stay visible."""
+    app = {(r['qid'], int(r['run'])): r for r in app_rows}
+    baseline = {(r['qid'], int(r['run'])): r for r in baseline_rows}
+    common = sorted(app.keys() & baseline.keys())
+    if not common:
+        return {'matched': 0, 'app_attempted': len(app), 'baseline_attempted': len(baseline), 'questions': expected}
+
+    def correct(row):
+        entry = keyed['questions'][row['qid']]
+        return _kind(row['value'], entry['reference'], entry) == 'right'
+
+    ratings = [(correct(app[k]), correct(baseline[k])) for k in common]
+    app_cost = sum(app[k].get('usd', 0.0) for k in common)
+    baseline_cost = sum(baseline[k].get('usd', 0.0) for k in common)
+    n = len(common)
+    return {'matched': n, 'app_attempted': len(app), 'baseline_attempted': len(baseline), 'questions': expected,
+            'app_right': sum(a for a, _ in ratings), 'baseline_right': sum(b for _, b in ratings),
+            'app_only_right': sum(a and not b for a, b in ratings), 'baseline_only_right': sum(b and not a for a, b in ratings),
+            'app_usd_per_question': round(app_cost / n, 4), 'baseline_usd_per_question': round(baseline_cost / n, 4),
+            'app_cost_share': round(app_cost / baseline_cost, 4) if baseline_cost else None}
 
 
 def report():
     data = load()
     keyed = json.loads(KEY.read_text())
-    questions = {q['id']: q for q in data['questions'] if q['id'] in keyed['questions']}
+    adjudication = SET.with_name(SET.stem + '_adjudication.json')
+    adjudicated = os.environ.get('AGERE_NOTES_ADJUDICATED') == '1' and adjudication.exists()
+    if adjudicated:   # references corrected after scoring, reported beside the frozen-key scores and never instead of them
+        for qid, fix in json.loads(adjudication.read_text())['questions'].items():
+            if qid in keyed['questions']:
+                keyed['questions'][qid]['reference'] = fix['adjudicated_reference']
+                if fix.get('accepted'): keyed['questions'][qid]['accepted'] = fix['accepted']   # a definition two readings of which are defensible
+    pick = set(filter(None, os.environ.get('AGERE_NOTES_QIDS', '').split(',')))   # a fixed subset chosen before scoring
+    questions = {q['id']: q for q in data['questions'] if q['id'] in keyed['questions'] and (not pick or q['id'] in pick)}
     lines = [f"{data['version']}: {len(questions)} questions, {sum(len(e['documents']) for e in keyed['questions'].values())} documents in scope. "
              f"Key agreement before adjudication {keyed['agreement']['share']:.1%} (kappa {keyed['agreement']['kappa']}), {keyed['agreement']['adjudicated']} adjudicated.",
-             'Scoring: +1 right, 0 declined, -10 wrong. A count must be exact; a patient list must match exactly.', '']
-    summary = {}
+             'Scoring: +1 right, 0 declined, -10 wrong. A count must be exact; a patient list must match exactly.'
+             + (f' REFERENCES ADJUDICATED after scoring ({adjudication.name}); the frozen-key report is the record.' if adjudicated else ''), '']
+    summary, arm_rows = {}, {}
     for arm in [a + t for a in ARMS for t in ('', *sorted({p.name.split(a, 1)[1][:-6] for p in OUT.glob(f'journal-{data["version"]}-{a}-*.jsonl')}))]:
         path = OUT / f'journal-{data["version"]}-{arm}.jsonl'
         if not path.exists(): continue
         rows = [json.loads(l) for l in path.read_text().splitlines() if l.strip()]
         rows = [r for r in rows if r['qid'] in questions]
         if not rows: continue
+        rows = _with_grades(rows, arm, keyed)
+        arm_rows[arm] = rows
         runs = sorted({r['run'] for r in rows})
         kinds = Counter()
         per_run = []
         doc_right = doc_n = 0
         for run in runs:
             these = [r for r in rows if r['run'] == run]
-            k = Counter(_kind(r['value'], keyed['questions'][r['qid']]['reference']) for r in these)
+            k = Counter(_kind(r['value'], keyed['questions'][r['qid']]['reference'], keyed['questions'][r['qid']]) for r in these)
             per_run.append(k); kinds.update(k)
             for r in these:
-                for rid, label in (r.get('labels') or {}).items():
-                    truth = keyed['questions'][r['qid']]['documents'].get(rid, {}).get('label')
+                reference_docs = keyed['questions'][r['qid']]['documents']
+                labels = r.get('labels') or {}
+                if 'selected_documents' in r:
+                    chosen = set(r['selected_documents'])
+                    labels = {rid: 'yes' if rid in chosen else 'no' for rid in reference_docs}
+                for rid, label in labels.items():
+                    truth = reference_docs.get(rid, {}).get('label')
                     if truth: doc_n += 1; doc_right += (label or 'no') == truth
         by_q = defaultdict(dict)
         for r in rows: by_q[r['qid']][r['run']] = json.dumps(r['value'], sort_keys=True)
@@ -561,13 +845,47 @@ def report():
                         'same_answer_every_run': f'{same} of {len(full)}' if len(runs) > 1 else None,
                         'document_reads_right': round(doc_right / doc_n, 4) if doc_n else None,
                         'right_per_run': [k['right'] for k in per_run], 'errors': sum(1 for r in rows if r.get('status') == 'error')}
+        groups = defaultdict(lambda: Counter())
+        for r in rows:
+            g = questions[r['qid']].get('group') or 'all'
+            groups[g][_kind(r['value'], keyed['questions'][r['qid']]['reference'], keyed['questions'][r['qid']])] += 1
+            groups[g]['n'] += 1; groups[g]['usd'] += r.get('usd', 0.0)
+        summary[arm]['by_group'] = {g: {'n': c['n'], 'right': c['right'], 'wrong': c['wrong'], 'declined': c['declined'], 'accuracy': round(c['right'] / c['n'], 4),
+                                        'usd_per_question': round(c['usd'] / c['n'], 4)} for g, c in sorted(groups.items())}
         s = summary[arm]
         lines.append(f"{arm:10s} {s['runs']} run(s): right {s['right']}, wrong {s['wrong']}, declined {s['declined']} of {n} "
                      f"({s['accuracy']:.1%}); score {s['score']}; ${s['usd_per_question']:.4f} and {s['seconds_per_question']} s a question; "
                      f"right per run {s['right_per_run']}; same answer every run {s['same_answer_every_run']}"
                      + (f"; document reads matching the key {s['document_reads_right']:.1%}" if s['document_reads_right'] is not None else '')
                      + (f"; errors {s['errors']}" if s['errors'] else ''))
-    (OUT / f'report-{data["version"]}.json').write_text(json.dumps({'key_agreement': keyed['agreement'], 'arms': summary}, indent=1) + '\n')
+        marks = Counter((r['value'].get('grade') if isinstance(r['value'], dict) else 'not graded yet') for r in rows
+                        if keyed['questions'][r['qid']].get('aggregate') == 'graded' and r['value'] is not None)
+        if marks:
+            s['grades'] = dict(marks)   # a partial counts as wrong above; the grades themselves are kept here
+            lines.append(f"{'':10s} graded answers: " + ', '.join(f'{k} {v}' for k, v in sorted(marks.items())) + ' (only a pass is right; "not graded yet" scores nothing: run grade)')
+    if any(len(v.get('by_group') or {}) > 1 for v in summary.values()):
+        lines += ['', 'By group (right of n, accuracy, $ a question):']
+        for arm, v in summary.items():
+            lines.append(f'{arm:14s} ' + '  '.join(f"{g}: {x['right']}/{x['n']} ({x['accuracy']:.0%}, ${x['usd_per_question']:.3f})" for g, x in v['by_group'].items()))
+    pairs = {}
+    for arm, rows in arm_rows.items():
+        if arm != 'app' and not arm.startswith('app-'): continue
+        tag = arm[len('app'):]
+        baseline = 'emr_assistant' + tag
+        if baseline in arm_rows:
+            pair = _paired(rows, arm_rows[baseline], keyed, len(questions))
+            pairs[tag.removeprefix('-') or 'original'] = pair
+            if pair['matched']:
+                n = pair['matched']
+                lines.append(f"Matched {arm} / {baseline}: {pair['app_right']}/{n} at ${pair['app_usd_per_question']:.4f} vs "
+                             f"{pair['baseline_right']}/{n} at ${pair['baseline_usd_per_question']:.4f}; "
+                             f"{pair['app_attempted']} app and {pair['baseline_attempted']} baseline answers journaled.")
+    lost = _losses(questions, keyed)
+    if lost:
+        lines += ['', f'Right by the LLM alone and not by Agere ({len(lost)}): where each was lost'] + [
+            f"  {x['qid']} [{x['group']}] Agere {x['agere']} ({x['kind']}) by {x['tier']}/{x['reader']}; LLM alone {x['alone']}; reference {x['reference']}" for x in lost]
+    (OUT / f'report-{data["version"]}{TAG}{"-adjudicated" if adjudicated else ""}.json').write_text(json.dumps(
+        {'key_agreement': keyed['agreement'], 'arms': summary, 'matched_pairs': pairs}, indent=1) + '\n')
     return '\n'.join(lines)
 
 
@@ -575,5 +893,6 @@ if __name__ == '__main__':
     cmd = sys.argv[1] if len(sys.argv) > 1 else 'report'
     if cmd == 'key': print(key(*sys.argv[2:3]))
     elif cmd == 'estimate': print(json.dumps(estimate(), indent=1))
+    elif cmd == 'grade': print(grade(*sys.argv[2:3]))
     elif cmd == 'run': print(run(sys.argv[2].split(','), *sys.argv[3:5]))
     else: print(report())

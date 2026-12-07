@@ -15,6 +15,7 @@ Untagged rows in an overlapping window remain candidate attempts with ambiguous 
 The result carries 'cost_telemetry'; answers.sqlite3 keeps one answer_costs row per question (joined to the answers
 row by question_id). Telemetry is bookkeeping: it never raises into the answer path.
 """
+from contextlib import contextmanager
 import contextvars
 import hashlib
 import json
@@ -42,8 +43,9 @@ TAG_DDL = 'CREATE TABLE IF NOT EXISTS call_questions(id TEXT NOT NULL, question_
 
 
 class _Owner:
-    def __init__(self, question_id):
+    def __init__(self, question_id, ledger_path):
         self.question_id = question_id
+        self.ledger_path = ledger_path
         self.lock = threading.Lock()
         self.issues = []
 
@@ -109,8 +111,8 @@ def pricing_version():
         return None
 
 
-def tag(ledger, key, reused=False):
-    """BudgetLedger.reserve hook: attribute a reserved (or reused) request to the current question. Never raises."""
+def tag(ledger, key, reused=False, *, commit=True):
+    """Record ownership, optionally leaving the commit to the caller's reservation transaction."""
     path = getattr(ledger, 'path', None)
     bound = getattr(path, 'question_id', None)
     qid = CURRENT.get() or bound
@@ -126,7 +128,8 @@ def tag(ledger, key, reused=False):
         db = ledger.db
         db.execute(TAG_DDL)
         db.execute('INSERT OR IGNORE INTO call_questions VALUES (?,?,?,?)', (key, qid, time.time(), int(bool(reused))))
-        db.commit()
+        if commit:
+            db.commit()
     except Exception as exc:  # noqa: BLE001 - telemetry cannot abort an otherwise valid answer
         if owner: owner.issue(key, 'tag_write_failed:' + type(exc).__name__)
         try:
@@ -181,7 +184,50 @@ def attempt_of(key, provider, model, status, response, error, seconds, *, reused
             'input_tokens': usage.get('input_tokens') if not reused else 0, 'output_tokens': usage.get('output_tokens') if not reused else 0,
             'cache_read_tokens': usage.get('cache_read_input_tokens', 0) if not reused else 0, 'cache_write_tokens': write if not reused else 0,
             'usd': 0.0 if reused else (price or {}).get('estimated_usd'), 'seconds': seconds, 'error': error,
+            'subscription_turns': (usage.get('subscription_list_price') or {}).get('turns') if not reused else 0,
             'review': review_verdict(text) if provider == 'claude' else None, 'attribution': attribution}
+
+
+@contextmanager
+def direct_attempt(model):
+    """Track one direct model call in the active question's provider ledger."""
+    from ..gateway import BudgetLedger
+    owner = OWNER.get()
+    details = {}
+    if owner is None:
+        yield details
+        return
+    key = 'direct-' + uuid.uuid4().hex
+    ledger = None
+    try:
+        ledger = BudgetLedger(QuestionLedgerPath(owner.ledger_path, owner.question_id, owner))
+        ledger.reserve(key, 'claude', model)
+    except (OSError, sqlite3.Error, ValueError) as exc:
+        owner.issue(key, f'direct reservation failed: {type(exc).__name__}')
+        if ledger is not None:
+            denied = isinstance(exc, ValueError) and ledger.cap is not None
+            ledger.close()
+            if denied:
+                raise
+        yield details
+        return
+
+    started = time.monotonic()
+    error = None
+    try:
+        yield details
+    except BaseException as exc:
+        error = type(exc).__name__
+        raise
+    finally:
+        try:
+            usage = details.get('usage')
+            ledger.finish(key, response={'usage':usage} if usage is not None else None, error=error,
+                          seconds=round(time.monotonic()-started, 3))
+        except (OSError, sqlite3.Error, ValueError) as exc:
+            owner.issue(key, f'direct result accounting failed: {type(exc).__name__}')
+        finally:
+            ledger.close()
 
 
 def attempts_since(path, hw, question_id):
@@ -190,6 +236,7 @@ def attempts_since(path, hw, question_id):
     if not path.exists(): return []
     out = []
     with _ro(path) as db:
+        db.execute('BEGIN')  # Read reservations and their ownership from the same snapshot.
         tagged = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE name='call_questions'")}
         rows = db.execute('SELECT rowid,id,provider,model,status,response,error,seconds FROM calls WHERE rowid>? ORDER BY rowid', (hw,)).fetchall()
         owners, reuses = {}, []
@@ -257,8 +304,10 @@ def summarize(attempts, result=None, error=None):
     if isinstance(checks, dict) and checks.get('label'): s1_decided.append(f"check:{checks['label']}")
     status = ((result or {}).get('answer') or {}).get('status') or ('error' if error else None)
     known = round(sum(p or 0.0 for p in priced), 6)
+    fully_priced = not ambiguous and all(p is not None for p in priced)
     return {'answered_by': answered_by, 'status': status, 'api_calls': None if ambiguous else len(new),
-            'api_usd': None if ambiguous else known, 'usd_known': not ambiguous and all(p is not None for p in priced),
+            'api_usd': known if fully_priced else None, 'usd_known': fully_priced,
+            'unpriced_owned_attempts': sum(p is None for p in priced),
             'ownership_complete': not ambiguous, 'attributed_paid_calls': len(new),
             'known_owned_api_estimate_usd': known, 'ambiguous_attempt_ids': [a['attempt_id'] for a in ambiguous],
             'calls_by_model': dict(calls_by_model), 'claude_calls_by_model': dict(claude_calls_by_model), 'claude_calls': len(claude), 'system_one_calls': len(s1),
@@ -289,7 +338,7 @@ class Probe:
                 with _ro(self.ledger_path) as db:db.execute('SELECT rowid FROM calls LIMIT 1').fetchall()
             except (sqlite3.Error,ValueError,OSError):self.accounting_complete=False
         self._token = CURRENT.set(self.question_id)
-        self.owner = _Owner(self.question_id)
+        self.owner = _Owner(self.question_id, self.ledger_path)
         self._owner_token = OWNER.set(self.owner)
         self._scope = model_policy.mark_question()  # Claude requests resolve to the current role ladder
         return self
@@ -374,6 +423,7 @@ def receipt(telemetry, result=None, *, failed=False):
             'windowed_attempts': sum(1 for a in t.get('attempts') or [] if a.get('attribution') == 'window'),
             'ownership_complete': complete, 'attributed_paid_calls': t.get('attributed_paid_calls'),
             'known_owned_api_estimate_usd': t.get('known_owned_api_estimate_usd'),
+            'unpriced_owned_attempts': t.get('unpriced_owned_attempts'),
             'ambiguous_attempt_ids': [a['attempt_id'] for a in ambiguous],
             'attribution_issues': t.get('attribution_issues', []),
             'ledger_consistent': consistent, 'planner_reported_calls': reported,

@@ -8,7 +8,7 @@ from pathlib import Path
 from unittest import mock
 
 from clinical_core.agere.clinical import local_compiler, source_profile
-from clinical_core.agere.tiered import app, ledger as ledger_store, methods, models
+from clinical_core.agere.tiered import app, ledger as ledger_store, methods, models, store
 from tests.core.needs_data import needs_warehouse
 
 
@@ -34,7 +34,9 @@ class Stack:
 class Methods(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory()
-        self.env = mock.patch.dict(os.environ, {'AGERE_TIERED_METHODS': 'on', 'AGERE_TIERED_LEDGER': str(Path(self.dir.name) / 'ledger.sqlite3')})
+        if store.path().is_file():
+            (Path(self.dir.name) / 'semantic.sqlite3').symlink_to(store.path().resolve())
+        self.env = mock.patch.dict(os.environ, {'AGERE_TIERED_METHODS': 'on', 'AGERE_TIERED_DB': str(Path(self.dir.name) / 'semantic.sqlite3'), 'AGERE_TIERED_LEDGER': str(Path(self.dir.name) / 'ledger.sqlite3')})
         self.env.start()
         self.compiled = {'Forecast discharges for the next 7 days': graph('discharge_forecast'), 'How many ED visits were there in 2029?': graph('cohort', 'aggregate'),
                          'Time to readmission for heart failure patients': graph('cohort', 'survival'), 'Detect anomalies in monthly ED visits': graph('monitor')}

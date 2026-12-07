@@ -143,10 +143,13 @@ def check(stack_path, profile, question, sql, roster):
         cols, rows = execute_ro(stack_path, sql)
     except ValueError as exc:
         return {**cand, 'ok': False, 'rejected': str(exc)[:300]}
+    if len({column.casefold().strip() for column in cols})!=len(cols):
+        return {**cand, 'ok': False, 'rejected': 'result has duplicate column labels'}
     probe = {'columns': cols, 'rows': [dict(zip(cols, r)) for r in rows]}
     fatal, warn = verify.sanity(question, sql, probe, roster)
     if fatal: return {**cand, 'ok': False, 'rejected': 'sanity: ' + '; '.join(fatal)[:300]}
-    return {**cand, 'ok': True, 'columns': cols, 'rows': rows, 'signature': signature(rows), 'warnings': warn}
+    return {**cand, 'ok': True, 'columns': cols, 'rows': rows,
+            'signature': json.dumps(verify.signature(probe,bind_fields=True)), 'warnings': warn}
 
 
 def decide(candidates, agree):

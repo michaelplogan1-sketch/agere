@@ -23,6 +23,7 @@ import json
 import sqlite3
 import sys
 import time
+from datetime import date, timedelta
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -99,12 +100,13 @@ def _same(a, b, loose):
 
 
 def _subsets(first_sql, first_params, second_sql, second_params, seed, loose):
-    from . import curriculum
+    from . import curriculum, evaluate
     detail = []
     for cohort in curriculum.patient_subsets(seed):
         db = store.connect(cohort)
         try:
-            a, b = store.run(first_sql, first_params, db)[1], store.run(second_sql, second_params, db)[1]
+            first, second = store.run(first_sql,first_params,db),store.run(second_sql,second_params,db)
+            a,b = evaluate.paired_query_evidence(first,first_sql,first_params,second,second_sql,second_params)
             detail.append({'patients': len(cohort), 'same': _same(a, b, loose), 'rows': [len(a), len(b)]})
         except store.RecipeError as exc:
             detail.append({'patients': len(cohort), 'same': False, 'error': str(exc)[:120]})
@@ -119,15 +121,22 @@ def _params_for_second(recipe):
 
 def check(bottle, question, params, model):
     """One independent re-check. -> ('agree' | 'differ' | 'skipped', detail). Opens its own connections (runs in a thread)."""
-    from . import curriculum, evaluate, models
+    from . import curriculum, evaluate, linked_lifecycle_review, models
     db = store.connect()
     try:
-        saved = store.run(bottle['sql'], params, db)[1]
+        saved_result = store.run(bottle['sql'],params,db)
+        workflow = (bottle.get('provenance') or {}).get('structured_workflow')
+        if workflow in linked_lifecycle_review.KINDS:
+            audit = linked_lifecycle_review.check(workflow,params,saved_result)
+            if audit:
+                return 'agree', {**audit,'usd':0.0}
+            return 'differ', {'where':'raw source records','method':linked_lifecycle_review.METHOD,'usd':0.0}
         second, step = models.llm_recipe(question, model=model)
         if second is None or second.get('read'):
             return 'skipped', {'why': 'the second model wrote no query', 'model': model, 'usd': step.get('usd', 0.0)}
         other = _params_for_second(second)
-        rows = store.run(second['sql'], other, db)[1]
+        reviewer_result = store.run(second['sql'],other,db)
+        saved,rows = evaluate.paired_query_evidence(saved_result,bottle['sql'],params,reviewer_result,second['sql'],other)
         detail = {'model': model, 'usd': step.get('usd', 0.0), 'second_sql': second['sql'][:600], 'second_params': other}
         strict = evaluate.correct(saved, rows) and evaluate.correct(rows, saved)
         if not strict and not same_numbers(saved, rows):
@@ -164,6 +173,12 @@ def gate(bottles, bottle):
     """The promotion gate's equivalence step for one candidate. -> the bounded() result, or None when no second query was recorded
     for it (nothing to compare; the rest of the gate decides)."""
     if not equivalence_enabled(): return None
+    provenance = bottle.get('provenance') or {}
+    if provenance.get('second_query') and bottle.get('review_key') and bottle_store.confirmed(bottle['review_key'],provenance):
+        review = provenance['second_query']
+        hit = bottles.match(provenance['question'],statuses=(bottle['status'],))
+        if hit and hit[0]['id']==bottle['id']:
+            return bounded(bottle['sql'],bottle['params'],hit[1],review['sql'],{'second_params':review.get('params') or {}})
     row = bottles.db.execute("SELECT params_json, detail_json FROM bottle_event WHERE bottle_id = ? AND kind = 'check_agree' "
                              "AND detail_json LIKE '%second_sql%' ORDER BY id DESC LIMIT 1", (bottle['id'],)).fetchone()
     if not row: return None
@@ -205,17 +220,28 @@ def _text_domain(db, sql, name, current, limit=4):
     return [current]
 
 
+def _changed_dates(value):
+    """Exercise ISO date strings even when a bottle stores them as text."""
+    if not _re.fullmatch(r'\d{4}-\d{2}-\d{2}',str(value)):
+        return ()
+    try:
+        current = date.fromisoformat(str(value))
+        return tuple((current + timedelta(days=shift)).isoformat() for shift in (-7, 7))
+    except (ValueError, OverflowError):
+        return ()
+
+
 def parameter_cases(db, sql, params, values):
     """-> [values]: the original values, then one parameter varied at a time over the values the data holds."""
     cases = [dict(values)]
     for name, spec in (params or {}).items():
         t, cur = spec.get('type'), values.get(name)
-        if cur is None: continue
+        if cur is None or 'fixed' in spec: continue
         if t == 'year': alt = [str(y) for y in range(2026, 2031)]
         elif t == 'month': alt = [f'{y}-{m:02d}' for y, m in ((2026, 7), (2027, 3), (2028, 12), (2029, 1), (2030, 6))]
         elif t == 'int':
             n = int(cur); alt = sorted({1, 3, max(1, n // 2), n * 2, 10})
-        elif t == 'text': alt = _text_domain(db, sql, name, str(cur))
+        elif t == 'text': alt = _changed_dates(cur) or _text_domain(db, sql, name, str(cur))
         else: alt = []
         for v in alt:
             if str(v) != str(cur): cases.append({**values, name: int(v) if t == 'int' else str(v)})
@@ -242,6 +268,7 @@ def _with_nulls(db, sql):
 
 def bounded(saved_sql, saved_params, values, second_sql, detail):
     """-> {'verdict': 'agree' | 'differ_parameters' | 'differ_nulls' | 'skipped', 'cases', 'counterexample'}. Code only."""
+    from . import evaluate
     second, link = _second_params(second_sql, detail, values)
     if second is None: return {'verdict': 'skipped', 'why': 'second query parameters could not be matched'}
     db = store.connect()
@@ -249,8 +276,9 @@ def bounded(saved_sql, saved_params, values, second_sql, detail):
         cases = parameter_cases(db, saved_sql, saved_params, values)
         def both(v):
             other = {k: (v[link[k]] if k in link else second[k]) for k in second}
-            a = store.run(saved_sql, v, db)[1]; b = store.run(second_sql, other, db)[1]
-            return _same(a, b, loose=True), a, b
+            first, second_result = store.run(saved_sql,v,db),store.run(second_sql,other,db)
+            a,b = evaluate.paired_query_evidence(first,saved_sql,v,second_result,second_sql,other)
+            return _same(a,b,loose=True),a,b
         for v in cases:
             ok, a, b = both(v)
             if not ok: return {'verdict': 'differ_parameters', 'cases': len(cases), 'counterexample': {'values': v, 'saved': str(a[:3])[:200], 'second': str(b[:3])[:200]}}
@@ -382,7 +410,7 @@ def sweep(limit=None, workers=4, models_=None, only=None):
             record = standing(bottles, b['id'])
             new, why, _ = decide(record, b['status'])
         if new:
-            bottles.set_status(b['id'], new, why)
+            new = bottles.set_status(b['id'], new, why, expected_key=b['review_key'], expected_status=b['status'])
             out[f'{b["status"]} -> {new}'] += 1
             differ = next((d for _, _, v, d in done if v == 'differ'), {})
             lines.append(f"{b['id']} {b['status']} -> {new}: {why} | {b['template']}\n   saved:  {b['sql'][:300]}\n   second: {str(differ.get('second_sql'))[:300]}")

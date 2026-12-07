@@ -716,6 +716,10 @@ class Compiler:
         if self.subject is not None: return None  # a named patient is answered whether or not they died (their answer says so)
         if self.population is not None or 'death' not in self.catalog.tables: return None
         if 'patient_id' not in self.catalog.tables.get(self.base, []) or self.base == 'death': return None
+        if self.base == 'encounter':
+            from .local_compiler import received_encounter_grain
+            if received_encounter_grain(self.question.strip().lower(), self.catalog.identity.get('as_of') or ''):
+                return None  # The historical record window defines this denominator, independent of today's roster.
         if not decision_context.population(self.question)['living_only']: return None
         # Mike 2026-10-25: event rates/shares are event grain too, even when their wording is not a count question.
         # Patient counts/lists and explicitly living scopes retain the patient rule.
