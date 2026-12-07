@@ -151,7 +151,7 @@ def policy_identity():
                      'atomic_questions.py', 'answer_shape.py', 'semantic_reader.py', 'answer_checks.py', 'system_one_gate.py',
                      'system_one_cross_check.py', 'acceptance_contract.py', 'requirement_ledger.py',
                      'backstop_agent.py', 'analyst_context.py', 'semantic_docs.py', 'execution_state.py', 'result_assembly.py', 'evidence_projection.py', 'document_review.py', 'span_repair.py', 'typed_document_review.py', 'analysis_tools.py','component_learning.py','adapter_learning.py',
-                     'learned_router.py','tier_router.py','learning_hooks.py','semantic_analyst.py', 'harness_improvement.py')}})
+                     'learned_router.py','tier_router.py','learning_hooks.py','semantic_analyst.py', 'query_checkpoints.py', 'harness_improvement.py')}})
 
 # Rule text in named parts: the hosted planner sends them all (SYSTEM); the local shaper (local_prompt.py) sends the core and only
 # the parts a question needs.
