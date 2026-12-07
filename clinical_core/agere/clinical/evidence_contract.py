@@ -9,7 +9,7 @@ import sqlite3
 from ...contracts import digest
 from . import patient_ids, requirement_ledger
 
-VERSION = 'ask-evidence-contract/1'
+VERSION = 'ask-evidence-contract/2'
 DAY = r'\d{4}-\d{2}-\d{2}'
 AVAILABILITY = re.compile(
     rf'\b(?:available|received|posted|documented)\s+(?:by|through|as of)\s+({DAY})\b', re.I)
@@ -22,6 +22,9 @@ QUOTATION = re.compile(r'\b(?:quote|verbatim|exact wording)\b', re.I)
 OTHER_POPULATION = re.compile(
     r'\b(?:peers|other patients|all patients|rest of|entire (?:cohort|warehouse)|'
     r'overall (?:rate|population)|cohort average|population average)\b', re.I)
+RECORD_ID = re.compile(r'(?:AGR|WHN|WHL|SRC|REC)-[A-Za-z0-9_-]+',re.I)
+AVAILABILITY_FIELDS = frozenset({'available_date','availability_date','received_date','first_available_date',
+                                 'last_available_date','source_available_date','received_at','available_at'})
 
 
 def valid_day(day):
@@ -79,7 +82,57 @@ def fallback_cohort(contract, warehouse, question, cohort):
     return cohort
 
 
-def _record_ids(result):
+def _shown_rows(result):
+    answer=result.get('answer') or {}
+    blocks=(answer,result) if isinstance(answer,dict) else (result,)
+    for block in blocks:
+        for table in block.get('evidence_tables') or []:
+            if isinstance(table,dict):
+                yield from _rows(table.get('columns') or [],table.get('rows') or [])
+        table=block.get('table') or block.get('rows') or []
+        if isinstance(table,list):
+            yield from _rows([],table)
+        elif isinstance(table,dict):
+            yield from _rows(table.get('columns') or [],table.get('rows') or [])
+
+
+def _rows(columns, rows):
+    for row in rows:
+        if isinstance(row,dict):
+            yield row
+        elif isinstance(row,(list,tuple)):
+            yield dict(zip(columns,row))
+
+
+def _availability_cutoff(contract):
+    cutoffs=(contract or {}).get('availability_cutoffs') or []
+    return cutoffs[0] if len(cutoffs)==1 else None
+
+
+def _late(value, cutoff):
+    return isinstance(value,str) and valid_day(value[:10]) and value[:10]>cutoff
+
+
+def _availability_values(row):
+    for key,value in row.items():
+        if re.sub(r'[^a-z0-9]+','_',str(key).casefold()).strip('_') in AVAILABILITY_FIELDS:
+            yield value
+
+
+def fallback_table_exceeds_cutoff(contract, columns, rows, *, database=None):
+    """Reject the whole query table when any displayed source would exceed the cutoff."""
+    cutoff=_availability_cutoff(contract)
+    if not cutoff:
+        return False
+    projected=list(_rows(columns,rows))
+    if any(_late(value,cutoff) for row in projected for value in _availability_values(row)):
+        return True
+    ids=sorted({value for row in projected for value in row.values()
+                if isinstance(value,str) and RECORD_ID.fullmatch(value)})
+    return any(_late(available,cutoff) for _,_,available in _records(database,ids))
+
+
+def _record_ids(result, rows):
     answer=result.get('answer') or {}
     cited = list(answer.get('sources') or []) if isinstance(answer,dict) else []
     for item in ((result.get('record_citations') or {}).get('sources') or []):
@@ -87,8 +140,8 @@ def _record_ids(result):
             cited.append(item.get('record_id'))
         else:
             cited.append(item)
-    return sorted({item for item in cited if isinstance(item,str)
-                   and re.fullmatch(r'(?:AGR|WHN|WHL|SRC|REC)-[A-Za-z0-9_-]+',item,re.I)})[:250]
+    cited.extend(value for row in rows for value in row.values())
+    return sorted({item for item in cited if isinstance(item,str) and RECORD_ID.fullmatch(item)})
 
 
 def _records(path, ids):
@@ -97,9 +150,14 @@ def _records(path, ids):
     try:
         with closing(sqlite3.connect(Path(path).resolve().as_uri()+'?mode=ro',uri=True)) as db:
             sources={row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE name IN ('record','retired_source_record')")}
-            inputs=','.join('?' for _ in ids)
-            return [row for name in sorted(sources)
-                    for row in db.execute(f'SELECT record_id,patient_id,available_date FROM {name} WHERE record_id IN ({inputs})',ids)]
+            rows=[]
+            for start in range(0,len(ids),256):
+                batch=ids[start:start+256]
+                inputs=','.join('?' for _ in batch)
+                for name in sorted(sources):
+                    rows.extend(db.execute(
+                        f'SELECT record_id,patient_id,available_date FROM {name} WHERE record_id IN ({inputs})',batch))
+            return rows
     except sqlite3.Error:
         return []
 
@@ -113,12 +171,14 @@ def assess(context, result, *, database=None):
     subjects=sorted(p for p in selected if isinstance(p,str)) or contract['named_patients']
     scoped_calls=[row['evidence'] for row in obs if row.get('kind')=='bound_execution_scope']
     conflicts=[]
-    ids=_record_ids(result)
+    shown=list(_shown_rows(result))
+    ids=_record_ids(result,shown)
     known=_records(database,ids)
-    cutoff=contract['availability_cutoffs']
+    cutoff=_availability_cutoff(contract)
     if len(subjects)==1 and any(owner and patient_ids.normalize(owner)!=patient_ids.normalize(subjects[0]) for _,owner,_ in known):
         conflicts.append('A cited record belongs to a different patient.')
-    if len(cutoff)==1 and any(available and valid_day(available[:10]) and available[:10]>cutoff[0] for _,_,available in known):
+    if cutoff and (any(_late(available,cutoff) for _,_,available in known)
+                   or any(_late(value,cutoff) for row in shown for value in _availability_values(row))):
         conflicts.append('A cited record was received after the requested availability cutoff.')
     checklists=[item['evidence'] for item in obs if item.get('kind')=='evidence_checklist']
     findings={}

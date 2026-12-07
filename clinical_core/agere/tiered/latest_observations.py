@@ -52,6 +52,8 @@ LAB_NAMES.update({
     'emergency severity index': (None, None),
     'esi': (None, None),
     'respiratory rate': ('respiratory_rate', '9279-1'),
+    'estimated glomerular filtration rate': ('egfr', '33914-3'),
+    'egfr': ('egfr', '33914-3'),
     'oxygen saturation': ('spo2', '2708-6'),
     'measured weight': ('weight', '29463-7'),
     'weight': ('weight', '29463-7'),
@@ -89,6 +91,7 @@ ED_TRIAGE = re.compile(r'\b(?:ed|er|emergency department) triage\b')
 CLOCK = re.compile(r'\b([01]\d|2[0-3]):([0-5]\d)(?::([0-5]\d))?\b')
 UNIT = re.compile(r'\b(?:mg/dl|mmol/l|mmhg|kg)\b')
 OPTIONAL_UNIT = re.compile(r'\b(units?)\s+(?:if|where)\s+applicable\b')
+CORRECTED = re.compile(r'\b(?:corrected|amended)\b',re.I)
 CITATION_QUANTITY = re.compile(
     r'\bcite (?:(?:the|that|those|each|both|all) )?(?:(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten) )?'
     r'((?:exact )?(?:(?:source|original) )?observations?(?: ids?)?)\b'
@@ -172,6 +175,11 @@ def _dated_scope(question, patient_name):
             if alias in ORAL_TEMPERATURE_LABELS:
                 label = 'oral temperature'
             named.append((concept, loinc, label))
+    corrected = bool(CORRECTED.search(text))
+    if corrected and (len(days)!=1 or delta or len(named)!=1):
+        return None
+    if corrected:
+        text=re.sub(r'\bblood\b',' ',CORRECTED.sub(' ',text))
     if not named or set(re.findall(r'[\w-]+', text)) - DATED_WORDS:
         return None
     selectors = {}
@@ -185,6 +193,7 @@ def dated_lab_answer(question, patient, patient_name=None):
     if scope is None:
         return None
     days, is_ed, requested, clocks, delta, explicit_units = scope
+    corrected=int(bool(CORRECTED.search(question)))
     # The trusted adapter projects only scalar observation fields, never
     # whole record payloads or model-authored SQL.
     sql = """SELECT m.record_id,m.name,m.event_date,m.event_time,m.value,m.unit,m.result_status,
@@ -212,6 +221,7 @@ def dated_lab_answer(question, patient, patient_name=None):
              FROM measurement m JOIN record r ON r.patient_id=m.patient_id AND r.record_id=m.record_id
              WHERE m.patient_id=:patient AND r.stream IN ('labs','vitals') AND m.event_date=:day
                AND m.result_current=1 AND m.excluded_reason IS NULL
+               AND (:corrected=0 OR lower(m.result_status) IN ('corrected','amended'))
                AND (lower(m.result_status) IN ('final','corrected','amended') OR (r.stream='vitals'
                     AND lower(json_extract(r.payload,'$.source_vital_observations.'||m.name||'.status'))
                         IN ('final','corrected','amended')))
@@ -237,7 +247,7 @@ def dated_lab_answer(question, patient, patient_name=None):
             for concept, loinc, label in requested:
                 params = {'patient': patient, 'day': day, 'concept': concept,
                           'loinc': loinc, 'labels':json.dumps(ORAL_TEMPERATURE_LABELS
-                          if label=='oral temperature' else [label]), 'clock':clock}
+                          if label=='oral temperature' else [label]), 'clock':clock,'corrected':corrected}
                 cursor = db.execute(sql, params)
                 columns = [column[0] for column in cursor.description]
                 values = cursor.fetchall()

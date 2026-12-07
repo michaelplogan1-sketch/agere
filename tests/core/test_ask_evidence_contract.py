@@ -62,3 +62,23 @@ class EvidenceContractTest(unittest.TestCase):
         question='Compare patient AGP-123456789012 with all patients in the cohort.'
         contract=evidence_contract.build(question,self.source)
         self.assertIsNone(evidence_contract.fallback_cohort(contract,self.path,question,None))
+
+    def test_late_record_in_fallback_evidence_table_withholds_whole_answer(self):
+        with ask_context.request(None,self.question,source=self.source) as context:
+            table={'columns':['source_record_id','paid_dollars'],
+                   'rows':[['AGR-original',100],['AGR-future',-100]]}
+            self.assertTrue(evidence_contract.fallback_table_exceeds_cutoff(
+                context['evidence_contract'],table['columns'],table['rows'],database=self.path))
+            out=answer_release.finalize(self.question,{'answer':{'status':'answered',
+                'headline':'Net $0','sources':[],'evidence_tables':[table]}},context,record_database=self.path)
+            self.assertEqual(out['release_decision']['decision'],'evidence_scope_conflict')
+            self.assertNotIn('AGR-future',json.dumps(out))
+            self.assertNotIn('Net $0',json.dumps(out))
+
+    def test_release_checks_available_date_even_without_a_record_id(self):
+        with ask_context.request(None,self.question,source=self.source) as context:
+            columns=['available_date','event_date','net']
+            self.assertTrue(evidence_contract.fallback_table_exceeds_cutoff(
+                context['evidence_contract'],columns,[('2030-05-11','2030-05-06',123)]))
+            self.assertFalse(evidence_contract.fallback_table_exceeds_cutoff(
+                context['evidence_contract'],columns,[('2030-05-10','2030-05-12',123)]))

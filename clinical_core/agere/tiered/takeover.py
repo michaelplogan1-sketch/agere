@@ -309,6 +309,8 @@ def answer(question, cohort=None, why=None, may_ask=False, seconds=None, *, char
             if observation['kind'] != 'read_only_query':
                 continue
             prior = observation['evidence']
+            if evidence_contract.fallback_table_exceeds_cutoff(contract,prior['columns'],prior['rows'],database=store.path()):
+                continue
             problem = recipes.unknown_filter_values(prior['sql'], prior['params'], lookup, categories_only=True)
             if problem:
                 rejected_category = True
@@ -1006,6 +1008,9 @@ For a grouped question you may preserve a reusable denominator with '
                     rejected_category = True
                     raise store.RecipeError(problem)
                 columns, rows = store.run(sql, bound_params, db=db)
+                if evidence_contract.fallback_table_exceeds_cutoff(contract,columns,rows,database=store.path()):
+                    raise store.RecipeError('The query includes a record received after the requested cutoff. '
+                                            'Filter by source availability before aggregating or returning rows.')
             except store.RecipeError as exc:
                 detail=f'Query failed: {str(exc)[:300]}\nSQL: {action["sql"][:600]}'
                 if delivery and ('no such column' in str(exc) or 'no such table' in str(exc)):
