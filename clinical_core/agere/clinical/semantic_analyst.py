@@ -200,6 +200,19 @@ class SemanticWarehouse:
     def query(self, sql, *, as_of=None, max_rows=2000, max_chars=60000, inspect_incomplete=False):
         if not isinstance(sql, str) or not sql.strip():
             raise ValueError('A read-only SQL statement is required')
+        from . import query_checkpoints
+        defined = getattr(self._local, 'defined', None)
+        views = getattr(self._local, 'defined_views', {}) if defined else {}
+
+        def run():
+            return self._query(sql, as_of, max_rows, max_chars, inspect_incomplete)
+
+        if getattr(self._local, 'native_results', {}):
+            return run()
+        return query_checkpoints.execute(self.path, sql,
+            ['semantic_analyst', sql, as_of or self.as_of, max_rows, max_chars, inspect_incomplete, views], run)
+
+    def _query(self, sql, as_of, max_rows, max_chars, inspect_incomplete):
         # Product investigation uses governed definitions; the standalone reader
         # remains independent of product compiler imports and type checks share
         # the query's existing timeout.

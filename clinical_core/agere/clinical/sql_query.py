@@ -553,9 +553,24 @@ def _execute(path, params, patient_ids=None, target=None, time_limit=None):
     issues = source_tuple_issues(run_sql)
     if issues: raise ValueError('; '.join(issues))
     from . import duckdb_engine  # DuckDB serving (AGERE_SQL_ENGINE=duckdb) with SQLite fallback; shadow comparison
+    uses_views = uses_definition_views(run_sql)
+    engine, shadow = duckdb_engine.engine(), duckdb_engine.shadow_on()
+    from . import query_checkpoints
+
+    def run():
+        return _execute_validated(target, p, shown, dc_receipt, patient_ids, limit, engine, shadow, uses_views)
+
+    if engine != 'sqlite' or shadow:
+        return run()
+    return query_checkpoints.execute(target, run_sql,
+        ['governed_sql', p, shown, dc_receipt, None if patient_ids is None else sorted(patient_ids), uses_views, MAX_ROWS],
+        run)
+
+
+def _execute_validated(target, p, shown, dc_receipt, patient_ids, limit, engine, shadow, uses_views):
+    from . import duckdb_engine
     engine_receipt = None
-    uses_views = uses_definition_views(run_sql)  # the analyst's definition views exist only as temp views on a SQLite connection
-    if duckdb_engine.engine() == 'duckdb' and not uses_views:
+    if engine == 'duckdb' and not uses_views:
         started = time.perf_counter()
         columns, rows, engine_receipt = duckdb_engine.serve(target, p['query'], patient_ids, time_limit=limit,
                                                             max_rows=MAX_ROWS)
@@ -594,7 +609,7 @@ def _execute(path, params, patient_ids=None, target=None, time_limit=None):
         raise ValueError(f'SQL failed: {exc}') from exc
     finally:
         db.close()
-    if duckdb_engine.shadow_on():
+    if shadow:
         engine_receipt = {**(engine_receipt or {'engine': 'sqlite'}), 'shadow': duckdb_engine.shadow(
             target, p['query'], patient_ids, columns, rows[:MAX_ROWS], round(time.perf_counter() - started, 4), max_rows=MAX_ROWS)}
     if fusion['fused'] or fusion.get('fallback'): engine_receipt = {**(engine_receipt or {'engine': 'sqlite'}), 'plan_optimizer': fusion}

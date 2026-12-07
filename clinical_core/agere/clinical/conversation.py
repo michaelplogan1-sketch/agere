@@ -1051,6 +1051,23 @@ def handle_compose(stack,body,hosted_factory=None):
     with (store.bind_stack(getattr(stack,'path',None)),
           bottles.bind(getattr(stack, 'tiered_bottles_path', None)),
           clarification.interaction(body.get('interaction_mode','interactive'))):
+        if 'checkpoint_id' in body:
+            from . import evaluation, query_checkpoints
+            if os.environ.get('AGERE_QUERY_CHECKPOINTS') != 'on' or stack.allow_live:
+                raise ValueError('Query checkpoints require the opt-in, offline synthetic service')
+            if evaluation.active() or 'clarification_response' in body:
+                raise ValueError('Query checkpoints are unavailable during evaluation or clarification replay')
+            request = {key: value for key, value in body.items() if key != 'checkpoint_id'}
+            compose_shape(request)
+            from .shared_planner import policy_identity
+            from . import ask_context
+            with (ask_context.request(stack, request['question']) as context,
+                  query_checkpoints.resume(stack.path, body['checkpoint_id'], request,
+                                           policy=policy_identity(), source=context['source']) as checkpoint):
+                result = _handle_compose(stack, request, hosted_factory=hosted_factory)
+                checkpoint.verify_sources()
+                result['query_checkpoint'] = checkpoint.receipt()
+                return result
         if 'clarification_response'in body:return _resume_compose(stack,body)
         from . import ask_context
         with ask_context.request(stack, body.get('question')):
@@ -1374,6 +1391,8 @@ def _handle_compose(stack, body, hosted_factory=None):
             paused['cohort_transform'] = continuation_origin
         return _finish_compose(stack,body,question,conv,resolution,paused,probe,t0)
     except Exception as exc:
+        from . import query_checkpoints
+        query_checkpoints.verify_sources()
         absent = _stated_absence(stack, resolution['standalone'] if resolution else question, exc)
         if absent is not None:  # every layer declined and the received catalog shows the named data never arrived: the decline states the absence
             result = absent
@@ -1436,7 +1455,8 @@ def _handle_compose(stack, body, hosted_factory=None):
 
 
 def _finish_compose(stack,body,question,conv,resolution,result,probe,t0,hosted_calls=0,hosted_usd=0):
-    from . import answer_log,learning,cost_telemetry,evaluation,clarification
+    from . import answer_log,learning,cost_telemetry,evaluation,clarification,query_checkpoints
+    query_checkpoints.verify_sources()
     probe.mark('compose')
     if hosted_calls or hosted_usd:
         econ = dict(result.get('planning_economics') or {})
