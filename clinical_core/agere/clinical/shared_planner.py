@@ -133,6 +133,8 @@ def policy_identity():
         'clinical_input_policy': clinical_input_identity(),'component_releases':active_identity(),
         'local_serving_prompt':request_plan.fingerprint(Path(training_messages.__file__).read_text()),
         'governed_knowledge': governed_knowledge(), 'financial_rulebook': rulebook_digest(),
+        **{f'tiered_{name}': request_plan.fingerprint((Path(__file__).resolve().parents[1]/'tiered'/name).read_text())
+           for name in ('store.py', 'readiness.py')},
         'answer_context.py': request_plan.fingerprint((Path(__file__).resolve().parents[1]/'deliverables'/'answer_context.py').read_text()), **{
         'subscription_transport.py':request_plan.fingerprint((Path(__file__).resolve().parents[1]/'subscription_transport.py').read_text()),
         'deliverables/workflow.py': request_plan.fingerprint((Path(__file__).resolve().parents[1]/'deliverables'/'workflow.py').read_text())}, **{

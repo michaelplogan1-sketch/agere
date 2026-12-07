@@ -181,12 +181,18 @@ _local = threading.local()   # set only on the thread that is probing: its own c
 def probe():
     """-> (measure rows, requirement rows), computed once per warehouse version in this process."""
     k = _key()
-    cache = store.scoped('readiness')   # bounded with the warehouse cache: live one-patient layers do not pile up
-    if k in cache: return cache[k]
-    with _PROBE:   # one probe per warehouse version: concurrent first questions wait for it instead of probing in parallel
-        if k in cache: return cache[k]
-        cache[k] = _probe(k)
-        return cache[k]
+    from ..clinical import query_checkpoints
+
+    def run():
+        cache = store.scoped('readiness')
+        with _PROBE:
+            if k not in cache:
+                cache[k] = _probe(k)
+            return cache[k]
+
+    if not query_checkpoints.active() or store.mapping() or store.foreign():
+        return run()
+    return query_checkpoints.execute(store.path(), '', ['tiered_readiness', k], run)
 
 
 def _probe(k):

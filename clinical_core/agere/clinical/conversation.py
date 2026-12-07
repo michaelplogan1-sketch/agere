@@ -1045,7 +1045,7 @@ def _stated_absence(stack, question, exc):
         return None
 
 
-def handle_compose(stack,body,hosted_factory=None):
+def handle_compose(stack,body,hosted_factory=None,*,local_checkpoint=False):
     from . import clarification
     from ..tiered import bottles, store
     with (store.bind_stack(getattr(stack,'path',None)),
@@ -1053,17 +1053,21 @@ def handle_compose(stack,body,hosted_factory=None):
           clarification.interaction(body.get('interaction_mode','interactive'))):
         if 'checkpoint_id' in body:
             from . import evaluation, query_checkpoints
-            if os.environ.get('AGERE_QUERY_CHECKPOINTS') != 'on' or stack.allow_live:
-                raise ValueError('Query checkpoints require the opt-in, offline synthetic service')
+            offline = os.environ.get('AGERE_QUERY_CHECKPOINTS') == 'on' and not stack.allow_live
+            if not local_checkpoint and not offline:
+                raise ValueError('Query checkpoints require local synthetic Ask or the opt-in, offline synthetic service')
             if evaluation.active() or 'clarification_response' in body:
                 raise ValueError('Query checkpoints are unavailable during evaluation or clarification replay')
             request = {key: value for key, value in body.items() if key != 'checkpoint_id'}
-            compose_shape(request)
+            _, _, conversation_id = compose_shape(request)
             from .shared_planner import policy_identity
             from . import ask_context
+            if local_checkpoint and not request.get('conversation_id'):
+                raise ValueError('A checkpoint requires the original Ask conversation')
+            binding = {'request': request, 'prior': prior_context(stack.path, conversation_id)} if local_checkpoint else request
             with (ask_context.request(stack, request['question']) as context,
-                  query_checkpoints.resume(stack.path, body['checkpoint_id'], request,
-                                           policy=policy_identity(), source=context['source']) as checkpoint):
+                  query_checkpoints.resume(stack.path, body['checkpoint_id'], binding,
+                                           policy=policy_identity, source=context['source']) as checkpoint):
                 result = _handle_compose(stack, request, hosted_factory=hosted_factory)
                 checkpoint.verify_sources()
                 result['query_checkpoint'] = checkpoint.receipt()

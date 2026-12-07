@@ -18,6 +18,8 @@ _VOLATILE_SQL = re.compile(
 )
 _SOURCE_CHANGED = 'Warehouse changed since the checkpoint. Submit a new checkpoint_id to use the new snapshot.'
 _ACTIVE = ContextVar('compose_query_checkpoint', default=None)
+MAX_RESULT_BYTES = 2 * 1024 * 1024
+MAX_RESULTS = 48
 
 
 def _source_stamp(target):
@@ -38,14 +40,21 @@ class Checkpoint:
     def __init__(self, path, key, request, policy, source):
         if not isinstance(key, str) or not re.fullmatch('[a-f0-9]{32}', key):
             raise ValueError('checkpoint_id must be 32 lowercase hexadecimal characters')
-        directory = Path(path) / 'query-checkpoints'
-        directory.mkdir(mode=0o700, exist_ok=True)
+        self.root = Path(path)
         self.key = key
-        self.path = directory / (key + '.sqlite3')
+        self.path = self.root / 'query-checkpoints' / (key + '.sqlite3')
         self.executed = 0
         self.reused = 0
         self.error = None
-        identity = digest([VERSION, request, policy, source])
+        self.ready = False
+        self.binding = (request, policy, source)
+        if self.path.is_file():
+            self._initialize()
+
+    def _initialize(self):
+        request, policy, source = self.binding
+        self.path.parent.mkdir(mode=0o700, exist_ok=True)
+        identity = digest([VERSION, request, policy() if callable(policy) else policy, source])
         with self.transaction() as db:
             db.execute('CREATE TABLE IF NOT EXISTS request (slot INTEGER PRIMARY KEY CHECK(slot = 1), identity TEXT NOT NULL)')
             db.execute('CREATE TABLE IF NOT EXISTS sources (path TEXT PRIMARY KEY, stamp TEXT NOT NULL)')
@@ -55,8 +64,9 @@ class Checkpoint:
             if db.execute('SELECT identity FROM request WHERE slot=1').fetchone()[0] != identity:
                 raise ValueError('Checkpoint belongs to a different compose request, snapshot or version')
             if source is not None:
-                target = (Path(path) / 'semantic.sqlite3').resolve()
+                target = (self.root / 'semantic.sqlite3').resolve()
                 db.execute('INSERT OR IGNORE INTO sources VALUES (?,?)', (str(target), _source_stamp(target)))
+        self.ready = True
 
     @contextmanager
     def transaction(self):
@@ -67,31 +77,36 @@ class Checkpoint:
             db.execute('BEGIN IMMEDIATE')
             yield db
 
-    def execute(self, target, query_inputs, run):
+    def execute(self, target, query_inputs, run, dependencies=()):
         if self.error is not None:
             raise ValueError(self.error)
-        target = Path(target).resolve()
-        query_id = digest([str(target), query_inputs])
+        if not self.ready:
+            self._initialize()
+        paths = sorted({str(Path(path).resolve()) for path in (target, *dependencies)})
+        query_id = digest([paths, query_inputs])
         with self.transaction() as db:
-            stamp = _source_stamp(target)
-            source = db.execute('SELECT stamp FROM sources WHERE path=?', (str(target),)).fetchone()
-            if source and source[0] != stamp:
-                self.error = _SOURCE_CHANGED
-                raise ValueError(self.error)
+            sources = {path: _source_stamp(Path(path)) for path in paths}
+            for path, stamp in sources.items():
+                saved = db.execute('SELECT stamp FROM sources WHERE path=?', (path,)).fetchone()
+                if saved and saved[0] != stamp:
+                    self.error = _SOURCE_CHANGED
+                    raise ValueError(self.error)
             row = db.execute('SELECT result FROM queries WHERE id=?', (query_id,)).fetchone()
             if row:
                 self.reused += 1
                 return json.loads(row[0])
             result = run()
-            if stamp != _source_stamp(target):
+            if any(stamp != _source_stamp(Path(path)) for path, stamp in sources.items()):
                 self.error = 'Warehouse changed during the checkpointed query. Submit a new checkpoint_id to use the new snapshot.'
                 raise ValueError(self.error)
-            db.execute('INSERT OR IGNORE INTO sources VALUES (?,?)', (str(target), stamp))
+            db.executemany('INSERT OR IGNORE INTO sources VALUES (?,?)', sources.items())
             try:
                 encoded = json.dumps(result, allow_nan=False)
             except (TypeError, ValueError):
-                return result
-            db.execute('INSERT INTO queries VALUES (?,?)', (query_id, encoded))
+                encoded = None
+            size, count = db.execute('SELECT COALESCE(SUM(length(result)), 0), COUNT(*) FROM queries').fetchone()
+            if encoded and count < MAX_RESULTS and size + len(encoded) <= MAX_RESULT_BYTES:
+                db.execute('INSERT INTO queries VALUES (?,?)', (query_id, encoded))
         self.executed += 1
         return result
 
@@ -99,8 +114,9 @@ class Checkpoint:
         return {'id': self.key, 'executed_queries': self.executed, 'reused_queries': self.reused}
 
     def verify_sources(self):
-        with self.transaction() as db:
-            self._verify_sources(db)
+        if self.ready:
+            with self.transaction() as db:
+                self._verify_sources(db)
 
     def _verify_sources(self, db):
         if self.error is not None:
@@ -124,11 +140,15 @@ def resume(path, key, request, *, policy=None, source=None):
         _ACTIVE.reset(token)
 
 
-def execute(target, sql, query_inputs, run):
+def active():
+    return _ACTIVE.get() is not None
+
+
+def execute(target, sql, query_inputs, run, *, dependencies=()):
     checkpoint = _ACTIVE.get()
     if checkpoint is None or _VOLATILE_SQL.search(sql):
         return run()
-    return checkpoint.execute(target, query_inputs, run)
+    return checkpoint.execute(target, query_inputs, run, dependencies)
 
 
 def verify_sources():

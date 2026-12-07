@@ -47,6 +47,8 @@ const pct=(v,d)=>isNum(v)?(100*v).toFixed(d==null?1:d)+'%':'—';
 const label=k=>fieldLabel(k);
 const store={get(k){try{return sessionStorage.getItem(k)}catch(_){return null}},set(k,v){try{v==null?sessionStorage.removeItem(k):sessionStorage.setItem(k,v)}catch(_){}}};
 const newId=()=>(window.crypto&&crypto.randomUUID?crypto.randomUUID():String(Date.now())+Math.random().toString(16).slice(2)).replace(/[^A-Za-z0-9_-]/g,'');
+const askCheckpoints=__ASK_CHECKPOINTS__&&['127.0.0.1','localhost'].includes(location.hostname);
+const pendingAskKey='agere-interrupted-ask';
 const state={cid:store.get('agere-conversation'),turns:[],active:-1,busy:false,csv:{},seq:0,briefing:null,outFilter:null};
 
 /* ---------- SVG charts (hand-written; colours from CSS tokens) ---------- */
@@ -950,6 +952,8 @@ function renderTurn(i){const t=state.turns[i];const box=$('#answer');state.activ
  (ds.blocked||ds.interrupted||a.status!=='answered'?'<div class="brief-status-row"><span class="badge partial">'+esc(status)+'</span></div>':'')+
  (t.archiveNotice?'<div class="archive-message" role="note"><span>'+esc(t.archiveNotice)+'</span></div>':'')+decisionHero(t)+answerTools+answerProvenance(t)+(a.status==='clarify'||(a.readings||[]).length>1?warnBox(a)+readingsBox(a,t.archiveBlocked?'':t.resolved||t.question):'');
  h+='<div class="answer-tabs" role="tablist" aria-label="Answer views">'+['overview','data','method'].map((n,j)=>'<button type="button" id="tab-'+n+'" role="tab" aria-controls="result-'+n+'" aria-selected="'+(j===0)+'" tabindex="'+(j===0?0:-1)+'" data-answer-tab="'+n+'">'+({overview:'Summary',data:ds.patient?'Patients & data':'Data',method:'Evidence'}[n])+'</button>').join('')+'</div><section class="answer-panel" id="result-overview" data-answer-panel="overview" role="tabpanel" aria-labelledby="tab-overview">';
+ const reused=t.data.query_checkpoint?.reused_queries||0;
+ if(reused)h+='<p class="hint" role="status">Reused '+fmt(reused)+' completed SQL '+(reused===1?'result':'results')+' after retry.</p>';
  h+=toolPath(t.data)+answerSnapshot(a)+requestedOutputs(t)+(a.answer_type==='composite'?'':answerSummary(a,{noMetric:true}))+(ds.patient?patientOverview(a):'')+(a.show_evidence_with_answer?sourceTables(a):'')+resultLimitations(a);
  // Legacy visual functions derive figures in the browser. Keep source-returned
  // values in the data view until the stack supplies a presentation-ready chart.
@@ -970,18 +974,32 @@ async function ask(question,opt){opt=opt||{};question=String(question||'').trim(
  const parent=opt.standalone||opt.clarification?null:(['saved','input','auto'].includes(selectedScope)||selectedScope.startsWith('population:')?activeContext:null);
  state.busy=true;$('#askb').disabled=true;$('#newconv').disabled=true;$('#q').readOnly=true;activeTab='overview';
  if(!state.cid){state.cid=newId();store.set('agere-conversation',state.cid)}
- const t={question,pending:true,progressKey:progressKey(),focus:opt.focus,scopeBefore:parent?{context:parent,value:selectedScope}:null};state.turns.push(t);renderTurn(state.turns.length-1);const t0=performance.now();const stopWork=beginWork(t);
- const body=opt.clarification?{conversation_id:state.cid,clarification_response:opt.clarification}:{question,conversation_id:state.cid};
+ const t=opt.retryTurn||{question,focus:opt.focus,scopeBefore:parent?{context:parent,value:selectedScope}:null};
+ if(!opt.retryTurn)state.turns.push(t);
+ Object.assign(t,{pending:true,error:null,retryBody:null,progressKey:progressKey()});
+ const body=opt.retryBody||(opt.clarification?{conversation_id:state.cid,clarification_response:opt.clarification}:{question,conversation_id:state.cid});
+ if(askCheckpoints&&!opt.clarification&&!opt.retryBody)body.checkpoint_id=progressKey();
+ if(body.checkpoint_id)store.set(pendingAskKey,JSON.stringify(body));
+ renderTurn(state.turns.indexOf(t));const t0=performance.now();const stopWork=beginWork(t);
  try{const r=await fetch('/api/stack/compose',{method:'POST',headers:{'content-type':'application/json','X-Agere-Response-View':'answer','X-Agere-Progress-Key':t.progressKey},body:JSON.stringify(body)});
-  const raw=await r.text();let d;try{d=JSON.parse(raw)}catch(_){d={error:raw||'HTTP '+r.status}}t.seconds=(performance.now()-t0)/1000;t.pending=false;
+  const raw=await r.text();let d;try{d=JSON.parse(raw)}catch(_){if(r.ok||r.status>=500)throw new Error('Ask was interrupted.');d={error:raw||'HTTP '+r.status}}
+  if(body.checkpoint_id)store.set(pendingAskKey,null);
+  t.seconds=(performance.now()-t0)/1000;t.pending=false;
   if(d.error||!r.ok){t.error=d.error||('HTTP '+r.status);t.action_context=d.action_context}else{t.data=d;t.resolved=(d.conversation||{}).resolved_question}}
- catch(err){t.pending=false;t.error=String(err)}finally{stopWork();state.busy=false;$('#askb').disabled=false;$('#newconv').disabled=false;$('#q').readOnly=false}
+ catch(err){t.pending=false;t.error=String(err);if(body.checkpoint_id)t.retryBody=body}finally{stopWork();state.busy=false;$('#askb').disabled=false;$('#newconv').disabled=false;$('#q').readOnly=false}
  if(opt.clarification)try{const r=await fetch('/api/stack/conversation?id='+encodeURIComponent(state.cid));if(r.ok){const d=await r.json();for(const item of d.turns||[]){const c=item.answer_summary?.clarification;if(c)for(const old of state.turns)if(old.data?.clarification?.id===c.id)old.data.clarification=c}}}catch(_){}
  state.outFilter=null;renderTurn(state.turns.indexOf(t));completeWork(t);syncContractDemo();loadEcon();loadSaved();document.dispatchEvent(new Event('agere-activity-changed'));return t}
 function loadConversation(){if(!state.cid)return;const epoch=conversationEpoch;fetch('/api/stack/conversation?id='+encodeURIComponent(state.cid)).then(r=>r.ok?r.json():null).then(d=>{if(!d||state.turns.length||epoch!==conversationEpoch)return;
  state.turns=(d.turns||[]).map(transcriptTurn);
- renderThread();const pending=state.turns.map((t,i)=>t.data?.clarification?.status==='pending'?i:-1).filter(i=>i>=0);if(pending.length)renderTurn(pending[pending.length-1])}).catch(()=>{})}
-function newConversation(){if(state.busy)return;conversationEpoch++;state.cid=null;store.set('agere-conversation',null);state.turns=[];state.active=-1;activeContext=null;activeTab='overview';history.replaceState(null,'','/ask'+(demo.on?'?demo=1':''));renderThread();paintTranscript(-1);syncScope(null);setResultMode(false);$('#answer').innerHTML='';$('#q').value='';$('#q').focus()}
+ renderThread();const pending=state.turns.map((t,i)=>t.data?.clarification?.status==='pending'?i:-1).filter(i=>i>=0);if(pending.length)renderTurn(pending[pending.length-1])}).catch(()=>{}).finally(()=>{if(epoch===conversationEpoch)restoreInterruptedAsk()})}
+function restoreInterruptedAsk(){
+ if(!askCheckpoints||state.busy)return;
+ let body;try{body=JSON.parse(store.get(pendingAskKey))}catch(_){return}
+ if(!body||body.conversation_id!==state.cid||!body.question||!/^[a-f0-9]{32}$/.test(body.checkpoint_id))return;
+ state.turns.push({question:body.question,error:'Ask was interrupted.',retryBody:body});
+ renderTurn(state.turns.length-1);
+}
+function newConversation(){if(state.busy)return;store.set(pendingAskKey,null);conversationEpoch++;state.cid=null;store.set('agere-conversation',null);state.turns=[];state.active=-1;activeContext=null;activeTab='overview';history.replaceState(null,'','/ask'+(demo.on?'?demo=1':''));renderThread();paintTranscript(-1);syncScope(null);setResultMode(false);$('#answer').innerHTML='';$('#q').value='';$('#q').focus()}
 function loadEcon(){fetch('/api/stack/economics').then(r=>r.ok?r.json():null).then(e=>{if(!e)return;
  $('#econ').innerHTML='<span class="pill" title="Questions answered by this installation"><b>'+fmt(e.questions||0)+'</b> questions</span>'+
   '<span class="pill" title="Answered without any paid model call"><b>'+(e.share_without_api_calls!=null?Math.round(100*e.share_without_api_calls)+'%':'—')+'</b> without paid calls</span>'+
@@ -1039,7 +1057,8 @@ async function runStep(i){const s=DEMO[i];if(!s||state.busy)return;demo.i=i;rend
 __EXPLORE_JS__
 
 /* ---------- events (delegated; buttons and role=button elements are keyboard reachable) ---------- */
-function activate(el){if(el.dataset.csv){downloadCSV(el.dataset.csv);return}
+function activate(el){if(el.dataset.retryAsk!=null){const t=state.turns[state.active];if(t?.retryBody)ask(t.question,{retryBody:t.retryBody,retryTurn:t});return}
+ if(el.dataset.csv){downloadCSV(el.dataset.csv);return}
  if(el.hasAttribute('data-contract-save')||el.hasAttribute('data-contract-restore')){saveContractInput(el);return}
  if(el.dataset.clarificationOption!=null||el.dataset.clarificationText!=null){const card=el.closest('[data-clarification]');if(!card)return;
   const response=el.dataset.clarificationOption!=null?{id:card.dataset.clarification,option_id:el.dataset.clarificationOption}:{id:card.dataset.clarification,text:card.querySelector('textarea').value.trim()};
@@ -1080,7 +1099,7 @@ function activate(el){if(el.dataset.csv){downloadCSV(el.dataset.csv);return}
   fetch('/api/stack/correct',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({question,note,...(t.data?.learning?.components?.component_learning&&t.data.action_context?.id?{context_id:t.data.action_context.id}:{}),...(rule?{rule}:{})})}).then(r=>r.json()).then(d=>{
    document.dispatchEvent(new Event('agere-activity-changed'));loadLoop();box.innerHTML='<p class="'+(d.error||d.rule_verification?.status==='rejected'?'badc':'goodc')+'" role="status">'+esc(d.error||d.effect||'Correction recorded; related answers require revalidation.')+'</p>'}).catch(e=>{box.innerHTML='<p class="badc">'+esc(e)+'</p>'})}}
 function refreshWorklist(){const t=state.turns[state.active];const box=document.querySelector('[data-worklist]');if(t&&t.data&&box){box.innerHTML=worklist(t.data.answer);box.scrollIntoView({behavior:'smooth',block:'nearest'})}}
-const ACT='[data-contract-save],[data-contract-restore],[data-clarification-option],[data-clarification-text],[data-edit-question],[data-csv],[data-ask],[data-ask-standalone],[data-turn],[data-demo],#demonext,#demoreset,[data-clearfilter],[data-series],[data-pick],[data-answercorrect],[data-flagopen],[data-flagcancel],[data-flagsend],[data-brief-dismiss]';
+const ACT='[data-retry-ask],[data-contract-save],[data-contract-restore],[data-clarification-option],[data-clarification-text],[data-edit-question],[data-csv],[data-ask],[data-ask-standalone],[data-turn],[data-demo],#demonext,#demoreset,[data-clearfilter],[data-series],[data-pick],[data-answercorrect],[data-flagopen],[data-flagcancel],[data-flagsend],[data-brief-dismiss]';
 document.addEventListener('click',e=>{const el=e.target.closest(ACT);if(el){e.preventDefault();activate(el)}});
 document.addEventListener('keydown',e=>{if(e.key!=='Enter'&&e.key!==' ')return;const el=e.target.closest(ACT);if(!el||el.tagName==='BUTTON')return;if(e.target.tagName==='TEXTAREA'||e.target.tagName==='INPUT')return;e.preventDefault();activate(el)});
 document.addEventListener('change',e=>{const d=e.target.closest('[data-demsel]');if(!d)return;const st=state[d.dataset.demsel];const box=document.querySelector('[data-chart="'+d.dataset.demsel+'"]');if(st&&box)box.innerHTML=fanChart(st.series[+d.value],st.o)});
@@ -1092,7 +1111,7 @@ renderThread();loadEcon();setupExplorer();renderDemo();
 </script></body></html>"""
 
 
-def page(*, exhibit=False):
+def page(*, exhibit=False, query_checkpoints=False):
     from .application_shell import header, navigation, nav_script, shell_css
     from .deliverables.patient_dashboard import PATIENT_WORKSPACE_CSS, PATIENT_WORKSPACE_JS
     assets = Path(__file__).parent / 'assets'
@@ -1117,4 +1136,5 @@ def page(*, exhibit=False):
     return (PAGE.replace('__EXPLORE_SHELL__', shell)
             .replace('__EXPLORE_JS__', nav_script() + '\n' + (assets / 'verification_progress.js').read_text() + '\n' + (assets / 'answer_presentation.js').read_text() + '\n' + PATIENT_WORKSPACE_JS + '\n' + (assets / 'explore.js').read_text() + '\n' +
                      (assets / 'experience.js').read_text() + '\n' + (assets / 'gallery.js').read_text() + '\n' + (assets / 'command_center.js').read_text())
+            .replace('__ASK_CHECKPOINTS__', json.dumps(query_checkpoints))
             .replace('__DEMO_STEPS__', json.dumps(DEMO_STEPS).replace('</', '<\\/')))

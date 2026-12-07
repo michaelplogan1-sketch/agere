@@ -137,7 +137,9 @@ def main(argv=None):
         # never relabel another active request as abandoned.
         serve(output / 'clinical', a.port, annotations=output / 'annotations',
               evidence_queries=output / 'evidence', stack=output / 'stack',
-              allow_live_stack=a.allow_live_stack, recovery=recovery, **({'exhibit': exhibit, 'named_exhibits':named_exhibits} if exhibit else {}))
+              allow_live_stack=a.allow_live_stack, recovery=recovery,
+              query_checkpoints=config['synthetic'] is True and not recovery,
+              **({'exhibit': exhibit, 'named_exhibits':named_exhibits} if exhibit else {}))
 
 
 if __name__ == '__main__':

@@ -58,7 +58,14 @@ def answer_feedback(stack,body):
     return learning.record_correction(stack.path,body['question'],body['note'],body.get('expected'),body.get('rule'))
 
 
-def serve(run,port,annotations=None,evidence_queries=None,stack=None,allow_live_stack=False,recovery=None,exhibit=None,named_exhibits=None):
+def local_ask_origin(headers, port):
+    # The local launcher is loopback-only. A shared browser keeps its public
+    # Origin even if its gateway rewrites Host to the loopback upstream.
+    host = headers.get('Host')
+    return host in (f'127.0.0.1:{port}', f'localhost:{port}') and headers.get('Origin') == f'http://{host}'
+
+
+def serve(run,port,annotations=None,evidence_queries=None,stack=None,allow_live_stack=False,recovery=None,exhibit=None,named_exhibits=None,*,query_checkpoints=False):
     if recovery and allow_live_stack:raise ValueError('Restored installations have hosted inference disabled')
     from html import escape
     chart_pages={'/my-chart':exhibit} if exhibit else {}
@@ -384,7 +391,8 @@ def serve(run,port,annotations=None,evidence_queries=None,stack=None,allow_live_
                 elif path=='/api/stack/compose':
                     # {question}, {question, planning} and, for follow-ups, either plus conversation_id.
                     from .clinical import conversation
-                    result=conversation.handle_compose(connected_stack,body)
+                    result=conversation.handle_compose(connected_stack,body,
+                        local_checkpoint=query_checkpoints and local_ask_origin(self.headers,port))
                 elif path=='/api/stack/correct':
                     result=answer_feedback(connected_stack,body)
                 elif path=='/api/stack/briefing-feedback':  # implicit feedback for the briefing ranker (briefing_rank)
@@ -1050,7 +1058,7 @@ def serve(run,port,annotations=None,evidence_queries=None,stack=None,allow_live_
             elif parsed.path=='/ask':
                 if connected_stack is None:self.send_error(404);return
                 from .ask_view import page as ask_page
-                raw=ask_page(exhibit=True).encode() if exhibit else ask_page().encode()
+                raw=ask_page(exhibit=bool(exhibit),query_checkpoints=query_checkpoints).encode()
                 mime='text/html; charset=utf-8'
             elif parsed.path in ('/api/scorecard','/api/stack/quality'):  # Six Sigma defect rates (answer log) + public error-rate scorecard, JSON
                 from .clinical.quality_scorecard import scorecard as quality_scorecard
