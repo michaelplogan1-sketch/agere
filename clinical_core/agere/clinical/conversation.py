@@ -1157,16 +1157,26 @@ def _handle_compose(stack, body, hosted_factory=None):
                                    'reason': ('Looked up the requested topic in the local Agere research archive.'
                                               if archive else 'Matched the question to its versioned public sources.')} if conv else None)
                     return _finish_compose(stack, body, question, conv, resolution, result, probe, t0)
-            from ..tiered import claim_receipts, structured_source
-            native = (claim_receipts.answer(question) or structured_source.named_attribution(question)
+            from ..tiered import claim_receipts, routine_counts, structured_source
+            native = (claim_receipts.named_header(question) or claim_receipts.answer(question) or structured_source.named_attribution(question)
                       or structured_source.native_attribution_count(question)
                       or structured_source.native_claim_remittance(question) or structured_source.native_roster_egfr_count(question)
                       or structured_source.named_inpatient_return(question) or structured_source.named_heart_failure_diagnosis(question))
+            if (native is None and body.get('scope','warehouse') == 'warehouse'
+                    and not requires_saved_cohort(question)):
+                native = (routine_counts.answer(question) or claim_receipts.source_limit(question)
+                          or claim_receipts.missing_scope(stack,question))
             if native is None and getattr(stack, 'synthetic_native_workspace', False):
                 from ..tiered import source_composition, warehouse_gpt
 
                 if not warehouse_gpt.registered_scope(None):
                     native = source_composition.answer(question, native_lab_only=True)
+            if native is None and body.get('scope', 'warehouse') == 'warehouse':
+                from ..tiered import research_intent, warehouse_gpt
+
+                if (research_intent.enabled() and warehouse_gpt.registered_scope(None)
+                        and (not conv or prior_context(stack.path, conv) is None)):
+                    native = research_intent.population(question)
             if native is not None:
                 resolution = ({'standalone':question,'method':'scoped_received_records','frame':None,'follow_up':False,
                                'edits':[],'reason':'Bound the question to the requested periods and received records.'} if conv else None)

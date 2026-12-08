@@ -128,6 +128,15 @@ def _render(question, result, context):
             review = next((o['evidence'] for o in reversed(context.get('observations', []))
                            if o['kind'] == 'analyst_finding_review'), None)
             if review:
+                if (not review.get('complete') and not result.get('clarification_checkpoint')
+                        and not result.get('clarification') and not result.get('workflow')):
+                    from ..tiered import routine_counts
+                    recovered = routine_counts.recover(question,context.get('observations',[]))
+                    if recovered is not None:
+                        sealed = recovered['planner_receipt'].get('verified_output')
+                        if sealed:
+                            return _render(question,{**result,'answer':recovered['answer'],'graph':recovered['graph'],
+                                'planner_receipt':{**receipt,'verified_output':sealed,'recovered_from_complete_sql':True}},context)
                 from .answer_check import materialize
                 result = materialize(question,result,review,context)
                 from .finding_presentation import present

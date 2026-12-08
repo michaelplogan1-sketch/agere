@@ -22,7 +22,20 @@ QUOTATION = re.compile(r'\b(?:quote|verbatim|exact wording)\b', re.I)
 OTHER_POPULATION = re.compile(
     r'\b(?:peers|other patients|all patients|rest of|entire (?:cohort|warehouse)|'
     r'overall (?:rate|population)|cohort average|population average)\b', re.I)
-RECORD_ID = re.compile(r'(?:AGR|WHN|WHL|SRC|REC)-[A-Za-z0-9_-]+',re.I)
+RECORD_ID = re.compile(r'(?:AGR|WHN|WHL|WHX|SRC|REC)-[A-Za-z0-9_-]+',re.I)
+EXACT_RECORD_REQUEST = re.compile(
+    r'\bcite\s+(?:(?:the|each|both|all)\s+)?(?:(?:exact|original|source|received)\s+)*'
+    r'(?P<kind>observations?|(?:claim\s+)?headers?|(?:original\s+)?notes?|(?:FHIR\s+)?resources?)\b',re.I)
+NAMED_SOURCE = re.compile(
+    r'(?<![\w/.-])(?:(?:DocumentReference|Observation|MedicationAdministration|MedicationRequest|'
+    r'DiagnosticReport|ServiceRequest|ImagingStudy|Specimen)/[a-z0-9](?:[a-z0-9.-]{0,62}[a-z0-9])?'
+    r'|(?:WHN|WHL|WHX)-CLM-[a-z0-9]+)(?![\w/-]|\.[\w.-])',re.I)
+NOTE_PART_START = r'(?:who|what|which|where|when|how|was|were|is|are|had|did|does|has|have|can|could|would|whether)\b'
+NOTE_PART_SEPARATOR = re.compile(
+    rf'(?:[,?;]\s*(?:and\s+)?|\s+and\s+)(?={NOTE_PART_START})',re.I)
+NOTE_INTRO = re.compile(
+    r'^\s*(?:according to|in|from|using)\b[^\n?]{0,110}\b'
+    r'(?:DocumentReference/|fhir:fhir:)[a-z0-9.-]+\s*[, :]\s*',re.I)
 AVAILABILITY_FIELDS = frozenset({'available_date','availability_date','received_date','first_available_date',
                                  'last_available_date','source_available_date','received_at','available_at'})
 
@@ -32,6 +45,18 @@ def valid_day(day):
         return date.fromisoformat(day).isoformat() == day
     except (ValueError, TypeError):
         return False
+
+
+def note_parts(question):
+    """Retain each explicit interrogative in a single named-note request."""
+    intro=NOTE_INTRO.match(question)
+    if intro is None:
+        return []
+    wording=re.split(r'[.!?;]\s*(?:please\s+)?cite\b',question[intro.end():],maxsplit=1,flags=re.I)[0]
+    parts=[part.strip(' ,?.;') for part in NOTE_PART_SEPARATOR.split(wording)]
+    if not 2<=len(parts)<=6 or not all(re.match(NOTE_PART_START,p,re.I) and 0<len(p)<=240 for p in parts):
+        return []
+    return [{'id':f'note:{i}','request':part} for i,part in enumerate(parts,1)]
 
 
 def build(question, source):
@@ -144,6 +169,39 @@ def _record_ids(result, rows):
     return sorted({item for item in cited if isinstance(item,str) and RECORD_ID.fullmatch(item)})
 
 
+def citation_count(question):
+    match=EXACT_RECORD_REQUEST.search(question)
+    if not match:
+        return 0
+    return 2 if re.search(r'\bboth\b', match[0], re.I) else 1
+
+
+def _named_citations_verified(database, ids, question):
+    requested={name.casefold() for name in NAMED_SOURCE.findall(question)}
+    if not requested or not ids:
+        return not requested
+    verified=set()
+    try:
+        with closing(sqlite3.connect(Path(database).resolve().as_uri()+'?mode=ro',uri=True)) as db:
+            for record_id in ids:
+                row=db.execute("""SELECT json_extract(payload,'$.source_document_id'),
+                             json_extract(payload,'$.source_fhir_reference'),
+                             json_extract(payload,'$.source_observation_id'),
+                             json_extract(payload,'$.source_medication_request_id'),
+                             CASE WHEN json_extract(payload,'$.prescription_id') LIKE 'fhir:fhir:%'
+                              THEN 'MedicationRequest/'||substr(json_extract(payload,'$.prescription_id'),11) END,
+                             json_extract(payload,'$.payer_claim_id'),
+                             json_extract(payload,'$.resourceType')||'/'||json_extract(payload,'$.id')
+                             FROM record WHERE record_id=?""",(record_id,)).fetchone()
+                verified.update(value.casefold() for value in (row or ()) if isinstance(value,str))
+                for value in (row or ()):
+                    if isinstance(value,str) and value.lower().startswith('fhir:fhir:'):
+                        verified.add(value.lower().replace('fhir:fhir:','documentreference/',1))
+    except (sqlite3.Error,TypeError):
+        return False
+    return requested<=verified
+
+
 def _records(path, ids):
     if not ids or not path or not Path(path).is_file():
         return []
@@ -215,4 +273,30 @@ def protect(result, context, *, database=None):
                       release_decision={'mode':'enforced','decision':'evidence_scope_conflict','open_findings':receipt['conflicts']},
                       planner_receipt={'route':'evidence_scope_conflict'},
                       program_results=[],workflow=[],clinical_execution_authorized=False)
+        return result
+    if not isinstance(answer,dict) or answer.get('status') not in ('answered','partial'):
+        return result
+    question=(context or {}).get('original_question') or ''
+    minimum=citation_count(question)
+    open_items=[]
+    if minimum:
+        cited=_record_ids(result,[])
+        known=_records(database,cited)
+        resolved={row[0] for row in known}
+        if (len(resolved)<minimum or len(resolved)!=len(cited)
+                or not _named_citations_verified(database,cited,question)):
+            open_items.append('The requested exact source citations are unresolved.')
+    checklist=receipt['source_findings'].get('named_note_parts',{})
+    open_items.extend(item['request'] for item in checklist.get('items',[]) if item.get('status')=='unresolved')
+    if minimum or checklist:
+        receipt['completion_status']='partial' if open_items or answer['status']=='partial' else 'verified'
+        receipt['open_requirements']=open_items
+        if not open_items and answer['status']=='answered':
+            result['release_decision']={**result.get('release_decision',{}),'mode':'enforced',
+                'decision':'verified_findings','open_findings':[]}
+    if open_items:
+        missing=list(dict.fromkeys([*answer.get('missing',[]),*open_items]))
+        result['answer']={**answer,'status':'partial','missing':missing}
+        result['release_decision']={**result.get('release_decision',{}),'mode':'enforced',
+            'decision':'partial_findings','open_findings':missing}
     return result

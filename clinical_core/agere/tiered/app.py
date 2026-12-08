@@ -1501,6 +1501,9 @@ def resume(stack, saved, reply):
     context, original, request = saved.get('tiered') or {}, saved['question'], saved['pause']['request']
     option, text = reply.get('option') or {}, ' '.join(str(reply.get('text') or '').split())
     cohort = saved.get('cohort')
+    if context.get('kind') == 'claims_receipt_scope':
+        from . import claim_receipts
+        return claim_receipts.resume_scope(original, context, text)
     if context.get('kind') == 'unfinished':
         from ..clinical import ask_context
         if option.get('id') == 'evidence':
