@@ -68,6 +68,15 @@ python run_tests.py
 
 Runs the core's tests (`--legacy` adds the older modules' tests). No test can call the paid API.
 
+Before promoting an Open Agere Ask release, run the source-bound release checks
+against a standby launcher using the pinned synthetic chart and warehouse bindings.
+This checks the 12 evidence regressions and 8 existing bottles through the normal
+Ask endpoints and requires zero hosted calls.
+
+```bash
+python bench/open_agere_release.py STANDBY_RELEASE_JSON REVISION RECEIPT_DIRECTORY
+```
+
 ## Measure it
 
 ```bash

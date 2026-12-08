@@ -9,12 +9,16 @@ import sqlite3
 
 from ..clinical import answer_release, ask_context
 from ..clinical.local_compiler import MEASUREMENT_ALIASES
-from . import bound_evidence, cohort_evidence, store
+from . import bound_evidence, cohort_evidence, primary_findings, store
 
 
 LOOKUP = re.compile(
     r"(?:(?:please )?(?:show|give|tell)(?: me)?|what (?:is|are|was|were)|what's|which (?:is|are|was|were))?\s*"
     r"(?:(?:the|my) )?(?:most recent|latest|last) (.+)"
+)
+ROUTINE_LOOKUP = (
+    r"(?:what (?:is|was)|give|find|show) (?:this patient's |the patient's |the |my )?(?:latest|most recent|last) (?:recorded )?(.+)",
+    r"what did (?:the|my|this) chart (?:last|most recently) record for (.+)",
 )
 METADATA = (
     r"(?:what|which) (?:day and time|date and time|day|date|time) (?:was it|were they) (?:taken|recorded)",
@@ -25,10 +29,15 @@ METADATA = (
     r"(?:and )?(?:(?:to know )?whether (?:they were|these were)|were (?:they|these)) (?:all )?(?:taken|recorded) on the same day",
     r"what were they(?: with their units)?",
     r"(?:and )?how many days apart were (?:they|those (?:two )?(?:measurements|readings))",
+    r"(?:please )?(?:give|include|report|show) (?:(?:the|its) )?(?:value|result|reading|date|day|time|units?)(?: (?:with|and|in|on) (?:the |its |what )?(?:value|result|reading|date|day|time|units?))*",
+    r"what (?:is|was) (?:it|the (?:value|result|reading))(?: and)?(?: in what units)?(?: and)?(?: on what date)?",
+    r"when was (?:it|that (?:measurement|result|reading)) (?:recorded|taken|measured)(?: and (?:in )?what units)?",
 )
 ALIASES = {
     'bp': 'blood pressure', 'heart rate': 'pulse', 'hemoglobin a1c': 'hba1c',
     'a1c': 'hba1c', 'body weight': 'weight', 'body temperature': 'temperature',
+    'white blood cell count': 'wbc', 'oxygen saturation': 'spo2',
+    'systolic blood pressure': 'systolic_bp', 'diastolic blood pressure': 'diastolic_bp',
 }
 REQUIRED = set('record_id patient_id name concept loinc event_date event_time value unit result_status result_current excluded_reason value_censor'.split())
 
@@ -78,9 +87,10 @@ MACHINE_VITALS = {
 DATED_WORDS = set("""for of on in during at from to was were is are do does you the my what which when show tell me give
     please had did have report reported record recorded observe observed test tests count result results value values reading
     readings lab labs laboratory include including with and or a an each their its it unit units where applicable
-    collection collected time times utc date cite exact dated source sources evidence reference references
+    collection collected time times utc date dates cite exact dated source sources evidence reference references
     observation observations both name fhir id ids selected chart ed triage exact sources
-    compare change signed morning evening measured minus difference earlier later between how state her his""".split())
+    compare change signed morning evening measured minus difference earlier later between how state her his say whether
+    one higher lower increased decreased rose fell equal same unchanged direction went up down charted changed they""".split())
 EXPLICIT_DAY = re.compile(
     r"\b(?:\d{4}-\d{2}-\d{2}|(?:" + bound_evidence.MONTH + r")\.?\s+\d{1,2}(?:st|nd|rd|th)?[,]?\s+\d{4})\b",
     re.I,
@@ -95,6 +105,12 @@ CORRECTED = re.compile(r'\b(?:corrected|amended)\b',re.I)
 CITATION_QUANTITY = re.compile(
     r'\bcite (?:(?:the|that|those|each|both|all) )?(?:(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten) )?'
     r'((?:exact )?(?:(?:source|original) )?observations?(?: ids?)?)\b'
+)
+LATEST_CITATION = re.compile(
+    r'(?:\s*[,;.]\s*|\s+and\s+)(?:and\s+)?(?:please\s+)?cite '
+    r'(?:(?:the|each|both|all) )?(?:exact )?(?:original |source )?'
+    r'(?:observations?|(?:lab |measurement )?records?)(?: ids?)?[.!?]*$',
+    re.I,
 )
 
 
@@ -136,7 +152,7 @@ def _dated_scope(question, patient_name):
     text = OPTIONAL_UNIT.sub(r'\1', text)
     explicit_units = set(UNIT.findall(text))
     text = UNIT.sub('', text)
-    delta = bool(re.search(r'\b(?:change|difference|minus)\b', text))
+    delta = bool(re.search(r'\b(?:chang(?:e|ed)|difference|minus|higher|lower|increased|decreased|rose|fell)\b', text))
     if delta:
         if len(days) != 2 and len(clocks) != 2:
             return None
@@ -299,7 +315,9 @@ def dated_lab_answer(question, patient, patient_name=None):
                 or measurements[0]['unit']!=measurements[1]['unit']):
             return None
         change = Decimal(str(measurements[1]['value'])) - Decimal(str(measurements[0]['value']))
-        finding = f"Change from the earlier to the later observation: {change:+f} {measurements[0]['unit']}."
+        direction = 'higher' if change>0 else 'lower' if change<0 else 'unchanged'
+        finding = (f"Change from the earlier to the later observation: {change:+f} {measurements[0]['unit']}. "
+                   f'The later value was {direction}.')
         lines.append(f'{finding} [1] [2]')
         findings.append({'finding':finding,'citations':[1,2]})
     missing = [] if complete else ['The chart has no verified result for at least one requested observation in this scope.']
@@ -316,19 +334,72 @@ def dated_lab_answer(question, patient, patient_name=None):
     return result
 
 
+def recorded_comparison(question, patient, patient_name=None):
+    """Two unique numeric observations can be compared on the recorded measurement projection."""
+    if re.search(r'\b(?:cit(?:e|ation)s?|exact source|original|collection|collected|corrected|amended|final|am|pm|morning|evening)\b',question,re.I):
+        return None
+    scope=_dated_scope(question,patient_name)
+    if scope is None:
+        return None
+    days,is_ed,measurements,clocks,delta,units=scope
+    if len(days)!=2 or len(measurements)!=1 or is_ed or clocks or not delta:
+        return None
+    concept,_,label=measurements[0]
+    if not concept:
+        return None
+    sql='''SELECT record_id,event_date,value,unit FROM measurement WHERE patient_id=:patient
+           AND concept=:concept AND event_date IN (:earlier,:later) AND result_current=1 AND excluded_reason IS NULL
+           AND typeof(value) IN ('integer','real') AND coalesce(value_censor,'') IN ('','=')
+           AND lower(coalesce(result_status,'')) NOT IN ('cancelled','entered-in-error','entered_in_error')
+           ORDER BY event_date,record_id LIMIT 33'''
+    params={'patient':patient,'concept':concept,'earlier':days[0],'later':days[1]}
+    try:
+        with closing(store.connect(cohort=[patient])) as db:
+            rows=primary_findings.read(db,sql,params,[patient])
+    except sqlite3.OperationalError:
+        return None
+    if len(rows)==33:
+        return None
+    observed={day:{(val,unit) for _,d,val,unit in rows if d==day} for day in days}
+    if any(len(values)!=1 for values in observed.values()):
+        return None
+    (before,unit),(after,later_unit)=(next(iter(observed[day])) for day in days)
+    if not unit or unit!=later_unit or (units and unit.casefold() not in units):
+        return None
+    difference=Decimal(str(after))-Decimal(str(before))
+    direction='higher' if difference>0 else 'lower' if difference<0 else 'unchanged'
+    text=(f'The recorded {label} was {before:g} {unit} on {days[0]} and {after:g} {unit} on {days[1]}. '
+          f'The later value was {direction}. Change: {difference:+f} {unit}.')
+    table=primary_findings.table('Recorded measurements',('Record ID','Measurement date','Recorded value','Unit'),rows)
+    out=primary_findings.deliver(question,[patient],'recorded_measurement_comparison',{},None,text,[table],
+        'Compared unique current numeric values in the selected patient chart for the two requested dates.')
+    out['answer']['sources']=list(dict.fromkeys(r[0] for r in rows))
+    return out
+
+
 def bind(question):
     """Every word must describe an observation or a supported display field."""
-    text = ' '.join(question.casefold().replace('’', "'").replace('(', ' ').replace(')', ' ').split())
-    parts = [p.strip() for p in re.split(r'[?,.!;]+', text) if p.strip()]
+    text = ' '.join(LATEST_CITATION.sub('', question).casefold().replace('’', "'").replace('(', ' ').replace(')', ' ').split())
+    original = text
+    text = re.sub(r'(?<=\w),\s+(?:and\s+)?(?=(?:in what |on what |the )?(?:value|result|date|day|time|units?)\b)', ' and ', text)
+    text = re.sub(r'\band (when was (?:it|that (?:measurement|result|reading)) (?:recorded|taken|measured))\b',r'? \1',text)
+    parts = [p.strip(' ,') for p in re.split(r'[?.!;]+', text) if p.strip(' ,')]
+    original_parts = [p.strip() for p in re.split(r'[?,.!;]+', original) if p.strip()]
+    return _bind_lookup_parts(parts) or _bind_lookup_parts(original_parts)
+
+
+def _bind_lookup_parts(parts):
     if not parts:
         return None
-    match=LOOKUP.fullmatch(parts[0]) or re.fullmatch(r'when (?:were|was) my (.+) (?:last|most recently) (?:measured|recorded|taken)',parts[0])
+    match=next((m for rule in ROUTINE_LOOKUP if (m:=re.fullmatch(rule,parts[0]))),None)
+    match=match or LOOKUP.fullmatch(parts[0]) or re.fullmatch(r'when (?:were|was) my (.+) (?:last|most recently) (?:measured|recorded|taken)',parts[0])
     if not match:
         return None
     for tail in parts[1:]:
         if not any(re.fullmatch(rule, tail) for rule in METADATA):
             return None
-    subject = re.sub(r' (?:in|from|on) (?:my|the) (?:chart|record)$', '', match[1])
+    subject = re.sub(r' (?:(?:in|from|on) (?:my|the|this) (?:chart|record)|for this patient)$', '', match[1])
+    subject = subject.removeprefix('recorded ')
     subject = re.sub(r' (?:readings?|measurements?|results?|values?)$', '', subject)
     names = [re.sub(r' (?:readings?|measurements?|results?|values?)$', '', name) for name in subject.split(' and ')]
     if not 1 <= len(names) <= 6 or any(not re.fullmatch(r"[a-z][a-z0-9 -]{0,63}", n) for n in names):
@@ -451,6 +522,7 @@ def answer(question, patient):
     requested = bind(question)
     if not requested:
         return dated_gaps(question,patient)
+    cite = bool(LATEST_CITATION.search(question))
     with closing(store.connect(cohort=[patient])) as db:
         if not REQUIRED <= {r[1] for r in db.execute('PRAGMA table_info(measurement)')}:
             return None
@@ -463,8 +535,13 @@ def answer(question, patient):
                 if not observations:
                     return None
                 rows.extend(dict(requested=name, **record) for record in observations)
+            citations = original_latest_sources(db, patient, rows) if cite else []
         except (sqlite3.DatabaseError, store.RecipeError):
             return None
+    if cite and not citations:
+        missing = 'The latest measurement was located, but its exact original observation could not be verified.'
+        return primary_findings.deliver(question,[patient],'latest_observations',{},None,missing,[],
+                                        'Checked the current result against its original chart record.',unmet=[missing])
     lines = []
     for r in rows:
         when = r['event_time'] or r['event_date']
@@ -479,9 +556,44 @@ def answer(question, patient):
             lines.append(f'The recorded dates were {interval} calendar days apart.')
     trace={'selected':'latest_observations','outcome':'executed','binding':'patient and recorded measurements','measurements':requested}
     ask_context.remember('capability_dispatch',trace,cohort=[patient])
-    return {'question':question,'route':'tiered_core','workflow':[],'results':[],
+    result = {'question':question,'route':'tiered_core','workflow':[],'results':[],
             'answer':{'status':'answered','answer_type':'table','headline':' '.join(lines),'table':rows,
                       'sources':[r['record_id'] for r in rows],'facts':{},'limitations':[],'grounding':['latest current source observations']},
             'graph':{'interpretation':question,'coverage':'supported_observation','unmet_requirements':[],'nodes':[]},
             'planner_receipt':{'route':'tiered_core','final_tier':'latest_observations','steps':[],'tool_selection':trace,'new_paid_api_calls':0,'known_api_estimate_usd':0},
             'tiered_core':{'final_tier':'latest_observations','escalations':[]}}
+    if cite:
+        result['record_citations'] = {'sources':citations,
+            'findings':[{'finding':line,'citations':[number]} for number,line in enumerate(lines[:len(rows)],1)]}
+        result['answer']['headline'] = ' '.join(
+            [f'{line} [{number}]' for number,line in enumerate(lines[:len(rows)],1)] + lines[len(rows):])
+        answer_release.bind_computation(question,result,'latest_observations',[patient])
+    return result
+
+
+def original_latest_sources(db, patient, rows):
+    """Confirm the latest projected numeric reading against its source value and unit."""
+    sources = []
+    sql = "SELECT stream,payload FROM record WHERE patient_id=? AND record_id=?"
+    for number, row in enumerate(rows, 1):
+        params = (patient, row['record_id'])
+        source = db.execute(sql, params).fetchone()
+        if not source or source[0] not in ('labs','vitals'):
+            return []
+        payload = json.loads(source[1])
+        field, value, unit = 'value', payload.get('value'), payload.get('unit')
+        source_id = payload.get('source_observation_id')
+        if payload.get('resourceType') == 'Observation':
+            quantity = payload.get('valueQuantity') or {}
+            field, value, unit = 'valueQuantity.value', quantity.get('value'), quantity.get('unit') or quantity.get('code')
+            if payload.get('id'):
+                source_id = source_id or f"Observation/{payload['id']}"
+        elif source[0] == 'vitals' and value is None:
+            field = row['name']
+            value, unit = payload.get(field), (payload.get('units') or {}).get(field)
+            source_id = (payload.get('source_vital_observations') or {}).get(field, {}).get('id')
+        if type(value) not in (int,float) or value != row['value'] or unit != row['unit']:
+            return []
+        sources.append({'number':number,'record_id':row['record_id'],'date':row['event_date'],
+            'source_id':source_id or row['record_id'],'title':row['name'],'field':field,'excerpt':str(value)})
+    return sources

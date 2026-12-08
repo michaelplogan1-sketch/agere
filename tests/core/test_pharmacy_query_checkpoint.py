@@ -276,4 +276,7 @@ class PharmacyQueryCheckpoint(unittest.TestCase):
 
 
 if __name__ == '__main__':
-    worker(Path(sys.argv[1]), sys.argv[2] == 'kill')
+    if len(sys.argv)==3 and sys.argv[2] in ('kill','finish'):
+        worker(Path(sys.argv[1]), sys.argv[2]=='kill')
+    else:
+        unittest.main()

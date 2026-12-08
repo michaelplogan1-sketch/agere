@@ -1917,6 +1917,11 @@ class _Run:
                        administration_status=res.get('status'), dose=dose.get('value'),
                        dose_unit=dose.get('unit') or dose.get('code'), route=route.get('text'),
                        source_fhir_dosage=dosage, administration_period=res.get('effectivePeriod'))
+            reasons = [concept.get('text') or next((code.get('display') or code.get('code')
+                       for code in concept.get('coding', []) if code.get('display') or code.get('code')), None)
+                       for concept in res.get('statusReason') or [] if isinstance(concept, dict)]
+            if reasons := list(dict.fromkeys(reason for reason in reasons if isinstance(reason,str) and reason.strip())):
+                rec['source_fhir_status_reason'] = ' / '.join(reasons)
         return stream, rec, None
 
     def _fhir_encounter(self, r, res, folder, pid, mrn, keys, presence=True):

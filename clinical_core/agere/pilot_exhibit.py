@@ -210,7 +210,14 @@ class PilotExhibit:
                         if self.registered:
                             result = (original_chart_record.answer(query,self.patient,shared_trace)
                                       or latest_observations.dated_lab_answer(query,self.patient,self.patient_name)
+                                      or latest_observations.recorded_comparison(query,self.patient,self.patient_name)
+                                      or latest_observations.answer(query,self.patient)
                                       or original_chart_record.inpatient_sepsis(query,self.patient,shared_trace))
+                            if result is None and not details:
+                                from .tiered import research_intent
+
+                                if research_intent.enabled():
+                                    result = research_intent.chart(query,self.patient,shared_trace)
                         if not result and chart_citations.requested(query) and warehouse_gpt.registered_scope([self.patient],personal=True):
                             from .tiered import exact_note, patient_source
                             explicit_note = exact_note.explicitly_named(query)
@@ -246,7 +253,7 @@ class PilotExhibit:
                             if not result:
                                 # Keep verified partial evidence and the full original request in the continuation.
                                 raise TimeoutError('The patient chart investigation did not complete.')
-                        if not result:
+                        if not result and not self.registered:
                             result = latest_observations.answer(query, self.patient)
                     if (not result and not self.complete_packet and warehouse_gpt.subscription_planner(first_line=True)
                             and warehouse_gpt.registered_scope([self.patient],personal=True)):
@@ -300,6 +307,8 @@ class PilotExhibit:
         add_order_context(self.chart,self.patient,visible)
         checkpoint = result.get('clarification_checkpoint')
         visible['release_decision'] = result['release_decision']
+        if receipt := result.get('planner_receipt', {}).get('research_intent_receipt'):
+            visible['research_intent_receipt'] = receipt
         if 'evidence_contract' in result:
             visible['evidence_contract'] = result['evidence_contract']
         if 'record_citations' in result:

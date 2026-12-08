@@ -1,0 +1,350 @@
+{
+  "warehouse_source_digest": "de1e487344c2c5662c55cbe8302497f559bd7cff85d06572f78b1fb2fabedacd",
+  "chart_digests": {
+    "pb-gideon": "70c7afc549257840cfc52b24546e0d1f497be255f0eddd43ba5196575995c0ac",
+    "pb-estelle": "3b1be0200678d0181005f08442d5120f8acaa0d5dcc69ddbdbfbc4e47ed9f515",
+    "pb-maribel": "4b4dea387dd4ca7f893480ffdbd83f28d13b9fb4029404526a6b5610f0e22859",
+    "research-fhir-leona": "65386ff128f8806f8f28ad10b1ec8afb498de23ea11acd3c9de32ef1c15dc1c5",
+    "research-fhir-gideon": "00ae47fa48042e3dab6901d7e3b79742ff1fb1262c25e823a69141cab4dcff4b"
+  },
+  "cases": [
+    {
+      "id": "P02",
+      "scope": "pb-gideon",
+      "question": "According to the single note DocumentReference/current-note-3, who lives with the patient and what two items could that person bring for the team? Cite the exact note.",
+      "route": "dated_original_note",
+      "terms": [
+        "lives with partner",
+        "current bottles",
+        "home weight log"
+      ],
+      "citations": [
+        [
+          "AGR-7ad41e65b480c100d5fb44c8",
+          "DocumentReference/current-note-3"
+        ]
+      ]
+    },
+    {
+      "id": "P09",
+      "scope": "research-fhir-leona",
+      "question": "According to the single note DocumentReference/current-note-icu-nursing, had the turn begun, how soon after the turn was the blood gas due, and what three changes were reasons to page? Cite the exact note.",
+      "route": "dated_original_note",
+      "terms": [
+        "prone turn not yet started",
+        "30–60 minutes",
+        "new hypotension",
+        "sustained desaturation",
+        "rise in plateau pressure"
+      ],
+      "citations": [
+        [
+          "AGR-d34b1f7184708710a3cdd8de",
+          "DocumentReference/current-note-icu-nursing"
+        ]
+      ]
+    },
+    {
+      "id": "P11",
+      "scope": "pb-estelle",
+      "question": "What is the latest recorded hemoglobin A1c in this chart? Give its date, value and unit, and cite the original observation.",
+      "route": "latest_observations",
+      "terms": [
+        "7.2 %",
+        "2026-10-19"
+      ],
+      "citations": [
+        [
+          "AGR-171b4f910865e688631c06af",
+          "Observation/dm-2026-10-laboratory-0"
+        ]
+      ]
+    },
+    {
+      "id": "P12",
+      "scope": "pb-maribel",
+      "question": "What is the latest recorded creatinine in this chart? Give its date, value and unit, and cite the original observation.",
+      "route": "latest_observations",
+      "terms": [
+        "1.04 mg/dl",
+        "2026-11-24"
+      ],
+      "citations": [
+        [
+          "AGR-9c6e5a62cf1d7aaea0ac6e93",
+          "Observation/current-laboratory-2"
+        ]
+      ]
+    },
+    {
+      "id": "P13",
+      "scope": "research-fhir-gideon",
+      "question": "What is the latest recorded potassium in this chart? Give its date, value and unit, and cite the original observation.",
+      "route": "latest_observations",
+      "terms": [
+        "4.4 mmol/l",
+        "2026-11-24"
+      ],
+      "citations": [
+        [
+          "AGR-df1528eac3d17ad168edbedf",
+          "Observation/current-laboratory-1"
+        ]
+      ]
+    },
+    {
+      "id": "P14",
+      "scope": "pb-estelle",
+      "question": "Compare my charted hemoglobin A1c values on 2025-02-12 and 2026-10-19. Give each value with its unit, say how they changed, and cite both exact observations.",
+      "route": "dated_lab_observations",
+      "terms": [
+        "7.3 %",
+        "7.2 %",
+        "2025-02-12",
+        "2026-10-19",
+        "later value was lower"
+      ],
+      "citations": [
+        [
+          "AGR-50548c1b364a7b7123b9fa42",
+          "Observation/dm-2025-02-laboratory-0"
+        ],
+        [
+          "AGR-171b4f910865e688631c06af",
+          "Observation/dm-2026-10-laboratory-0"
+        ]
+      ]
+    },
+    {
+      "id": "P15",
+      "scope": "pb-estelle",
+      "question": "Compare my charted creatinine values on 2024-04-09 and 2025-10-24. Give each value with its unit, say how they changed, and cite both exact observations.",
+      "route": "dated_lab_observations",
+      "terms": [
+        "1.37 mg/dl",
+        "1.36 mg/dl",
+        "2024-04-09",
+        "2025-10-24",
+        "later value was lower"
+      ],
+      "citations": [
+        [
+          "AGR-ee2f553daa19258caf227346",
+          "Observation/renal-2024-laboratory-0"
+        ],
+        [
+          "AGR-c02ab8d933c9bee321d72ea9",
+          "Observation/clinic-2025-laboratory-0"
+        ]
+      ]
+    },
+    {
+      "id": "P16",
+      "scope": "research-fhir-gideon",
+      "question": "Compare my charted potassium values on 2026-08-19 and 2026-10-26. Give each value with its unit, say how they changed, and cite both exact observations.",
+      "route": "dated_lab_observations",
+      "terms": [
+        "4.5 mmol/l",
+        "2026-08-19",
+        "2026-10-26",
+        "later value was unchanged"
+      ],
+      "citations": [
+        [
+          "AGR-4b693afdf7bc4d134db098b1",
+          "Observation/hf-2026-08-laboratory-1"
+        ],
+        [
+          "AGR-7e35392b8b534a4e8171e332",
+          "Observation/gdmt-2026-10-laboratory-1"
+        ]
+      ]
+    },
+    {
+      "id": "P17",
+      "scope": "pb-maribel",
+      "question": "Compare my charted creatinine values on 2025-08-18 and 2026-11-24. Give each value with its unit, say how they changed, and cite both exact observations.",
+      "route": "dated_lab_observations",
+      "terms": [
+        "0.9 mg/dl",
+        "1.04 mg/dl",
+        "2025-08-18",
+        "2026-11-24",
+        "later value was higher"
+      ],
+      "citations": [
+        [
+          "AGR-6faa694fde7b45c68f797139",
+          "Observation/acute-history-lower-urinary-symptoms-laboratory-2"
+        ],
+        [
+          "AGR-9c6e5a62cf1d7aaea0ac6e93",
+          "Observation/current-laboratory-2"
+        ]
+      ]
+    },
+    {
+      "id": "P18",
+      "scope": "research-fhir-leona",
+      "question": "For MedicationAdministration/current-mar-0, which medication, administration status and event time are recorded? Say whether the entry documents a completed administration. Cite the exact original resource.",
+      "route": "original_fhir_record",
+      "terms": [
+        "propofol",
+        "in-progress",
+        "2026-11-24t13:41",
+        "does not document a completed dose"
+      ],
+      "citations": [
+        [
+          "AGR-a89aef178c021375a43b7108",
+          "MedicationAdministration/current-mar-0"
+        ]
+      ]
+    },
+    {
+      "id": "W01",
+      "scope": "warehouse",
+      "question": "How many distinct appointment IDs were kept at WH-PRACTICE-9 in 2029-07?",
+      "route": "bottles",
+      "bottle_id": 1,
+      "rows": [
+        [
+          0
+        ]
+      ]
+    },
+    {
+      "id": "W02",
+      "scope": "warehouse",
+      "question": "From 2028-09-04 through 2028-11-19, how many unique returned-to-stock fills came from provider pharmacy dispenses and payer pharmacy claims respectively? Use the return event date, count distinct fill keys within each source and keep zero groups.",
+      "route": "bottles",
+      "bottle_id": 2,
+      "rows": [
+        [
+          "payer_pharmacy_claims",
+          125
+        ],
+        [
+          "pharmacy_dispenses",
+          245
+        ]
+      ]
+    },
+    {
+      "id": "W03",
+      "scope": "warehouse",
+      "question": "For pharmacy claim transactions from 2029-08-06 through 2029-09-23, count rejected transactions for each of refill too soon and prior authorization required. Use the transaction event date and keep both groups even at zero.",
+      "route": "bottles",
+      "bottle_id": 3,
+      "rows": [
+        [
+          "PRIOR_AUTHORIZATION_REQUIRED",
+          2
+        ],
+        [
+          "REFILL_TOO_SOON",
+          54
+        ]
+      ]
+    },
+    {
+      "id": "W04",
+      "scope": "warehouse",
+      "question": "For bilateral screening mammography from 2028-10-02 through 2029-02-13, give distinct patients with a final result and distinct patients with claim-billed evidence, counted independently. Use the screening event date and show both result statuses even when zero.",
+      "route": "bottles",
+      "bottle_id": 4,
+      "rows": [
+        [
+          "claim_billed",
+          110
+        ],
+        [
+          "final",
+          0
+        ]
+      ]
+    },
+    {
+      "id": "W05",
+      "scope": "warehouse",
+      "question": "For payer WH-PAYER-C2, report the net payer paid dollars across medical claim adjudication transactions dated 2029-04-12 through 2029-05-16, and how many of those transactions had a negative paid delta. Use the adjudication event date and include reversals. Include all recorded claim sources. Return just two columns.",
+      "route": "bottles",
+      "bottle_id": 5,
+      "rows": [
+        [
+          125032.48,
+          3
+        ]
+      ]
+    },
+    {
+      "id": "W06",
+      "scope": "warehouse",
+      "question": "For payer WH-PAYER-1, report the net payer paid dollars across medical claim adjudication transactions dated 2029-11-09 through 2029-12-20, and how many of those transactions had a negative paid delta. Use the adjudication event date and include reversals. Include all recorded claim sources. Return just two columns.",
+      "route": "bottles",
+      "bottle_id": 5,
+      "rows": [
+        [
+          86164.42,
+          23
+        ]
+      ]
+    },
+    {
+      "id": "W07",
+      "scope": "warehouse",
+      "question": "For received procedure lines with exact service code 99213 from 2029-02-12 through 2029-05-07, use the service date and report how many rows count in metrics and how many were excluded. Use the received counts-in-metrics flag. Count rows flagged zero as excluded. Null flags are out of both counts.",
+      "route": "bottles",
+      "bottle_id": 6,
+      "rows": [
+        [
+          1400,
+          385
+        ]
+      ]
+    },
+    {
+      "id": "W08",
+      "scope": "warehouse",
+      "question": "Among known inpatient stays discharged from 2029-02-03 through 2029-04-12, count the stays and how many had a recorded primary care encounter 1 to 11 calendar days after discharge. Use the stay discharge date and encounter event date. Use each stay row with its discharge_known flag.",
+      "route": "bottles",
+      "bottle_id": 7,
+      "rows": [
+        [
+          92,
+          14
+        ]
+      ]
+    },
+    {
+      "id": "W17",
+      "scope": "warehouse",
+      "question": "For patient WHP-872860D28C84, give the received claim WHN-CLM-363bbbab4345f641140d from WH-PAYER-C3 with service start 2028-10-02. What was its recorded claim type and received principal diagnosis code? Cite the exact claim header.",
+      "route": "original_claim_header",
+      "terms": [
+        "professional",
+        "z71.89"
+      ],
+      "citations": [
+        [
+          "WHN-R-2bf5556ae0732bf7740e6b"
+        ]
+      ]
+    },
+    {
+      "id": "W18",
+      "scope": "warehouse",
+      "question": "For patient WHP-BB430C6ACF0D, give the received claim WHN-CLM-8298be7a7bfcb05aa4cf from WH-PAYER-C3 with service start 2028-10-02. What was its recorded claim type and received principal diagnosis code? Cite the exact claim header.",
+      "route": "original_claim_header",
+      "terms": [
+        "professional",
+        "z71.89"
+      ],
+      "citations": [
+        [
+          "WHN-R-4aab69d99c3089e5434ee7"
+        ]
+      ]
+    }
+  ]
+}
