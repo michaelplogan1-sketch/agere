@@ -36,23 +36,25 @@ class Operation:
     anchor: bool = False
 
 
-REFERRAL = Operation('referral_completion', 'Specialty and dated completed update tied to this referral.',
-    ('referrals', 'referral_status_updates'), ('Referral', 'Completed update', 'Specialty', 'Completed visit date'),
-    """SELECT a.record_id,u.record_id,json_extract(a.payload,'$.specialty'),
-              json_extract(u.payload,'$.completed_encounter_date')
-       FROM record a JOIN record u ON u.patient_id=a.patient_id
-       WHERE a.record_id=:anchor AND a.patient_id=:patient AND a.stream='referrals'
-         AND u.stream='referral_status_updates'
+REFERRAL = Operation('referral_completion', 'Original referral and dated status evidence.',
+    ('referrals', 'referral_status_updates'),
+    ('Referral', 'Status update', 'Specialty', 'Completed visit date', 'Recorded status', 'Appointment date'),
+    """SELECT a.record_id,u.record_id,
+              coalesce(json_extract(a.payload,'$.specialty'),json_extract(a.payload,'$.requested_specialty')),
+              json_extract(u.payload,'$.completed_encounter_date'),
+              coalesce(json_extract(u.payload,'$.status'),json_extract(a.payload,'$.status')),
+              json_extract(u.payload,'$.appointment_date')
+       FROM record a LEFT JOIN record u ON u.patient_id=a.patient_id
+         AND u.stream='referral_status_updates' AND u.available_date<=:cutoff
          AND (json_extract(u.payload,'$.referral_record_id')=a.record_id OR
               (json_extract(u.payload,'$.referral_record_id') IS NULL
                AND json_extract(u.payload,'$.referral_id')=json_extract(a.payload,'$.referral_id')
                AND (SELECT count(*) FROM record r WHERE r.patient_id=a.patient_id AND r.stream='referrals'
                     AND r.available_date<=:cutoff
                     AND json_extract(r.payload,'$.referral_id')=json_extract(a.payload,'$.referral_id'))=1))
-         AND json_extract(u.payload,'$.status')='completed'
-         AND json_extract(u.payload,'$.completed_encounter_date')<=:cutoff
-         AND a.available_date<=:cutoff AND u.available_date<=:cutoff
-       ORDER BY u.event_date,u.record_id""", True)
+       WHERE a.record_id=:anchor AND a.patient_id=:patient AND a.stream='referrals'
+         AND a.available_date<=:cutoff
+       ORDER BY u.available_date,u.event_date,u.record_id""", True)
 
 LAB = Operation('corrected_observation', 'Original and corrected observations, each with its recorded value and unit.',
     ('labs',), ('Original observation', 'Corrected observation', 'Original value', 'Original unit',
@@ -258,10 +260,18 @@ def observation(db, operation, bindings):
         return None, 'Complete source results could not be read within the request limits'
     if operation.anchor and not rows:
         return None, 'No available exact source binding'
+    if operation is REFERRAL:
+        completed = [row for row in rows if row[1] and row[4]=='completed'
+                     and isinstance(row[3], str) and re.fullmatch(DAY, row[3]) and row[3]<=bindings['cutoff']]
+        if completed:
+            if len({row[3] for row in completed})>1:
+                return completed, 'Multiple completed visit dates are documented'
+            return completed, None
+        if any(row[4]=='completed' for row in rows):
+            return rows, 'A completion status is recorded, but its visit date could not be verified by the cutoff'
+        return rows, None
     if any(any(value is None or value == '' for value in row) for row in rows):
         return rows, 'At least one requested source value is missing'
-    if operation is REFERRAL and len({row[-1] for row in rows}) > 1:
-        return rows, 'Multiple completed visit dates are documented'
     if operation is TRANSACTIONS and any(type(row[-1]) is not int for row in rows):
         return rows, 'A recorded payment delta is not an integer number of cents'
     return rows, None
@@ -272,7 +282,15 @@ def summarize(operation, rows, problem):
     if rows is None:
         return operation.description + suffix
     if operation is REFERRAL and rows and not problem:
-        return f'The referral records specialty {rows[0][2]} and a completed visit on {rows[0][3]}.'
+        _, _, specialty, completed, status, appointment = rows[-1]
+        subject = f'The {specialty} referral' if specialty else 'The referral'
+        if completed and status=='completed':
+            return f'{subject} documents a completed visit on {completed}.'
+        detail = f' The latest available status is {status.replace("_"," ")}' if isinstance(status, str) and status else ''
+        if detail and appointment:
+            detail += f', with an appointment recorded for {appointment}'
+        return f'{subject} has no documented completed visit in the records available by the cutoff.' + (
+            detail + '.' if detail else '')
     if operation is LAB and rows and not problem:
         return f'Original eGFR was {rows[0][2]} {rows[0][3]}. Corrected eGFR was {rows[0][4]} {rows[0][5]}.'
     if operation is ORDER and rows and not problem:
@@ -361,7 +379,7 @@ def answer(question, s1_ledger=None, steps=None, *, native_lab_only=False):
     result = primary_findings.deliver(question, None, 'source_composition', {}, None, ' '.join(findings), evidence,
         'Read-only operations use the same patient and availability cutoff, retaining exact original record identifiers.',
         unmet=uncovered)
-    result['answer']['sources'] = list(dict.fromkeys(citations))
+    result['answer']['sources'] = list(dict.fromkeys(ref for ref in citations if ref))
     result['planner_receipt'].update(capabilities=trace, source_bindings=bindings)
     result['graph']['nodes'] = [{'id': row['operation'], **row} for row in trace]
     ask_context.remember('source_composition', {'operations': trace, 'bindings': bindings})

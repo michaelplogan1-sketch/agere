@@ -5,6 +5,7 @@ import json
 import sqlite3
 from contextlib import closing
 from pathlib import Path
+from urllib.error import HTTPError
 from urllib.request import ProxyHandler, Request, build_opener
 from uuid import uuid4
 
@@ -22,13 +23,19 @@ def digest(path):
         return hashlib.file_digest(handle,'sha256').hexdigest()
 
 
-def ask(origin, endpoint, body):
+def ask(origin, endpoint, body, *, freeze_learning=False):
     data=json.dumps(body).encode() if body is not None else None
-    request=Request(origin+endpoint,data=data,headers={
-        'Origin':origin,'Content-Type':'application/json','X-Agere-Response-View':'answer',
-        'X-Agere-Progress-Key':uuid4().hex})
-    with HTTP.open(request,timeout=55) as response:
-        return json.load(response)
+    headers = {'Origin':origin, 'Content-Type':'application/json', 'X-Agere-Response-View':'answer',
+               'X-Agere-Progress-Key':uuid4().hex}
+    if freeze_learning:
+        headers.update({'X-Agere-Evaluation':'1', 'X-Agere-Frozen-Learning':'open-agere-release-check'})
+    request=Request(origin+endpoint,data=data,headers=headers)
+    try:
+        with HTTP.open(request,timeout=90) as response:
+            return json.load(response)
+    except HTTPError as error:
+        detail = error.read(1000).decode(errors='replace')
+        raise ValueError(f'HTTP {error.code}: {detail}') from error
 
 
 def check(case, result):
@@ -47,6 +54,16 @@ def check(case, result):
         recipe=planner['recipe']
         assert recipe['bottle_id']==case['bottle_id'] and recipe['sql']
         assert [list(row.values()) for row in answer['table']]==case['rows']
+    elif 'counts' in case:
+        verified = [table for table in answer['evidence_tables'] if table['title']=='Verified counts']
+        assert len(verified)==1 and verified[0]['rows']==case['counts'], verified
+        assert all(f'{value:,}' in answer['headline'] for row in case['counts'] for value in row)
+    elif 'source_ids' in case:
+        assert set(answer['sources'])==set(case['source_ids']), answer['sources']
+        shown = {value for table in answer['evidence_tables'] for row in table['rows']
+                 for value in row if isinstance(value,str)}
+        assert set(case['source_ids'])<=shown, shown
+        assert all(term in answer['headline'].casefold() for term in case['terms']), answer['headline']
     else:
         text=' '.join(answer['headline'].casefold().split())
         assert all(term in text for term in case['terms']), text
@@ -61,11 +78,12 @@ def check(case, result):
         assert coverage['record_citations_resolved']==len(checked)
         if route=='dated_original_note':
             items=coverage['source_findings']['named_note_parts']['items']
-            assert len(items)>=2 and all(item['status']=='resolved' and set(item['evidence_ids'])==checked for item in items)
+            assert len(items)>=case.get('required_note_parts',2)
+            assert all(item['status']=='resolved' and set(item['evidence_ids'])==checked for item in items)
     return {'route':route,'paid_calls':0,'status':'passed'}
 
 
-def run(manifest, revision, output):
+def run(manifest, revision, output, *, freeze_learning=False):
     initial_digest=digest(manifest)
     release=load(manifest)
     assert release['revision']==revision, release['revision']
@@ -79,7 +97,9 @@ def run(manifest, revision, output):
     assert config['synthetic']
     assert not config['runtime']['environment'].get('AGERE_RESEARCH_ARCHIVE')
     source=Path(config['build'])/'stack/semantic.sqlite3'
-    fixture=load(FIXTURE)
+    fixture_bytes = FIXTURE.read_bytes()
+    fixture_digest = hashlib.sha256(fixture_bytes).hexdigest()
+    fixture = json.loads(fixture_bytes)
     with closing(sqlite3.connect(source.resolve().as_uri()+'?mode=ro',uri=True)) as db:
         assert db.execute("SELECT value FROM meta WHERE key='source_digest'").fetchone()[0]==fixture['warehouse_source_digest']
     for chart,identity in fixture['chart_digests'].items():
@@ -96,12 +116,16 @@ def run(manifest, revision, output):
         chart=case['scope']
         if chart=='warehouse':
             endpoint='/api/stack/compose'
-            body.update(conversation_id='release-evidence-'+uuid4().hex,checkpoint_id=uuid4().hex)
+            body['conversation_id']='release-evidence-'+uuid4().hex
+            # Normal launch checks use the browser's checkpoint. The separate
+            # comparison mode freezes learning, which cannot write checkpoints.
+            if not freeze_learning:
+                body['checkpoint_id']=uuid4().hex
         else:
             endpoint=f'/api/my-chart/{chart}/ask'
             body['chart_source_sha256']=fixture['chart_digests'][chart]
         try:
-            result=ask(origin,endpoint,body)
+            result=ask(origin,endpoint,body,freeze_learning=freeze_learning)
             (output/f"{case['id']}.json").write_text(json.dumps(result,indent=2,ensure_ascii=False)+'\n')
             if chart!='warehouse':
                 assert result['source_sha256']==body['chart_source_sha256']
@@ -111,8 +135,9 @@ def run(manifest, revision, output):
             results[case['id']]={'status':'failed','error':str(exc)}
         print(case['id'],results[case['id']]['status'],flush=True)
     assert digest(manifest)==initial_digest
-    summary={'revision':revision,'launcher_manifest_sha256':initial_digest,'fixture_sha256':digest(FIXTURE),
-             'results':results,'failures':failures,'verified':len(results)-len(failures)}
+    assert digest(FIXTURE)==fixture_digest, 'The check fixture changed during the run'
+    summary={'revision':revision,'launcher_manifest_sha256':initial_digest,'fixture_sha256':fixture_digest,
+             'results':results,'failures':failures,'verified':len(results)-len(failures),'frozen_learning':freeze_learning}
     (output/'release-check.json').write_text(json.dumps(summary,indent=2,ensure_ascii=False)+'\n')
     return not failures
 
@@ -122,5 +147,6 @@ if __name__=='__main__':
     parser.add_argument('manifest',type=Path)
     parser.add_argument('revision')
     parser.add_argument('output',type=Path)
+    parser.add_argument('--freeze-learning',action='store_true')
     args=parser.parse_args()
-    raise SystemExit(not run(args.manifest.resolve(),args.revision,args.output))
+    raise SystemExit(not run(args.manifest.resolve(),args.revision,args.output,freeze_learning=args.freeze_learning))
