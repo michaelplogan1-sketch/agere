@@ -70,12 +70,18 @@ Runs the core's tests (`--legacy` adds the older modules' tests). No test can ca
 
 Before promoting an Open Agere Ask release, run the source-bound release checks
 against a standby launcher using the pinned synthetic chart and warehouse bindings.
-This checks the 12 evidence regressions and 8 existing bottles through the normal
+This checks the saved evidence regressions and 8 existing bottles through the normal
 Ask endpoints and requires zero hosted calls.
 
 ```bash
 python bench/open_agere_release.py STANDBY_RELEASE_JSON REVISION RECEIPT_DIRECTORY
 ```
+
+For a paired comparison, run the same fixture against both isolated revisions with `--freeze-learning`.
+The ordinary launcher gate still checks the browser-shaped request with its checkpoint. Do not
+compare scores from different question sets as changes caused by a release. Keep task completion,
+exact source traceability, and which execution route ran as separate measurements.
+For question realism and grading, see [the Ask evaluation rubric](bench/ASK_EVALUATION.md).
 
 ## Measure it
 

@@ -25,6 +25,26 @@ class RoutineCountsTest(TestCase):
         self.assertEqual(out['answer']['evidence_tables'][0]['rows'],[[1,2,2,3]])
         self.assertEqual(out['new_paid_api_calls'],0)
 
+    def test_age_and_recorded_coverage_bind_to_the_same_distinct_patient(self):
+        db = sqlite3.connect(':memory:')
+        self.addCleanup(db.close)
+        db.executescript('CREATE TABLE patient(patient_id, age_latest, coverage_type);'
+            "INSERT INTO patient VALUES ('a', 70, 'medicare'), ('b', 71, 'medicare'),"
+            "('a', 70, 'medicare'), ('c', 91, 'medicaid'), ('d', 69, 'medicare'),"
+            "('e', NULL, 'medicare');")
+        for q, count in (
+            ('How many distinct patients age 70 or older have a recorded coverage type of Medicare?',2),
+            ('How many patients over 70 are listed as Medicare?',1),
+            ('How many patients aged 70+ are listed as Medicaid?',1),
+        ):
+            with self.subTest(question=q):
+                plan = routine_counts.routine_plan(q)
+                self.assertEqual(db.execute(plan.sql,plan.params).fetchone(),(count,))
+        self.assertIsNone(routine_counts.routine_plan(
+            'How many patients aged 70 or older are listed as Medicare or Medicaid?'))
+        self.assertIsNone(routine_counts.routine_plan(
+            'How many patients aged 70 or older are listed as Medicare as of 2028-12-01?'))
+
     def test_complete_matching_sql_can_be_used_without_the_analyst_summary(self):
         question='How many distinct patients are in the current warehouse patient table?'
         exact={'kind':'read_only_query','cohort_digest':None,

@@ -7,6 +7,7 @@ import sqlite3
 
 from sqlglot import exp
 
+from ..clinical import ask_context
 from ..clinical.local_compiler import MEASUREMENT_ALIASES
 from . import governed, primary_findings, store, structured_workflows
 
@@ -42,6 +43,19 @@ MEASURES = {c:aliases for c,aliases in MEASUREMENT_ALIASES.items()
 ALIASES = {alias:concept for concept,aliases in MEASURES.items() for alias in aliases}
 MEASURE_NAME = re.compile(r'(?<!\w)(?:'+'|'.join(map(re.escape,sorted(ALIASES,key=len,reverse=True)))+r')(?!\w)')
 NUMERIC = "typeof(value) IN ('integer','real')"
+PATIENT_AGE = (
+    r'(?:(?:with |of )?(?:a |an )?(?:recorded )?(?:latest )?age (?:of )?|(?:aged? )?|(?:are ))'
+    r'(?P<minimum>at least |over |under )?(?P<age>\d{1,3})(?: years?(?: old)?)?'
+    r'(?P<suffix> (?:or older|and older|and over|or younger)|\+)?'
+)
+COVERAGE_LABEL = r'(?:medicaid|medicare|commercial|uninsured)'
+RECORDED_COVERAGE = (
+    rf'(?: (?:who )?(?:have|with) (?:a |an )?recorded coverage type of (?P<coverage>{COVERAGE_LABEL})'
+    rf'| (?:who )?(?:are )?(?:listed|recorded) as (?:having )?(?P<listed>{COVERAGE_LABEL}))'
+)
+AGE_FILTER = re.compile(
+    r'(?:distinct |unique )?patients? ' + PATIENT_AGE + RECORDED_COVERAGE
+)
 DIAGNOSIS = "(is_diagnosis=1 OR (is_diagnosis IS NULL AND diagnosis_basis='ehr_problem_list'))"
 
 
@@ -80,6 +94,16 @@ def patients_plan(text):
     scope=re.sub(r'[.?]','',scope).strip().removeprefix('the ')
     if re.fullmatch(r'(?:distinct |unique )?patients? (?:are )?(?:in|on) (?:the |this )?(?:current )?(?:warehouse(?: patient)? table|warehouse|patient (?:table|roster))',scope):
         sql,params,label='SELECT count(DISTINCT patient_id) FROM patient',{},'distinct patients in the received patient table'
+    elif filters:=AGE_FILTER.fullmatch(scope):
+        value, prefix, suffix = filters['age'], filters['minimum'], filters['suffix']
+        if not value or int(value)>125 or (prefix is not None)==(suffix is not None):
+            return None
+        operator = {'at least ': '>=', 'over ': '>', 'under ': '<'}.get(prefix, '<=' if suffix == ' or younger' else '>=')
+        coverage = filters['coverage'] or filters['listed']
+        age = int(value)
+        sql = f'SELECT count(DISTINCT patient_id) FROM patient WHERE age_latest{operator}:age AND coverage_type=:coverage'
+        params = {'age': age, 'coverage': coverage}
+        label = f'distinct patients with recorded latest age {operator} {age} and recorded coverage type {coverage.title()}'
     elif age:=re.fullmatch(r'(?:distinct |unique )?patients? (?:have (?:a |an )?(?:recorded )?(?:latest )?age of |with (?:a |an )?(?:recorded )?(?:latest )?age of |are )(\d{1,3}) (?:years? )?(?:or older|and older|and over)',scope):
         age_limit=int(age[1])
         if age_limit>125:
@@ -94,7 +118,7 @@ def patients_plan(text):
     else:
         return None
     return RoutineCount('routine_patient_count',sql,params,('patient',),(label,),
-                       'This is a count of the recorded patient table at the received snapshot.')
+                       'This uses the received patient snapshot and the latest recorded age when an age filter is requested.')
 
 
 def routine_plan(question):
@@ -186,6 +210,10 @@ def answer(question):
                 return None
             if plan.params.get('end','')>store.as_of(db) and plan.params.get('status')!='booked':
                 return None
+            if plan.kind == 'routine_patient_count' and {'age', 'coverage'} <= plan.params.keys():
+                if ask_context.bind_execution_scope(plan.kind, clock='snapshot', as_of=store.as_of(db),
+                        filters={'age': plan.params['age'], 'coverage_type': plan.params['coverage']}):
+                    return None
             rows=primary_findings.read(db,plan.sql,plan.params)
     except sqlite3.OperationalError:
         return None

@@ -34,8 +34,10 @@ NOTE_PART_START = r'(?:who|what|which|where|when|how|was|were|is|are|had|did|doe
 NOTE_PART_SEPARATOR = re.compile(
     rf'(?:[,?;]\s*(?:and\s+)?|\s+and\s+)(?={NOTE_PART_START})',re.I)
 NOTE_INTRO = re.compile(
-    r'^\s*(?:according to|in|from|using)\b[^\n?]{0,110}\b'
-    r'(?:DocumentReference/|fhir:fhir:)[a-z0-9.-]+\s*[, :]\s*',re.I)
+    r'^\s*(?:according to|in|from|using)\b[^\n?]{0,110}?\b'
+    r'(?:(?:DocumentReference/|fhir:fhir:)[a-z0-9.-]+\s*[, :]'
+    r'|note(?:\s+(?:from|on|dated)\s+(?:[a-z]{3,9}\.?\s+\d{1,2},?\s+\d{4}'
+    r'|\d{4}-\d{2}-\d{2}))?\s*[:,])\s*',re.I)
 AVAILABILITY_FIELDS = frozenset({'available_date','availability_date','received_date','first_available_date',
                                  'last_available_date','source_available_date','received_at','available_at'})
 
@@ -54,7 +56,7 @@ def note_parts(question):
         return []
     wording=re.split(r'[.!?;]\s*(?:please\s+)?cite\b',question[intro.end():],maxsplit=1,flags=re.I)[0]
     parts=[part.strip(' ,?.;') for part in NOTE_PART_SEPARATOR.split(wording)]
-    if not 2<=len(parts)<=6 or not all(re.match(NOTE_PART_START,p,re.I) and 0<len(p)<=240 for p in parts):
+    if not 1<=len(parts)<=6 or not all(re.match(NOTE_PART_START,p,re.I) and 0<len(p)<=240 for p in parts):
         return []
     return [{'id':f'note:{i}','request':part} for i,part in enumerate(parts,1)]
 
@@ -286,9 +288,12 @@ def protect(result, context, *, database=None):
         if (len(resolved)<minimum or len(resolved)!=len(cited)
                 or not _named_citations_verified(database,cited,question)):
             open_items.append('The requested exact source citations are unresolved.')
-    checklist=receipt['source_findings'].get('named_note_parts',{})
-    open_items.extend(item['request'] for item in checklist.get('items',[]) if item.get('status')=='unresolved')
-    if minimum or checklist:
+    checklists = [receipt['source_findings'][operation]
+                  for operation in ('named_note_parts', 'dated_lab_observations')
+                  if operation in receipt['source_findings']]
+    open_items.extend(item['request'] for checklist in checklists for item in checklist['items']
+                      if item.get('status') != 'resolved')
+    if minimum or checklists:
         receipt['completion_status']='partial' if open_items or answer['status']=='partial' else 'verified'
         receipt['open_requirements']=open_items
         if not open_items and answer['status']=='answered':

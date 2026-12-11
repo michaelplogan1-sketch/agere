@@ -61,6 +61,41 @@ class SourceCompositionTest(unittest.TestCase):
         self.assertEqual([r['operation'] for r in result['planner_receipt']['capabilities']],
                          ['corrected_observation', 'claim_headers_in_window'])
 
+    def test_referral_and_claims_remain_independent_at_availability_cutoffs(self):
+        request = (
+            'For patient SYN-P1, was referral ref-1 completed? Count the received claim headers for service dates '
+            'from 2030-05-01 through 2030-05-07. Use records available by CUTOFF. Cite the original records separately.')
+        rows = (
+            ('ref-1','SYN-P1','referrals','2030-05-01',dict(specialty='dermatology',status='sent')),
+            ('scheduled','SYN-P1','referral_status_updates','2030-05-03',
+             dict(referral_record_id='ref-1',status='scheduled',appointment_date='2030-05-07')),
+            ('completed','SYN-P1','referral_status_updates','2030-05-12',
+             dict(referral_record_id='ref-1',status='completed',completed_encounter_date='2030-05-07')),
+            ('wrong-patient','SYN-P2','referral_status_updates','2030-05-04',
+             dict(referral_record_id='ref-1',status='completed',completed_encounter_date='2030-05-03')),
+        )
+        for cutoff, finding, expected_ids, count in (
+            ('2030-05-08','no documented completed visit',['ref-1','scheduled'],0),
+            ('2030-05-15','completed visit on 2030-05-07',['ref-1','completed'],0),
+            (CUTOFF,'completed visit on 2030-05-07',['ref-1','completed','claim-1'],1),
+        ):
+            with self.subTest(cutoff=cutoff):
+                db = warehouse()
+                db.executemany('INSERT INTO record VALUES (?,?,?,?,?,?)', [
+                    (rid,patient,stream,available,available,json.dumps(payload))
+                    for rid,patient,stream,available,payload in rows
+                ])
+                with patch.object(composition.system_one,'judge_fields') as judge:
+                    answer = self.answer(request.replace('CUTOFF',cutoff),db)['answer']
+                    judge.assert_not_called()
+                self.assertEqual(answer['status'],'answered')
+                self.assertEqual(answer['sources'],expected_ids)
+                self.assertIn(finding,answer['headline'])
+                self.assertIn(f'{count} received payer medical claim headers',answer['headline'])
+                self.assertIn('does not establish a direct link',answer['headline'])
+                if cutoff=='2030-05-08':
+                    self.assertIn('appointment recorded for 2030-05-07',answer['headline'])
+
     def test_missing_claim_stream_keeps_verified_observations(self):
         db = warehouse()
         db.execute("DELETE FROM record WHERE stream='payer_medical_claims'")

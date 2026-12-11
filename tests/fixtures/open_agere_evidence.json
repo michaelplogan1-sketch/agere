@@ -5,7 +5,9 @@
     "pb-estelle": "3b1be0200678d0181005f08442d5120f8acaa0d5dcc69ddbdbfbc4e47ed9f515",
     "pb-maribel": "4b4dea387dd4ca7f893480ffdbd83f28d13b9fb4029404526a6b5610f0e22859",
     "research-fhir-leona": "65386ff128f8806f8f28ad10b1ec8afb498de23ea11acd3c9de32ef1c15dc1c5",
-    "research-fhir-gideon": "00ae47fa48042e3dab6901d7e3b79742ff1fb1262c25e823a69141cab4dcff4b"
+    "research-fhir-gideon": "00ae47fa48042e3dab6901d7e3b79742ff1fb1262c25e823a69141cab4dcff4b",
+    "pb-emmett": "4003f1e4087099c0484b4f1fb866b2cbe13080b0d8a549c2ebb4955c82e80d18",
+    "pb-ruth": "5f006a588345b43f41f5cfe6b6a024858925022cae1acd11e6af3bb53c09eb5e"
   },
   "cases": [
     {
@@ -344,6 +346,303 @@
         [
           "WHN-R-4aab69d99c3089e5434ee7"
         ]
+      ]
+    },
+    {
+      "id": "P21",
+      "scope": "pb-gideon",
+      "question": "In the named original note DocumentReference/gdmt-2026-10-note-0, which sources did pharmacy compare to reconcile actual home medication use? Cite the original note.",
+      "route": "dated_original_note",
+      "terms": [
+        "description of actual use",
+        "current paper list",
+        "dispensing record"
+      ],
+      "citations": [
+        [
+          "AGR-d0fd131c92a2d1b820ef5c8c",
+          "DocumentReference/gdmt-2026-10-note-0"
+        ]
+      ],
+      "required_note_parts": 1
+    },
+    {
+      "id": "P22",
+      "scope": "pb-estelle",
+      "question": "In the named original note DocumentReference/current-note-2, what assistance did the patient need using the commode, and what limitation of the collected urine was flagged? Cite the original note.",
+      "route": "dated_original_note",
+      "terms": [
+        "bedside commode with assistance",
+        "incomplete capture"
+      ],
+      "citations": [
+        [
+          "AGR-49351fbb0506ad0baa63093e",
+          "DocumentReference/current-note-2"
+        ]
+      ],
+      "required_note_parts": 2
+    },
+    {
+      "id": "P23",
+      "scope": "pb-emmett",
+      "question": "What is my most recent recorded hemoglobin result? Include the value, units and recorded date. Cite the source observation.",
+      "route": "latest_observations",
+      "terms": [
+        "8.0 g/dl",
+        "2026-11-24"
+      ],
+      "citations": [
+        [
+          "AGR-ce216f9f5a333f26e1f95594",
+          "Observation/current-laboratory-2"
+        ]
+      ]
+    },
+    {
+      "id": "P24",
+      "scope": "pb-estelle",
+      "question": "Show the latest recorded sodium in this chart. Report its date, reading and units, and cite the original observation.",
+      "route": "latest_observations",
+      "terms": [
+        "137.0 mmol/l",
+        "2026-11-24"
+      ],
+      "citations": [
+        [
+          "AGR-b9767fc0eb423c3fc2cfe103",
+          "Observation/current-laboratory-1"
+        ]
+      ]
+    },
+    {
+      "id": "P25",
+      "scope": "pb-ruth",
+      "question": "Read both original creatinine measurements dated 2020-06-08 and 2022-09-12, with units. Say whether the later result increased or decreased. Cite both exact observations.",
+      "route": "dated_lab_observations",
+      "terms": [
+        "1.19 mg/dl",
+        "1.25 mg/dl",
+        "2020-06-08",
+        "2022-09-12",
+        "later value was higher"
+      ],
+      "citations": [
+        [
+          "AGR-b5326566f96049ef5f2aabae",
+          "Observation/pcp-2020-laboratory-0"
+        ],
+        [
+          "AGR-9bded5e6cab5ecb8580d7616",
+          "Observation/af-2022-laboratory-1"
+        ]
+      ]
+    },
+    {
+      "id": "P26",
+      "scope": "pb-maribel",
+      "question": "From the original note DocumentReference/current-note-1, how was the patient mobilized, and what bedside trends were recorded for the team? Cite the exact note.",
+      "route": "dated_original_note",
+      "terms": [
+        "walked with assistance",
+        "overnight temperature trend and current intake",
+        "oxygen saturation",
+        "respiratory rate"
+      ],
+      "citations": [
+        [
+          "AGR-1cabf33ac83640d0ef689b7c",
+          "DocumentReference/current-note-1"
+        ]
+      ]
+    },
+    {
+      "id": "P27",
+      "scope": "pb-gideon",
+      "question": "What were the creatinine readings with units on 2026-01-12 and 2026-04-15, and was the latter higher or lower? Cite the two source observations.",
+      "route": "dated_lab_observations",
+      "terms": [
+        "1.33 mg/dl",
+        "1.34 mg/dl",
+        "later value was higher"
+      ],
+      "citations": [
+        [
+          "AGR-e1ad3194917c73d2c4d67044",
+          "Observation/hf-2026-01-laboratory-0"
+        ],
+        [
+          "AGR-cb84454d52ada3d63338403a",
+          "Observation/gdmt-2026-04-laboratory-0"
+        ]
+      ]
+    },
+    {
+      "id": "P28",
+      "scope": "pb-emmett",
+      "question": "Read my two hemoglobin measurements dated 2021-05-13 and 2024-07-23. Give both readings and their units. Did the second value rise or fall? Cite both original observations.",
+      "route": "dated_lab_observations",
+      "terms": [
+        "13.3 g/dl",
+        "13 g/dl",
+        "later value was lower"
+      ],
+      "citations": [
+        [
+          "AGR-f4961985c09592faa5414a73",
+          "Observation/gi-2021-laboratory-0"
+        ],
+        [
+          "AGR-23be587ee8d8ac7638ef68bc",
+          "Observation/af-2024-laboratory-0"
+        ]
+      ]
+    },
+    {
+      "id": "P29",
+      "scope": "research-fhir-gideon",
+      "question": "What drug, timing and final administration status does MedicationAdministration/hf-2021-mar-1 document? Cite the exact original resource.",
+      "route": "original_fhir_record",
+      "terms": [
+        "furosemide",
+        "09:47",
+        "completed"
+      ],
+      "citations": [
+        [
+          "AGR-973beeb4180ed2d027a65e94",
+          "MedicationAdministration/hf-2021-mar-1"
+        ]
+      ]
+    },
+    {
+      "id": "W21",
+      "scope": "warehouse",
+      "question": "How many distinct patients age 70 or older have a recorded coverage type of Medicare?",
+      "route": "routine_patient_count",
+      "counts": [
+        [
+          489
+        ]
+      ]
+    },
+    {
+      "id": "W22",
+      "scope": "warehouse",
+      "question": "How many patients aged 70 or older are listed as Medicare?",
+      "route": "routine_patient_count",
+      "counts": [
+        [
+          489
+        ]
+      ]
+    },
+    {
+      "id": "W23",
+      "scope": "warehouse",
+      "question": "How many patients over 70 are listed as Medicare?",
+      "route": "routine_patient_count",
+      "counts": [
+        [
+          451
+        ]
+      ]
+    },
+    {
+      "id": "W24",
+      "scope": "warehouse",
+      "question": "How many patients aged 65+ are listed as Medicare?",
+      "route": "routine_patient_count",
+      "counts": [
+        [
+          641
+        ]
+      ]
+    },
+    {
+      "id": "P30",
+      "scope": "pb-maribel",
+      "question": "In the morning nursing note from November 24, 2026, how did she walk and what trends were handed off to the team? Cite the note.",
+      "route": "dated_original_note",
+      "terms": [
+        "walked with assistance",
+        "overnight temperature trend and current intake",
+        "oxygen saturation",
+        "respiratory rate"
+      ],
+      "citations": [
+        [
+          "AGR-1cabf33ac83640d0ef689b7c",
+          "DocumentReference/current-note-1"
+        ]
+      ]
+    },
+    {
+      "id": "P31",
+      "scope": "pb-emmett",
+      "question": "What was my hemoglobin on May 13, 2021 and July 23, 2024? Did it go down? Cite the observations.",
+      "route": "dated_lab_observations",
+      "terms": [
+        "13.3 g/dl",
+        "13 g/dl",
+        "later value was lower"
+      ],
+      "citations": [
+        [
+          "AGR-f4961985c09592faa5414a73",
+          "Observation/gi-2021-laboratory-0"
+        ],
+        [
+          "AGR-23be587ee8d8ac7638ef68bc",
+          "Observation/af-2024-laboratory-0"
+        ]
+      ]
+    },
+    {
+      "id": "X01",
+      "scope": "warehouse",
+      "question": "For patient WHP-7B859B61CBC7, was referral WHN-R-000a26edea77663160b596 completed? Count the received claim headers for service dates from 2029-07-06 through 2029-07-08. Use records available by 2029-07-09. Cite the original records separately.",
+      "route": "source_composition",
+      "source_ids": [
+        "WHN-R-000a26edea77663160b596",
+        "WHN-R-b98245f7fadc711abd1a68"
+      ],
+      "terms": [
+        "no documented completed visit",
+        "0 received payer medical claim headers",
+        "does not establish a direct link",
+        "appointment recorded for 2029-07-06"
+      ]
+    },
+    {
+      "id": "X02",
+      "scope": "warehouse",
+      "question": "For patient WHP-7B859B61CBC7, was referral WHN-R-000a26edea77663160b596 completed? Count the received claim headers for service dates from 2029-07-06 through 2029-07-08. Use records available by 2029-07-15. Cite the original records separately.",
+      "route": "source_composition",
+      "source_ids": [
+        "WHN-R-000a26edea77663160b596",
+        "WHN-R-2e83f1eba623d67b357925"
+      ],
+      "terms": [
+        "completed visit on 2029-07-06",
+        "0 received payer medical claim headers",
+        "does not establish a direct link"
+      ]
+    },
+    {
+      "id": "X03",
+      "scope": "warehouse",
+      "question": "For patient WHP-7B859B61CBC7, was referral WHN-R-000a26edea77663160b596 completed? Count the received claim headers for service dates from 2029-07-06 through 2029-07-08. Use records available by 2029-08-22. Cite the original records separately.",
+      "route": "source_composition",
+      "source_ids": [
+        "WHN-R-000a26edea77663160b596",
+        "WHN-R-2e83f1eba623d67b357925",
+        "WHN-R-fcaa6fe233384c6067c9d8"
+      ],
+      "terms": [
+        "completed visit on 2029-07-06",
+        "1 received payer medical claim headers",
+        "does not establish a direct link"
       ]
     }
   ]

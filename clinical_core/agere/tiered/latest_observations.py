@@ -6,6 +6,7 @@ from decimal import Decimal
 import json
 import re
 import sqlite3
+from typing import NamedTuple
 
 from ..clinical import answer_release, ask_context
 from ..clinical.local_compiler import MEASUREMENT_ALIASES
@@ -20,6 +21,7 @@ ROUTINE_LOOKUP = (
     r"(?:what (?:is|was)|give|find|show) (?:this patient's |the patient's |the |my )?(?:latest|most recent|last) (?:recorded )?(.+)",
     r"what did (?:the|my|this) chart (?:last|most recently) record for (.+)",
 )
+DISPLAY_FIELD = r"(?:recorded (?:date|day)|value|result|reading|measurement|date|day|time|units?)"
 METADATA = (
     r"(?:what|which) (?:day and time|date and time|day|date|time) (?:was it|were they) (?:taken|recorded)",
     r"(?:and )?(?:was|is) (?:it|that) (?:a )?(?:finished(?: final)?|final)(?: result)?",
@@ -29,7 +31,8 @@ METADATA = (
     r"(?:and )?(?:(?:to know )?whether (?:they were|these were)|were (?:they|these)) (?:all )?(?:taken|recorded) on the same day",
     r"what were they(?: with their units)?",
     r"(?:and )?how many days apart were (?:they|those (?:two )?(?:measurements|readings))",
-    r"(?:please )?(?:give|include|report|show) (?:(?:the|its) )?(?:value|result|reading|date|day|time|units?)(?: (?:with|and|in|on) (?:the |its |what )?(?:value|result|reading|date|day|time|units?))*",
+    rf"(?:please )?(?:give|include|report|show) (?:(?:the|its) )?{DISPLAY_FIELD}"
+    rf"(?:(?:\s*,\s*(?:and )?| (?:with|and|in|on) )(?:the |its |what )?{DISPLAY_FIELD})*",
     r"what (?:is|was) (?:it|the (?:value|result|reading))(?: and)?(?: in what units)?(?: and)?(?: on what date)?",
     r"when was (?:it|that (?:measurement|result|reading)) (?:recorded|taken|measured)(?: and (?:in )?what units)?",
 )
@@ -90,7 +93,8 @@ DATED_WORDS = set("""for of on in during at from to was were is are do does you 
     collection collected time times utc date dates cite exact dated source sources evidence reference references
     observation observations both name fhir id ids selected chart ed triage exact sources
     compare change signed morning evening measured minus difference earlier later between how state her his say whether
-    one higher lower increased decreased rose fell equal same unchanged direction went up down charted changed they""".split())
+    one higher lower increased decreased rose fell equal same unchanged direction went up down charted changed they
+    read original measurement measurements first second two rise fall go""".split())
 EXPLICIT_DAY = re.compile(
     r"\b(?:\d{4}-\d{2}-\d{2}|(?:" + bound_evidence.MONTH + r")\.?\s+\d{1,2}(?:st|nd|rd|th)?[,]?\s+\d{4})\b",
     re.I,
@@ -114,12 +118,20 @@ LATEST_CITATION = re.compile(
 )
 
 
+class DatedObservations(NamedTuple):
+    days: list[str]
+    emergency: bool
+    measurements: list[tuple[str | None, str | None, str]]
+    clocks: list[str]
+    compare: bool
+    units: set[str]
+
+
 def dated_lab_scope(question, patient_name):
     """Keep the single-day scope interface used by the existing chart tools."""
     scope = _dated_scope(question, patient_name)
-    if scope and len(scope[0]) == 1 and not (scope[3] or scope[4]):
-        days, is_ed, requested, *_ = scope
-        return days[0], is_ed, [(concept, loinc) for concept, loinc, _ in requested]
+    if scope and len(scope.days) == 1 and not (scope.clocks or scope.compare):
+        return scope.days[0], scope.emergency, [(concept, loinc) for concept, loinc, _ in scope.measurements]
     return None
 
 
@@ -152,7 +164,20 @@ def _dated_scope(question, patient_name):
     text = OPTIONAL_UNIT.sub(r'\1', text)
     explicit_units = set(UNIT.findall(text))
     text = UNIT.sub('', text)
-    delta = bool(re.search(r'\b(?:chang(?:e|ed)|difference|minus|higher|lower|increased|decreased|rose|fell)\b', text))
+    delta = bool(re.search(
+        r'\b(?:chang(?:e|ed)|difference|minus|higher|lower|increas(?:e|ed)|decreas(?:e|ed)|'
+        r'rose|fell|rise|fall|(?:go|went) (?:up|down))\b', text))
+    # An ordinal points to the order of mention. Only share the chronological
+    # calculation when that order agrees with the requested observations.
+    if delta and re.search(r'\b(?:latter|second|first)\b', text):
+        if len(explicit) != 2 or [next(iter(found)) for found in explicit] != days:
+            return None
+        text = re.sub(r'\blatter\b', 'later', text)
+        # The renderer describes the later value relative to the earlier one.
+        # Keep a request for the opposite direction available to the full planner.
+        if re.search(r'\bfirst\b', text) and not re.search(r'\bcompared (?:with|to) the first\b', text):
+            return None
+        text = re.sub(r'\bcompared (?:with|to) the first\b', '', text)
     if delta:
         if len(days) != 2 and len(clocks) != 2:
             return None
@@ -201,7 +226,7 @@ def _dated_scope(question, patient_name):
     selectors = {}
     for concept, loinc, label in named:
         selectors.setdefault((concept, loinc) if concept or loinc else (label,), (concept, loinc, label))
-    return sorted(days), is_ed, list(selectors.values()), sorted(clocks), delta, explicit_units
+    return DatedObservations(days, is_ed, list(selectors.values()), sorted(clocks), delta, explicit_units)
 
 
 def dated_lab_answer(question, patient, patient_name=None):
@@ -210,6 +235,11 @@ def dated_lab_answer(question, patient, patient_name=None):
         return None
     days, is_ed, requested, clocks, delta, explicit_units = scope
     corrected=int(bool(CORRECTED.search(question)))
+    operation = 'dated_lab_observations'
+    if ask_context.bind_execution_scope(operation, patient=patient, measurement_dates=days,
+            clock='event_date', observation_times_utc=clocks, emergency_only=is_ed,
+            measurements=[concept or loinc or label for concept, loinc, label in requested]):
+        return None
     # The trusted adapter projects only scalar observation fields, never
     # whole record payloads or model-authored SQL.
     sql = """SELECT m.record_id,m.name,m.event_date,m.event_time,m.value,m.unit,m.result_status,
@@ -324,7 +354,15 @@ def dated_lab_answer(question, patient, patient_name=None):
     if 'collection' in question.casefold() or 'collected' in question.casefold():
         if any(not row['collection_time'] for row in rows.values()):
             missing.append('Collection time was not established for every row. Where available, the recorded observation time is shown.')
-    trace = {'selected': 'dated_lab_observations', 'outcome': 'executed', 'record_ids': [r['record_id'] for r in rows.values()]}
+    trace = {'selected': operation, 'outcome': 'executed', 'record_ids': [r['record_id'] for r in rows.values()]}
+    if delta:
+        ask_context.evidence_checklist(operation, {'patient': patient, 'clock': 'event_date'}, [
+            *({'id': f'observation:{index}', 'request': f'Observation on {source["date"]}',
+               'status': 'resolved', 'evidence_ids': [source['record_id']],
+               'field': source['field']} for index, source in enumerate(sources, start=1)),
+            {'id': 'comparison', 'request': 'Compare the two observations', 'status': 'resolved',
+             'evidence_ids': trace['record_ids']},
+        ], cohort=[patient])
     ask_context.remember('capability_dispatch', trace, cohort=[patient])
     result = {'answer': {'status': 'partial' if missing else 'answered', 'headline': '\n'.join(lines),
                          'table': list(rows.values()), 'sources': trace['record_ids'], 'limitations': [], 'missing': missing},
@@ -345,7 +383,8 @@ def recorded_comparison(question, patient, patient_name=None):
     if len(days)!=2 or len(measurements)!=1 or is_ed or clocks or not delta:
         return None
     concept,_,label=measurements[0]
-    if not concept:
+    if not concept or ask_context.bind_execution_scope('recorded_measurement_comparison',
+            patient=patient, measurement_dates=days, clock='event_date', measurements=[concept]):
         return None
     sql='''SELECT record_id,event_date,value,unit FROM measurement WHERE patient_id=:patient
            AND concept=:concept AND event_date IN (:earlier,:later) AND result_current=1 AND excluded_reason IS NULL

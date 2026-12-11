@@ -35,7 +35,7 @@ ADMINISTRATION_MEANING = {
     'entered-in-error': 'This record was entered in error and cannot establish that the dose was given.',
 }
 TYPED_REFERENCE = re.compile(r'(?<![\w./-])[A-Z][A-Za-z]{2,}/[A-Za-z0-9](?:[A-Za-z0-9.-]{0,62}[A-Za-z0-9])?(?![\w/-]|\.[\w.-])')
-ADMIN_FIELDS = re.compile(r'\b(?:status|state|time|clock|timestamp|reason|why|giv(?:en|e)|administrations?|delivered|completed|held|stopped|administered|performed|occurred)\b', re.I)
+ADMIN_FIELDS = re.compile(r'\b(?:status|state|time|timing|clock|timestamp|reason|why|giv(?:en|e)|administrations?|delivered|completed|held|stopped|administered|performed|occurred)\b', re.I)
 ORDER_LINK = re.compile(r'\b(?:medication (?:request|order)|order (?:reference|directions|instructions|status)|(?:linked|related) (?:order|request)|prescrib(?:ed|e))\b', re.I)
 STATUS_REASON = re.compile(r'\b(?:reason|why)\b', re.I)
 DOSE_ACTION = re.compile(r'^\s*(?:please\s+)?(?:give|administer|prescribe|order|stop)\s+(?:the\s+|a\s+|another\s+)?(?:\w+\s+){0,2}(?:dose|medication|drug)\b', re.I)
@@ -146,7 +146,7 @@ def received_fhir_resource(question, patient, trace, *, linked_order=False, repo
     issued = item.get('source_fhir_issued_time')
     common = ('original received dated chart exact cite citation record recorded documented list '
               'show status time date when says say findings finding description verbatim quote report source field value')
-    terms = ('medication administration administered timestamp drug given dose confirm confirms establish '
+    terms = ('medication administration administered timestamp timing final drug given dose confirm confirms establish '
              'completed completion still in progress performed shows show' if administration else
              'diagnostic report radiology radiograph x ray imaging study order request specimen '
              'final conclusion impression issued published examination effective collection collected '
@@ -193,7 +193,7 @@ def received_fhir_resource(question, patient, trace, *, linked_order=False, repo
     elif kind == 'DiagnosticReport' and named and re.search(r'\b(?:conclusion|findings?|impression)\b', wording, re.I):
         heading += ' The received report does not state a conclusion.'
     missing = []
-    if administration and not event and re.search(r'\b(?:when|time|timestamp|date)\b', wording, re.I):
+    if administration and not event and re.search(r'\b(?:when|time|timing|timestamp|date)\b', wording, re.I):
         missing.append('The original administration record does not state an administration time.')
     source_rows = [(rid, reference, field, value) for field, value in fields]
     ask_context.query_result(sql, params, ['record_id','event_date','payload'], [list(rows[0])], [patient])
@@ -307,7 +307,7 @@ def named_record(question, patient, trace):
         linked_order = bool(ORDER_LINK.search(wording))
         if DOSE_ACTION.search(wording) or not (ADMIN_FIELDS.search(wording) or linked_order) or not primary_findings.covers(wording,
                 'read locate pull cite exact original chart record entry source named matching medication administration '
-                'administered effective actual status state time clock timestamp recorded documented filed '
+                'administered effective actual final status state time timing clock timestamp recorded documented filed '
                 'event happened occur occurred stopped paused held interrupted ended finished completed performed treated '
                 'delivered delivery given dose drug MAR tally count mark consider eligible audit completion confirms '
                 'confirm indicate indicates evidence support supports rule out completed completion counted lookup list '
