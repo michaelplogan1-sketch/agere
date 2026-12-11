@@ -563,12 +563,13 @@ def documented_mobility(question, note):
     return {'findings':[finding for span in assessments for finding in quoted_sentence(note,span)['findings']], 'missing':[]}
 
 
-def answer(question, patient=None, chart=None, trace=None):
-    if not (LOOKUP.search(question) and chart_citations.requested(question)):
+def answer(question, patient=None, chart=None, trace=None, *, local_only=False, ordinary=False):
+    ordinary = ordinary and patient is not None and chart is not None and local_only
+    if not ordinary and not (LOOKUP.search(question) and chart_citations.requested(question)):
         return None
     days, _ = bound_evidence.dates_in(question)
     exact = explicitly_named(question)
-    if len(days)>1 or (not days and not exact):
+    if len(days)>1 or (not days and not exact and not ordinary):
         return None
     if patient is None:
         subjects = list(dict.fromkeys(SUBJECT.findall(question)))
@@ -611,7 +612,9 @@ def answer(question, patient=None, chart=None, trace=None):
     notes = [dict(zip(fields,row)) for row in raw]
     day = day or notes[0]['date']
     stages = trace if trace is not None else []
-    stages.append({'component':'scoped_sql','candidate_notes':len(notes)})
+    stages.append({'component':'scoped_sql','candidate_notes':len(notes),'local_note_pass':local_only})
+    if ordinary and not chart_citations.requested(question):
+        question += ' Cite the original note.'
     if len(notes)==1 and (exact or selected_title):
         topics = (original_topic_findings(question, notes[0]) or portal_followup(question, notes[0])
                   or original_turn_handoff(question, notes[0]))
@@ -638,7 +641,7 @@ def answer(question, patient=None, chart=None, trace=None):
         stages.append({'component':'native_problem_history'})
         return deliver(question,patient,chart,reads,history,stages,warehouse)
     selected = len(notes)==1
-    if not selected and not warehouse:
+    if not selected and not warehouse and not ordinary:
         named = named_source(question,[(n['record_id'],n['title'],n['source_id'],n['text'][:160]) for n in notes])
         if named is not None:
             selected_index = next(index for index,note in enumerate(notes) if note['record_id']==named)
@@ -659,6 +662,12 @@ def answer(question, patient=None, chart=None, trace=None):
         if label:
             notes.insert(0,notes.pop(int(label[1:])))
             selected = True
+        elif ordinary:
+            key = named_source(question,[(n['record_id'],n['title'],n['source_id'],n['text'][:160]) for n in notes])
+            if key is not None:
+                index = next(index for index,note in enumerate(notes) if note['record_id']==key)
+                notes.insert(0,notes.pop(index))
+                selected = True
         stages.append({'component':'system_one','selected_note':notes[0]['record_id'] if label else None,
                        'providers':selection['steps']})
     ranked = []
@@ -685,6 +694,20 @@ def answer(question, patient=None, chart=None, trace=None):
         chosen_passages = [p['text'] for p in ranked if p['id'].startswith('1:')]
         findings = medgemma_evidence.checked(question, notes[:1], day, stages, ranked_passages=chosen_passages)
         if findings:
+            if ordinary:
+                # For a bounded original note, preserve qualifications about a selected event
+                # even when the span selector skipped the negative or uncertainty sentence.
+                kept = {quote for _,_,quote in findings}
+                qualifiers = [
+                    span for span in note_sentences.split(notes[0]['text'],uppercase_start=True)
+                    if len(span)<=500 and span not in kept
+                    and re.search(r'\b(?:could not|did not|had not|not yet|unconfirmed)\b',span,re.I)
+                ]
+                if len(notes[0]['text'])<=800 and qualifiers:
+                    from . import registered_documents
+                    proposed = [*findings,*[(span,notes[0]['record_id'],span) for span in qualifiers]]
+                    if registered_documents._verified_claims(question,notes[:1],proposed,day,stages):
+                        findings = proposed
             extracted = {
                 'findings': [{'finding': finding, 'sources': [
                     {'record_id': record, 'field': 'text', 'quote': quote},
@@ -694,6 +717,14 @@ def answer(question, patient=None, chart=None, trace=None):
             checked = deliver(question, patient, chart, reads, extracted, stages, warehouse)
             if checked is not None:
                 return checked
+    if local_only and ordinary and selected and ranked:
+        extracted = review_local_passages(question,notes[0],ranked,stages)
+        if extracted is not None:
+            checked = deliver(question,patient,chart,reads,extracted,stages,warehouse)
+            if checked is not None:
+                return checked
+    if local_only:
+        return None
     packet = {'question':question,'selected_passages':ranked,'notes':notes}
     try:
         text,step = models._claude(models.SLM,NOTE_PROMPT+'\n'+chart_citations.INSTRUCTIONS,

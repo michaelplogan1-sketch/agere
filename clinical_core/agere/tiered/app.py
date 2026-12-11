@@ -890,7 +890,7 @@ def _climb(stack, question, cohort, takeover_ok, near):
             and warehouse_gpt.registered_scope(cohort, personal_chart)):
         outcome = {'steps':[], 'escalations':[], 'seconds':0}
         from contextlib import closing
-        from . import bound_evidence, methods, near as near_match, recipes, registered_documents
+        from . import bound_evidence, methods, near as near_match, recipes, registered_documents, structured_source
         from ..clinical import patient_ids, routing_proposals
         from time import monotonic
         started = monotonic()
@@ -913,23 +913,25 @@ def _climb(stack, question, cohort, takeover_ok, near):
             if outcome.get('documents'):
                 ask_context.remember('specialist_document_findings', {'read':recipe.get('read'),
                     'documents':outcome['documents'][:20], 'total':len(outcome['documents'])},cohort=cohort)
+        if cohort is None and not registered_documents.public_request(question):
+            direct = structured_source.answer(question,native_only=True)
+            if direct is not None:
+                return direct
         label, hint = routing_proposals.decide(question,getattr(getattr(stack,'retriever',None),'encoder',None))
         routing_step = {**hint,'tier':'trained_router'}
         outcome['steps'].append(routing_step)
-        if cohort is None:
-            public = registered_documents.public_request(question)
+        if cohort is None and registered_documents.public_request(question):
             with closing(store.connect()) as db:
-                selected = registered_documents.attempt(question,db,outcome['steps'],proposal=label,public_only=public)
+                selected = registered_documents.attempt(question,db,outcome['steps'],proposal=label,public_only=True)
             if selected is not None:
                 routing_step['dispatch'] = 'registered_document_read'
                 selected['new_paid_api_calls'] = _paid_steps(outcome['steps'])
                 selected['planner_receipt']['new_paid_api_calls'] = selected['new_paid_api_calls']
                 return selected
-            if public:
-                reason = 'The request concerns a published policy. Keep the answer scoped to the original public documents.'
-                ask_context.remember('routing_decision',{'reason':reason},cohort=cohort)
-                outcome.update(generalist_first=True,missing=reason)
-                return _takeover(question,cohort,outcome,stack=stack)
+            reason = 'The request concerns a published policy. Keep the answer scoped to the original public documents.'
+            ask_context.remember('routing_decision',{'reason':reason},cohort=cohort)
+            outcome.update(generalist_first=True,missing=reason)
+            return _takeover(question,cohort,outcome,stack=stack)
         named_subject = cohort is not None or any(
             ref['status'] == 'found' for ref in patient_ids.find(store.path(),question))
         lookup = bound_evidence.finalized_measurement_request(question) if cohort is None else None
@@ -974,11 +976,10 @@ def _climb(stack, question, cohort, takeover_ok, near):
             outcome['steps'].extend(reused['steps'])
             outcome['escalations'].extend(reused['escalations'])
         if cohort is None:
-            from . import capability_router, event_facts, structured_source
+            from . import capability_router, event_facts
             # Hand uncompiled SQL requests to the scoped analyst. A model-written
             # one-query shortcut cannot complete the request before independent review.
-            scoped = (structured_source.answer(question, native_only=True) or event_facts.answer(question)
-                      or capability_router.dispatch(question, steps=outcome['steps'], s1_ledger=s1_ledger))
+            scoped = capability_router.dispatch(question, steps=outcome['steps'], s1_ledger=s1_ledger)
             if scoped is not None:
                 receipt = scoped['planner_receipt']
                 receipt['steps'] = [*outcome['steps'],*receipt.get('steps',[])]
@@ -988,6 +989,18 @@ def _climb(stack, question, cohort, takeover_ok, near):
                     receipt['known_api_estimate_usd'] = usd
                     scoped['planning_economics'].update(known_api_estimate_usd=usd, new_api_estimate_usd=usd)
                 return scoped
+            with closing(store.connect()) as db:
+                selected = registered_documents.attempt(question,db,outcome['steps'],proposal=label)
+            if selected is not None:
+                routing_step['dispatch'] = 'registered_document_read'
+                selected['new_paid_api_calls'] = _paid_steps(outcome['steps'])
+                selected['planner_receipt']['new_paid_api_calls'] = selected['new_paid_api_calls']
+                return selected
+            selected = event_facts.answer(question)
+            if selected is not None:
+                receipt = selected['planner_receipt']
+                receipt['steps'] = [*outcome['steps'],*receipt.get('steps',[])]
+                return selected
         if label:
             ask_context.remember('trained_routing_hint',{'candidate_operator':label,
                 'note':'Use only if the operator preserves the exact subject, requested findings and source evidence.'},cohort=cohort)

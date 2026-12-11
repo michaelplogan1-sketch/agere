@@ -318,6 +318,16 @@ def named_record(question, patient, trace):
                 'state stated states return provide identify'):
             return None
         return received_fhir_resource(question, patient, trace, named=True, linked_order=linked_order)
+    if (kind=='ServiceRequest' and re.search(r'\bjust an order\b',wording,re.I)
+            and RESULT_REQUEST.search(wording)):
+        with closing(store.connect(cohort=[patient])) as db:
+            labels=db.execute("""SELECT json_extract(payload,'$.name') FROM record
+                WHERE patient_id=:patient AND json_extract(payload,'$.source_fhir_reference')=:reference LIMIT 2""",
+                {'patient':patient,'reference':references[0]}).fetchall()
+        label=labels[0][0] if len(labels)==1 else None
+        if label and primary_findings.covers(wording,
+                'actual result can give patient just order source linked attached cite '+label):
+            return received_fhir_resource(question,patient,trace,named=True)
     if not REPORT_FIELDS.search(wording) or not primary_findings.covers(wording,
             'read locate pull cite exact original chart record entry source named matching status state time clock timestamp '
             'issued effective authored published collected report diagnostic linked tied associated link attached order request '

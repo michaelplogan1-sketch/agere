@@ -236,7 +236,9 @@ class PilotExhibit:
                                 if shared_trace:
                                     shared_trace.append({'component':'patient_source_tools','status':'fallback'})
                                 if not explicit_note:
-                                    result = exact_note.answer(query,self.patient,self.chart,shared_trace) or patient_source.answer(query,self.patient,self.chart)
+                                    if not any(step.get('local_note_pass') for step in shared_trace):
+                                        result = exact_note.answer(query,self.patient,self.chart,shared_trace)
+                                    result = result or patient_source.answer(query,self.patient,self.chart)
                             if result is None and explicit_note:
                                 msg = 'The requested finding could not be verified in the named original note.'
                                 result = primary_findings.deliver(query,[self.patient],'dated_original_note',{},None,
