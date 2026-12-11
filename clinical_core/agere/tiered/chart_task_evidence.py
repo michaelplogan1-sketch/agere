@@ -17,13 +17,19 @@ DATE_TEXT = re.compile(r'\b('+'|'.join(DATE_WORDS)+r')\.?\s+(\d{1,2})(?:st|nd|rd
 SOURCE_TAIL = re.compile(r'''(?:[,?.;]\s*(?:and\s+)?|\s+and\s+)
     (?:where\s+(?:can\s+i\s+see\s+(?:them|it)|is\s+(?:it|that)\s+documented)
     |(?:please\s+)?(?:show|point|link)\s+me\s+(?:(?:to|where)\s+)?
-      (?:the\s+)?(?:source|result|note|record|where\s+it.s\s+documented))\s*[?!.,]*$''',re.I|re.X)
+      (?:(?:the|both)\s+)?(?:original\s+)?(?:source|results?|note|record|where\s+it.s\s+documented)
+    |take\s+me\s+to\s+both\s+(?:original\s+)?results?
+    |show\s+both\s+(?:original\s+)?results?)\s*[?!.,]*$''',re.I|re.X)
 UNSUPPORTED = re.compile(r'\b(?:prescribe|new dose|dose change|recommend (?:a|me)|predict\w*|diagnose|'
                          r'clinical cause|compare notes|another patient|other patients|all visits|never happened)\b',re.I)
 
 # The scope terms describe what the question asks about. The title and
 # evidence gates each have to bind independently to one original note.
 NOTE_INTENTS = (
+    ('demonstrated_teaching', r'(?=.*\b(?:teaching|teach back|education)\b)(?=.*\b(?:show|demonstrat\w*)\b)(?=.*\b(?:still|fail\w*|could not|need\w*)\b)',
+      r'\b(?:teaching|education)\b',
+      (r'\b(?:patient|they)\s+(?:correctly\s+)?demonstrated\b',
+       r'\b(?:could not|did not|was unable to)\s+(?:teach back|demonstrate)\b')),
     ('physical_therapy', r'\b(?:physical therapy|pt)\b', r'\bphysical therap',
       (r'\b(?:walk\w*|ambulat\w*)\b',r'\b(?:feet|meters?|ft|m)\b',r'\b(?:assist\w*|contact guard|independent\w*|walker)\b')),
     ('occupational_therapy', r'\b(?:occupational therapy|ot|toilet transfer\w*)\b', r'\boccupational therap',
@@ -47,7 +53,9 @@ NOTE_INTENTS = (
       (r'\b(?:home|current)\b[^.\n]{0,55}\b(?:medication|meds|list)\b',r'\b(?:held|withheld|not given|stopped)\b')),
 )
 NOTE_WORDS = re.compile(r"\b(?:note|record|document\w*|source|instructions|chart|handoff)\b",re.I)
+NOTE_TARGET = re.compile(r'\b(?:note|handoff|instructions|assessment|cite the call)\b',re.I)
 DRUG_EVENT = re.compile(r'\b(?:given|administered|held|not done)\b',re.I)
+MEDICATION_REASON = re.compile(r'\b(?:why|reason)\b',re.I)
 
 
 def date_filter(question):
@@ -84,16 +92,16 @@ def _drug_from_rows(question, rows):
     ref, stamp = matches[0]
     # The original time is reported alongside the status. An explicitly
     # qualified dose also needs a clock value compatible with its wording.
-    if re.search(r'morning',question,re.I) and not (stamp and '00' <= stamp[11:13] < '12'):
+    if re.search(r'\bmorning\b',question,re.I) and not (stamp and '00' <= stamp[11:13] < '12'):
         return None
-    if re.search(r'evening',question,re.I) and not (stamp and '17' <= stamp[11:13] <= '23'):
+    if re.search(r'\bevening\b',question,re.I) and not (stamp and '17' <= stamp[11:13] <= '23'):
         return None
     return ref
 
 
 def administration(question, patient, trace):
-    if (not re.search(r'\b(?:dose|administration)\b',question,re.I) or not DRUG_EVENT.search(question)
-            or re.search(r'\bwhy\b|\b(?:what|which)\b.{0,30}\b(?:order|prescription|intervention)\b',question,re.I)):
+    if (not re.search(r'\b(?:dose|administration|mar)\b',question,re.I) or not DRUG_EVENT.search(question)
+            or re.search(r'\b(?:what|which)\b.{0,30}\b(?:order|prescription|intervention)\b',question,re.I)):
         return None
     window=date_filter(question)
     if not window or not any(window):
@@ -116,8 +124,16 @@ def administration(question, patient, trace):
     reference=_drug_from_rows(question,rows) if len(rows)<33 else None
     if not reference:
         return None
+    drug=next(drug for ref,drug,_ in rows if ref==reference)
+    wording=re.sub(r'(?<!\w)'+re.escape(drug)+r'(?!\w)','',question,flags=re.I)
+    if not primary_findings.covers(wording,'dose medication administration administered actually given '
+            'held not done evening morning only orders order linked if chart says why include reason point mar '
+            'exact cite original source record recorded time date status'):
+        return None
+    reason = ' and recorded status reason' if MEDICATION_REASON.search(question) else ''
     return original_chart_record.received_fhir_resource(
-        f'Cite original {reference} administration status and recorded time.',patient,trace,named=True)
+        f'Cite original {reference} administration status and recorded time{reason}.',patient,trace,named=True,
+        linked_order=bool(re.search(r'\b(?:only on (?:the )?orders?|linked order)\b',question,re.I)))
 
 
 def lab(question, patient, label):
@@ -130,11 +146,12 @@ def lab(question, patient, label):
     query=re.sub(r'\b(?:also )?give (?:the )?value,\s*units and (?:the )?date\b',
                  'Give the value, units and date',query,flags=re.I)
     return (latest_observations.dated_lab_answer(query,patient,label)
+            or latest_observations.recorded_comparison(query,patient,label)
             or latest_observations.answer(query,patient))
 
 
 def narrative(question, patient, chart, trace):
-    if not NOTE_WORDS.search(question) or exact_note.DIRECT_NOTE_ID.search(question):
+    if not (NOTE_WORDS.search(question) or NOTE_TARGET.search(question)) or exact_note.DIRECT_NOTE_ID.search(question):
         return None
     matching=[row for row in NOTE_INTENTS if re.search(row[1],question,re.I|re.S)]
     if len(matching)!=1:
@@ -186,6 +203,10 @@ def narrative(question, patient, chart, trace):
                      and line.endswith(('.', '?', '!')) and line not in spans)
     if not spans or len(spans)>8 or any(len(line)>500 for line in spans):
         return None
+    if name=='demonstrated_teaching' and (
+            not any(re.search(required[0],line,re.I) and not re.search(required[1],line,re.I) for line in spans)
+            or not any(re.search(required[1],line,re.I) for line in spans)):
+        return None
     if name=='reconciliation' and re.search(r'\bwhy\b',question,re.I):
         if not re.search(r'\b(?:held|withheld|not given)\b[^.!?]{0,100}\b(?:while|because|due to|for)\b',note['text'],re.I):
             return None
@@ -220,6 +241,8 @@ def answer(question, patient, chart, trace, patient_name=None):
     if UNSUPPORTED.search(question):
         return None
     result = lab(question,patient,patient_name) or administration(question,patient,trace) or narrative(question,patient,chart,trace)
+    if result is None and NOTE_TARGET.search(question) and not exact_note.compares_notes(question):
+        result = exact_note.answer(question,patient,chart,trace,local_only=True,ordinary=True)
     if result:
         result['question']=question
         operation=result['planner_receipt']['final_tier']
