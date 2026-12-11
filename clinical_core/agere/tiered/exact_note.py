@@ -97,17 +97,31 @@ def local_reader(path):
                 tokenizer_config={'local_files_only':True, 'trust_remote_code':False})
 
 
+@lru_cache(maxsize=1)
+def _local_generation():
+    # Failed native Metal initialization can leave a partial extension import.
+    # Cache its availability for this process before a later question tries it.
+    try:
+        from mlx_lm import stream_generate
+        from mlx_lm.sample_utils import make_sampler
+    except ImportError:
+        return None
+    return stream_generate, make_sampler
+
+
 def passages(question, notes):
     from ..clinical.foreground_priority import LOCAL_MODEL_LOCK
     from ..clinical.nl2sql import MODEL_DIR
-    from mlx_lm import stream_generate
-    from mlx_lm.sample_utils import make_sampler
     candidates = {f'{index+1}:{line+1}': text.strip() for index,note in enumerate(notes)
                   for line,text in enumerate(note['text'].splitlines()) if text.strip()}
     if not candidates or len(candidates)>160:
         return [], {'status':'declined'}
     stamp = time.monotonic()
     with LOCAL_MODEL_LOCK:
+        generation = _local_generation()
+        if generation is None:
+            raise ImportError('Local Metal generation is unavailable in this process')
+        stream_generate, make_sampler = generation
         model, tokenizer = local_reader(str(MODEL_DIR))
         prompt = tokenizer.apply_chat_template([{'role':'system','content':
             'Select up to eight passage IDs directly relevant to the question. Return {"ids":["1:5"]}. '

@@ -160,7 +160,8 @@ class Bottles:
                 return None, 'unknown reusable parameter'
             slots = {name:params[name] for name in native_slots}
             fixed = {name:spec for name,spec in params.items() if name not in slots}
-            template = infer_template(question,slots) if slots else question
+            if not template:
+                template = infer_template(question,slots) if slots else question
             if template is None:
                 return None, 'reusable parameter must occur exactly once'
         if template and isinstance(template, str) and validation.get('ok') and provenance.get('question') == question:
@@ -168,6 +169,8 @@ class Bottles:
             match = re.fullmatch(offered, _norm(question)) if offered else None
             tested = slots if native_slots is not None else params
             if not match or any(_norm(match.group(n)) != _norm(p['value']) for n, p in tested.items()):
+                if native_slots is not None:
+                    return None, 'native template does not bind the executed parameters'
                 # The executed plan is still recoverable when its suggested paraphrase was wrong.
                 template = None
         if not template:

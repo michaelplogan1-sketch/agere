@@ -1172,11 +1172,13 @@ def _handle_compose(stack, body, hosted_factory=None):
                 if not warehouse_gpt.registered_scope(None):
                     native = source_composition.answer(question, native_lab_only=True)
             if native is None and body.get('scope', 'warehouse') == 'warehouse':
-                from ..tiered import research_intent, warehouse_gpt
+                from ..tiered import research_intent, warehouse_gpt, warehouse_task_evidence
 
-                if (research_intent.enabled() and warehouse_gpt.registered_scope(None)
-                        and (not conv or prior_context(stack.path, conv) is None)):
-                    native = research_intent.population(question)
+                if warehouse_gpt.registered_scope(None) and (not conv or prior_context(stack.path, conv) is None):
+                    if not requires_saved_cohort(question):
+                        native = warehouse_task_evidence.answer(question)
+                    if native is None and research_intent.enabled():
+                        native = research_intent.population(question)
             if native is not None:
                 resolution = ({'standalone':question,'method':'scoped_received_records','frame':None,'follow_up':False,
                                'edits':[],'reason':'Bound the question to the requested periods and received records.'} if conv else None)
