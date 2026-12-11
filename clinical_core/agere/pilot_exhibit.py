@@ -208,11 +208,13 @@ class PilotExhibit:
                     if not result:
                         from .tiered import chart_citations, latest_observations, original_chart_record, primary_findings, patient_parts, patient_events
                         if self.registered:
+                            from .tiered import chart_task_evidence
                             result = (original_chart_record.answer(query,self.patient,shared_trace)
                                       or latest_observations.dated_lab_answer(query,self.patient,self.patient_name)
                                       or latest_observations.recorded_comparison(query,self.patient,self.patient_name)
                                       or latest_observations.answer(query,self.patient)
-                                      or original_chart_record.inpatient_sepsis(query,self.patient,shared_trace))
+                                      or original_chart_record.inpatient_sepsis(query,self.patient,shared_trace)
+                                      or chart_task_evidence.answer(query,self.patient,self.chart,shared_trace,self.patient_name))
                             if result is None and not details:
                                 from .tiered import research_intent
 
