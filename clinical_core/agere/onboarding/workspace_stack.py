@@ -488,6 +488,8 @@ def envelope(result, *, answer_type=None):
             'clarification_replay': result.get('clarification_replay'), 'learning': result.get('learning'),
             'workflow': result.get('workflow') or [],
             'route': receipt.get('route') or result.get('route'), 'operations': ops, 'missing': missing,
+            **({'record_citations': result['record_citations']} if result.get('record_citations') else {}),
+            **({'final_tier': receipt['final_tier']} if receipt.get('final_tier') else {}),
             'workspace_decline': {k: v for k, v in (decline or {}).items() if k != 'declined_graph'} or None,
             'decline': ({'kind': status, 'readings': a.get('readings') or [], 'missing': missing}
                         if status in ('clarify', 'unsupported') else None),

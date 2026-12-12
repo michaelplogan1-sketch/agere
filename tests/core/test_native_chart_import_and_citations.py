@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -9,10 +10,87 @@ import zipfile
 
 from clinical_core.agere.clinical import cost_telemetry, registered_discharge
 from clinical_core.agere.onboarding.workspace import Workspace
-from clinical_core.agere.tiered import chart_citations, exact_note, latest_observations, original_chart_record, patient_source, store
+from clinical_core.agere.pilot_exhibit import PilotExhibit
+from clinical_core.agere.tiered import app, chart_citations, exact_note, latest_observations, original_chart_record, patient_source, store
 
 
 class NativeChartImportAndCitationsTest(unittest.TestCase):
+    def test_chart_source_choices_resume_after_reopening_with_exact_current_records(self):
+        with TemporaryDirectory() as temporary:
+            root=Path(temporary).resolve()
+            delivery=root/'export'
+            delivery.mkdir()
+            patient={'resourceType':'Patient','id':'source-choice','active':True,
+                     'name':[{'text':'Test Patient'}],'birthDate':'1980-01-02'}
+            clock='2034-02-16T11:15:00Z'
+            original={'resourceType':'Observation','id':'k-amended','status':'final',
+                      'subject':{'reference':'Patient/source-choice'},'effectiveDateTime':clock,
+                      'meta':{'versionId':'1','lastUpdated':clock},
+                      'code':{'text':'Potassium','coding':[{'system':'http://loinc.org','code':'2823-3'}]},
+                      'valueQuantity':{'value':6.7,'unit':'mmol/L'}}
+            corrected={**original,'status':'corrected','meta':{'versionId':'2','lastUpdated':'2034-02-16T12:00:00Z'},
+                       'valueQuantity':{'value':4.8,'unit':'mmol/L'}}
+            repeat={**original,'id':'k-duplicate-clock','valueQuantity':{'value':5.3,'unit':'mmol/L'}}
+            older={**original,'id':'k-older-year','effectiveDateTime':'2033-02-16T11:15:00Z',
+                   'valueQuantity':{'value':4.1,'unit':'mmol/L'}}
+            report={'resourceType':'DiagnosticReport','id':'xray-first','status':'preliminary',
+                    'subject':original['subject'],'effectiveDateTime':clock,'code':{'text':'Chest radiograph'},
+                    'conclusion':'Repeat views are recommended.'}
+            other={**report,'id':'xray-second','status':'corrected','conclusion':'No pleural effusion.'}
+            (delivery/'bundle.json').write_text(json.dumps({'resourceType':'Bundle','type':'collection','entry':[
+                {'resource':row} for row in (patient,corrected,repeat,original,older,report,other)]}))
+            workspace=Workspace.create('Chart source choices',str(delivery),root=root/'workspaces',
+                                       as_of='2034-02-20',raw='none')
+            self.assertTrue(workspace.run(through='canonical')['verification'])
+            source=workspace.dir/'semantic.sqlite3'
+            with sqlite3.connect(source) as db:
+                for name in ('delivery_file','delivery_gap'):
+                    db.execute(f'DROP TABLE IF EXISTS {name}')
+                subject,=db.execute('SELECT patient_id FROM patient').fetchone()
+            atlas=root/'atlas.json'
+            atlas.write_text('{}')
+            def asset(path):
+                return {'file':str(path.relative_to(root)),'sha256':hashlib.sha256(path.read_bytes()).hexdigest()}
+            manifest=root/'exhibit.json'
+            manifest.write_text(json.dumps({'kind':'agere-synthetic-pilot/1','chart':asset(source),'atlas':asset(atlas)}))
+            registry={str(source):{'patient':subject,'sha256':asset(source)['sha256']}}
+            def open_chart():
+                return PilotExhibit(manifest,runtime=root,registered_charts=registry)
+            def choose(response, label):
+                self.assertEqual(response['status'],'clarify')
+                self.assertEqual(response['model_calls'],0)
+                card=response['clarification']
+                self.assertTrue(card['options_only'])
+                self.assertEqual(len(card['options']),2)
+                self.assertNotIn('6.7',json.dumps(card['options']))
+                item,=(opt for opt in card['options'] if label in opt['label'])
+                return {'conversation_id':card['conversation_id'],'clarification_id':card['id'],
+                        'response':{'option_id':item['id']}}
+            ledger=root/'provider.sqlite3'
+            with sqlite3.connect(ledger) as db:
+                db.execute('PRAGMA user_version=0')
+            with (patch.dict(os.environ,{'AGERE_LEDGER_PATH':str(ledger)}),
+                  patch.object(app,'_single',side_effect=AssertionError('No provider should be needed'))):
+                first=open_chart().ask({'question':'What was my potassium on February 16? Cite the original observation.'})
+                year=choose(first,'2034-02-16')
+                duplicate=choose(open_chart().ask(year),'Observation/k-amended')
+                self.assertEqual(year['conversation_id'],duplicate['conversation_id'])
+                with self.assertRaises(ValueError):
+                    open_chart().ask({**duplicate,'response':{'text':'Use any result'}})
+                answer=open_chart().ask(duplicate)
+                self.assertIn('4.8 mmol/L',answer['answer'])
+                self.assertEqual(open_chart().ask(duplicate),answer)
+                cited,=answer['record_citations']['sources']
+                self.assertEqual((cited['source_id'],cited['excerpt']),('Observation/k-amended','4.8'))
+                q='What was my chest X-ray impression on 2034-02-16? Cite the original report.'
+                pick=choose(open_chart().ask({'question':q}),'DiagnosticReport/xray-second')
+                answer=open_chart().ask(pick)
+                self.assertEqual(answer['status'],'answered')
+                sources=answer['record_citations']['sources']
+                self.assertEqual({item['source_id'] for item in sources},{'DiagnosticReport/xray-second'})
+                self.assertIn('No pleural effusion.',answer['answer'])
+                self.assertEqual(answer['model_calls'],0)
+
     def test_turn_handoff_preserves_both_documented_and_unnamed_responsibility(self):
         question = ('In the original November 24, 2026 note DocumentReference/handoff, who was to coordinate '
                     'the turn, and when was the team asked to page? Cite the exact note.')
@@ -54,7 +132,8 @@ class NativeChartImportAndCitationsTest(unittest.TestCase):
             visit = {'reference': 'Encounter/visit'}
             clock = '2026-11-24T14:05:00.000Z'
             encounter = {'resourceType': 'Encounter', 'id': 'visit', 'subject': subject,
-                         'status': 'in-progress', 'class': {'code': 'IMP'}, 'period': {'start': clock}}
+                         'status': 'in-progress', 'class': {'code': 'IMP'}, 'period': {'start': clock},
+                         'basedOn': [{'reference': 'ServiceRequest/image-order'}]}
             order = {'resourceType': 'ServiceRequest', 'id': 'image-order', 'subject': subject, 'encounter': visit,
                      'status': 'completed', 'intent': 'order', 'authoredOn': clock, 'code': {'text': 'Chest radiograph'}}
             study = {'resourceType': 'ImagingStudy', 'id': 'image', 'subject': subject, 'encounter': visit,
@@ -86,13 +165,16 @@ class NativeChartImportAndCitationsTest(unittest.TestCase):
                 pid, = db.execute('SELECT patient_id FROM patient').fetchone()
                 records = dict(db.execute("SELECT json_extract(payload,'$.source_fhir_reference'), record_id FROM record "
                                           "WHERE json_extract(payload,'$.source_fhir_reference') IS NOT NULL"))
-                self.assertEqual(set(records), {'DiagnosticReport/report', 'MedicationAdministration/mar-a',
+                self.assertEqual(set(records), {'Encounter/visit', 'DiagnosticReport/report', 'MedicationAdministration/mar-a',
                                                 'ImagingStudy/image', 'ServiceRequest/image-order', 'Specimen/sample',
                                                 'Immunization/immunization-a'})
                 edges = dict(db.execute('SELECT field,target_record_id FROM link WHERE record_id=?',
                                         (records['DiagnosticReport/report'],)))
                 self.assertEqual(edges['based_on_record_ids'], records['ServiceRequest/image-order'])
                 self.assertEqual(edges['imaging_study_record_ids'], records['ImagingStudy/image'])
+                outgoing = db.execute('SELECT target_record_id FROM link WHERE record_id=? AND field=?',
+                                      (records['Encounter/visit'], 'based_on_record_ids')).fetchone()
+                self.assertEqual(outgoing, (records['ServiceRequest/image-order'],))
                 rx, = db.execute("SELECT record_id FROM record WHERE stream='medication_orders'").fetchone()
                 self.assertIn(('request_record_ids', rx), db.execute('SELECT field,target_record_id FROM link WHERE record_id=?',
                               (records['MedicationAdministration/mar-a'],)).fetchall())

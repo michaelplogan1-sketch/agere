@@ -381,7 +381,10 @@ function showAnswer(d){if(!d.answer)return `<p class="muted">No confident answer
  else if(a.patient_ids)main=`<div class="answer">${a.patient_ids.length.toLocaleString()} patients</div><pre>${esc(a.patient_ids.slice(0,200).join(', '))}</pre>`;
  else if(a.table)main=`<table>${a.table.map(r=>`<tr><td>${esc(r.keys.join(' · '))}</td><td>${esc(r.value)}</td></tr>`).join('')}</table>`;
  const c=Object.values(d.contracts||{}).find(Boolean)||{},sql=Object.values(d.runs||{}).map(r=>r.sql).find(Boolean);
- return main+`<div class="muted">${esc(d.interpretation)} · ${d.cost_usd==null?'cost unknown':'$'+Number(d.cost_usd).toFixed(3)}</div>
+ const refs=d.record_citations?.sources||[];
+ const evidence=refs.length?`<details open><summary>Original records</summary><ol>${refs.map(r=>
+  `<li>${esc(r.source_id||r.record_id)} · ${esc(r.field)} · ${esc(r.excerpt??'')}${r.date?' · '+esc(r.date):''}${r.source_id&&r.source_id!==r.record_id?' · '+esc(r.record_id):''}</li>`).join('')}</ol></details>`:'';
+ return main+evidence+`<div class="muted">${esc(d.interpretation)} · ${d.cost_usd==null?'cost unknown':'$'+Number(d.cost_usd).toFixed(3)}</div>
  <details><summary>Definition used</summary><pre>${esc(JSON.stringify({population:c.population,numerator:c.numerator,denominator:c.denominator,window:c.window,exclusions:c.exclusions,grain:c.grain},null,1))}</pre></details>
  <details><summary>SQL</summary><pre>${esc(sql||'')}</pre></details>`}
 async function ask(slug){const q=$('q').value.trim();if(!q)return;$('ask').disabled=true;$('ans').innerHTML='<p class="muted">Three analysts are working independently; the system runs and checks their SQL…</p>';

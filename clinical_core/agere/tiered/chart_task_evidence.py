@@ -2,16 +2,20 @@
 from calendar import month_abbr, month_name
 from contextlib import closing
 from datetime import date
+import json
 from os import environ
 import re
 import sqlite3
 
-from ..clinical import answer_release, ask_context
+from ..clinical import answer_release, ask_context, clarification
 from . import bound_evidence, exact_note, latest_observations, original_chart_record, primary_findings, store
 from . import note_sentences
 
 DATE_WORDS = {form.casefold(): n for n in range(1,13) for form in (month_name[n],month_abbr[n])}
 DATE_TEXT = re.compile(r'\b('+'|'.join(DATE_WORDS)+r')\.?\s+(\d{1,2})(?:st|nd|rd|th)?\b', re.I)
+KIDNEY_PORTAL_FRAME = re.compile(r"^\s*(?:my|the) (?:portal|chart) shows (?:two|2) ("
+                                 + '|'.join(DATE_WORDS)
+                                 + r") (?:kidney filtration|egfr) (?:readings|results)\.\s*",re.I)
 # The natural-language support phrases are projections of existing citation
 # fields. A new analytical request still needs a distinct binding.
 SOURCE_TAIL = re.compile(r'''(?:[,?.;]\s*(?:and\s+)?|\s+and\s+)
@@ -26,6 +30,12 @@ UNSUPPORTED = re.compile(r'\b(?:prescribe|new dose|dose change|recommend (?:a|me
 # The scope terms describe what the question asks about. The title and
 # evidence gates each have to bind independently to one original note.
 NOTE_INTENTS = (
+    ('home_oxygen_assessment',
+      r'(?=.*\b(?:home |ambulatory )oxygen assessment\b)(?=.*\brest(?:ing)?\b)(?=.*\bwalk\w*\b)(?=.*\broom air\b)',
+      r'\b(?:home |ambulatory )oxygen assessment\b', ()),
+    ('procedure_hold_call',
+      r'(?=.*\bendoscopy\b)(?=.*\bhold instruction\b)(?=.*\b(?:information|details|date)\b)',
+      r'\b(?:endoscopy clearance|peri[- ]procedural anticoagulation)\b.*\b(?:call|telephone|phone)\b', ()),
     ('demonstrated_teaching', r'(?=.*\b(?:teaching|teach back|education)\b)(?=.*\b(?:show|demonstrat\w*)\b)(?=.*\b(?:still|fail\w*|could not|need\w*)\b)',
       r'\b(?:teaching|education)\b',
       (r'\b(?:patient|they)\s+(?:correctly\s+)?demonstrated\b',
@@ -56,6 +66,57 @@ NOTE_WORDS = re.compile(r"\b(?:note|record|document\w*|source|instructions|chart
 NOTE_TARGET = re.compile(r'\b(?:note|handoff|instructions|assessment|cite the call)\b',re.I)
 DRUG_EVENT = re.compile(r'\b(?:given|administered|held|not done)\b',re.I)
 MEDICATION_REASON = re.compile(r'\b(?:why|reason)\b',re.I)
+REST_SATURATION = re.compile(r'^Resting (?:oxygen saturation|SpO2) (?:was|is|measured) (\d{1,3})\s*% on room air[.!]?$',re.I)
+WALKING_AIR = re.compile(
+    r'^(?:During (?:the |a )?(?:supervised )?walk (?:the )?|Walking )(?:oxygen )?(?:saturation|SpO2) '
+    r'(?:was|measured|fell to|dropped to|rose to) (\d{1,3})\s*% on room air[.!]?$',re.I)
+WALKING_OXYGEN = re.compile(
+    r'^Walking (?:oxygen )?(?:saturation|SpO2) (?:was|measured|rose to|improved to|fell to) (\d{1,3})\s*% '
+    r'(?:with|on) (?:supplemental oxygen\b[^.!?]*|(?:\w+|\d+(?:\.\d+)?) '
+    r'(?:liters? per minute|L/min|L per minute)\b[^.!?]*)[.!]?$',re.I)
+HOLD_CALL_FINDING = re.compile(
+    r'^(?:the )?(?:anticoagulation )?(?:clinician|team|pharmacist) (?:did not give|did not provide|gave no) '
+    r'(?:a )?hold instruction(?: during (?:this|the) call)? (?:and )?'
+    r'(?:asked for|requested) (?:the )?(?:proposed |planned |scheduled )?(?:procedure|endoscopy) date(?: first)?[.!]?$',re.I)
+REPORT_MODALITY = r'(?:mammogram|mammography|chest (?:x[- ]ray|radiograph)|(?:breast |abdominal )?ultrasound)'
+DIAGNOSTIC_REPORT = re.compile(r'\b(?:(preliminary|final|corrected|amended) )?'
+                               r'(?:(screening|diagnostic) )?('+REPORT_MODALITY+r')\b',re.I)
+REPORT_STATUSES = ('preliminary','final','corrected','amended','appended')
+
+
+class ChartSourceChoice:
+    """Turn a source-backed ambiguity into a saved, chart-bound intent choice."""
+
+    def __init__(self, question, patient, selections=None):
+        self.question=question
+        self.patient=patient
+        self.selections=selections or {}
+        self.pending=None
+
+    def unresolved(self, message):
+        return primary_findings.deliver(self.question,[self.patient],'chart_source_clarification',{},None,
+            message,[],'Use current original records from the selected chart.',unmet=[message])
+
+    def choose(self, key, prompt, reason, options, *, truncated=False):
+        chosen=self.selections.get(key)
+        if chosen is not None and any(value==chosen for _,value in options) and not truncated:
+            return chosen
+        if chosen is not None or truncated or len(options)>6:
+            message='Specify the full date and time or the exact source record ID to narrow this question.'
+            self.pending=self.unresolved(message)
+            return None
+        bindings, public = {}, []
+        for index,(label,value) in enumerate(options,1):
+            option=f'choice-{index}'
+            bindings[option]={**self.selections,key:value}
+            public.append({'id':option,'label':label,'meaning':'Use this source for the original question.'})
+        self.pending=self.unresolved(reason)
+        self.pending['answer']['status']='clarify'
+        request=clarification.validate({'slot':'chart_source_choice','kind':'period' if key.startswith('date:') else 'goal',
+                                        'question':prompt,'reason':reason,'options':public})
+        self.pending['clarification_checkpoint']={'calls':[],'pause':{'request':request},
+            'options_only':True,'chart_choices':bindings}
+        return None
 
 
 def date_filter(question):
@@ -136,18 +197,134 @@ def administration(question, patient, trace):
         linked_order=bool(re.search(r'\b(?:only on (?:the )?orders?|linked order)\b',question,re.I)))
 
 
-def lab(question, patient, label):
+def lab(question, patient, label, choice=None):
     query=SOURCE_TAIL.sub('',question)
-    if query==question:
+    if query==question and choice is None:
         return None
     query=re.sub(r'\bcome (up|down)\b',r'go \1',query,flags=re.I)
     query=re.sub(r'\b(?:and )?what were (?:my|the) two (?:recorded )?(?:readings|results|values)\b',
                  ' with values',query,flags=re.I)
     query=re.sub(r'\b(?:also )?give (?:the )?value,\s*units and (?:the )?date\b',
                  'Give the value, units and date',query,flags=re.I)
-    return (latest_observations.dated_lab_answer(query,patient,label)
-            or latest_observations.recorded_comparison(query,patient,label)
-            or latest_observations.answer(query,patient))
+    framing=KIDNEY_PORTAL_FRAME.match(query)
+    if framing:
+        rest=query[framing.end():]
+        if (not re.search(r'\begfr\b',rest,re.I) or
+                {DATE_WORDS[m[1].casefold()] for m in DATE_TEXT.finditer(rest)}!={DATE_WORDS[framing[1].casefold()]}):
+            return None
+        query=rest
+    choose=choice.choose if choice else None
+    scoped=latest_observations.resolve_paired_dates(query,patient,label,choose=choose) or query
+    if choice and choice.pending:
+        return choice.pending
+    result=latest_observations.dated_lab_answer(scoped,patient,label,allow_recorded_clock=True,choose=choose)
+    if not result:
+        if choice and (choice.pending or choice.selections):
+            return choice.pending
+        result=(latest_observations.recorded_comparison(query,patient,label)
+                or latest_observations.answer(query,patient))
+    if result and question!=scoped and result['answer']['status']=='answered':
+        result['question']=question
+        answer_release.bind_computation(question,result,result['planner_receipt']['final_tier'],[patient])
+    return result
+
+
+def diagnostic_report(question, patient, trace, choice=None):
+    matches=list(DIAGNOSTIC_REPORT.finditer(question))
+    if len(matches)!=1 or original_chart_record.FHIR_REFERENCE.search(question):
+        return None
+    request=matches[0]
+    status,role,modality=(part.casefold() if part else None for part in request.groups())
+    if not re.search(r'\b(?:assessment|result|impression|conclusion|status|findings?)\b',question,re.I):
+        return None
+    wording=DIAGNOSTIC_REPORT.sub('',question)
+    if not primary_findings.covers(wording,'already include includes included final assessment result impression conclusion status radiologist '
+            'want wanted done next recommended recommend recommendation report point link cite exact original source '
+            'say read findings found documented recorded current version'):
+        return None
+    window=date_filter(question)
+    if window is None:
+        return None
+    day,monthday=window
+    if not status and not day and not monthday:
+        return None
+    sql="""SELECT json_extract(payload,'$.source_fhir_reference') AS source,
+                  json_extract(payload,'$.name') AS name,json_extract(payload,'$.conclusion') AS conclusion,
+                  coalesce(json_extract(payload,'$.source_fhir_event_time'),event_date) AS report_time,
+                  json_extract(payload,'$.source_fhir_status') AS report_status
+           FROM record WHERE patient_id=:patient AND stream='diagnostic_test_reports'
+             AND json_extract(payload,'$.source_fhir_reference') LIKE 'DiagnosticReport/%'
+             AND lower(json_extract(payload,'$.source_fhir_status')) IN (SELECT value FROM json_each(:statuses))
+             AND (:day IS NULL OR event_date=:day) AND (:monthday IS NULL OR substr(event_date,6)=:monthday)
+           ORDER BY event_date,record_id LIMIT 65"""
+    args={'patient':patient,'day':day,'monthday':monthday,'statuses':json.dumps((status,) if status else REPORT_STATUSES)}
+    try:
+        with closing(store.connect(cohort=[patient])) as db:
+            rows=primary_findings.read(db,sql,args,[patient])
+    except sqlite3.OperationalError:
+        return None
+    modality=modality.replace('x-ray','x ray')
+    aliases=('mammogram','mammography') if modality in ('mammogram','mammography') else (modality,)
+    if modality in ('chest x ray','chest radiograph'):
+        aliases=('chest x ray','chest radiograph')
+    candidates=[row for row in rows if row[1]
+                and any(re.search(r'\b'+re.escape(alias)+r'\b',row[1].casefold().replace('x-ray','x ray')) for alias in aliases)
+                and (not role or role in row[1].casefold().split())]
+    if len(rows)==65:
+        return choice.unresolved('Specify the full report date or the exact report ID to narrow this question.') if choice else None
+    if len(candidates)>1 and choice:
+        chosen=choice.choose(f'report:{modality}', f'Which {request[0]} report did you mean?',
+            'More than one current report matches the chart details in your question.',
+            [(f'{name} · {stamp} · {recorded_status} · {ref}',ref)
+             for ref,name,_,stamp,recorded_status in candidates])
+        if chosen is None:
+            return choice.pending
+        candidates=[row for row in candidates if row[0]==chosen]
+    if len(candidates)!=1:
+        return None
+    ref,_,conclusion,_,_=candidates[0]
+    if re.search(r'\b(?:next|recommend\w*)\b',question,re.I) and not re.search(
+            r'\b(?:recommend\w*|advise\w*|suggest\w*)\b',conclusion or '',re.I):
+        return None
+    if not conclusion and not choice:
+        return None
+    if ask_context.bind_execution_scope('diagnostic_report',patient=patient,source_reference=ref,report_date=day,
+                                        calendar_month_day=monthday):
+        return None
+    return original_chart_record.received_fhir_resource(
+        f'Cite the recorded status and conclusion in {ref}.',patient,trace,named=True,
+        report_version=bool(re.search(r'\bversion\b',wording,re.I)))
+
+
+def bounded_assessment(question, note, name):
+    lines=note_sentences.split(note['text'],uppercase_start=True)
+    if name=='procedure_hold_call':
+        if not primary_findings.covers(question,'before tell patient hold apixaban rivaroxaban warfarin dabigatran '
+                'edoxaban anticoagulation anticoagulant endoscopy chart actually hold instruction information info '
+                'details procedure date team ask request requested us send first cite call exact source note'):
+            return None
+        matched=[line for line in lines if HOLD_CALL_FINDING.fullmatch(line)]
+        if any(line not in matched and re.search(r'\b(?:hold|stop|pause|interrupt|withhold)\b',line,re.I) for line in lines):
+            return None
+        return exact_note.quoted_sentence(note,matched[0])['findings'] if len(matched)==1 else None
+    if not primary_findings.covers(question,'home ambulatory oxygen assessment saturation spo2 rest resting '
+            'versus vs walk walking room air change changed much reading oxygen with on compared original cite'):
+        return None
+    measurements=[]
+    for pattern in (REST_SATURATION,WALKING_AIR,WALKING_OXYGEN):
+        matches=[(line,int(found[1])) for line in lines if (found:=pattern.fullmatch(line))]
+        if len(matches)!=1 or not 0<=matches[0][1]<=100:
+            return None
+        measurements.append(matches[0])
+    chosen={line for line,_ in measurements}
+    if any(line not in chosen and '%' in line and re.search(r'\b(?:saturation|SpO2)\b',line,re.I) for line in lines):
+        return None
+    findings=[finding for quote,_ in measurements for finding in exact_note.quoted_sentence(note,quote)['findings']]
+    if re.search(r'\b(?:change|changed)\b',question,re.I):
+        before,after=measurements[1:]
+        findings.append({'finding':f'Walking saturation changed by {after[1]-before[1]:+d} percentage points with oxygen.',
+                         'sources':[{'record_id':note['record_id'],'field':'text','quote':span} for span,_ in (before,after)]})
+    return findings
 
 
 def narrative(question, patient, chart, trace):
@@ -162,7 +339,7 @@ def narrative(question, patient, chart, trace):
         return None
     day,monthday=window
     if (re.search(r'\b(?:prior|previous|earlier|latest|last|yesterday|today)\b',question,re.I) and not any(window)
-            or exact_note.compares_notes(question)):
+            or (name!='home_oxygen_assessment' and exact_note.compares_notes(question))):
         return None
     sql="""SELECT record_id,event_date,coalesce(json_extract(payload,'$.source_document_title'),
               json_extract(payload,'$.title'),json_extract(payload,'$.note_type'),''),
@@ -188,6 +365,16 @@ def narrative(question, patient, chart, trace):
     trace.append({'component':'scoped_sql','candidate_notes':len(rows),'selected_note':note['record_id'],'task':name})
     if len(note['text'])>3500 or not _contains(note['text'],required):
         return None
+
+    if name in ('home_oxygen_assessment','procedure_hold_call'):
+        findings=bounded_assessment(question,note,name)
+        if findings is None:
+            return None
+        result=exact_note.deliver(question+' Cite the original note.',patient,chart,reads,
+                                 {'findings':findings,'missing':[]},trace,False)
+        if result is not None:
+            result['planner_receipt']['final_tier']='ordinary_chart_note'
+        return result
 
     # For a short narrative with a status boundary, let the local specialist
     # identify the exact clauses. System One must agree before a model-selected
@@ -237,13 +424,14 @@ def narrative(question, patient, chart, trace):
     return result
 
 
-def answer(question, patient, chart, trace, patient_name=None):
+def answer(question, patient, chart, trace, choice=None):
     if UNSUPPORTED.search(question):
         return None
-    result = lab(question,patient,patient_name) or administration(question,patient,trace) or narrative(question,patient,chart,trace)
+    result = (administration(question,patient,trace) or diagnostic_report(question,patient,trace,choice)
+              or narrative(question,patient,chart,trace))
     if result is None and NOTE_TARGET.search(question) and not exact_note.compares_notes(question):
         result = exact_note.answer(question,patient,chart,trace,local_only=True,ordinary=True)
-    if result:
+    if result and result['answer']['status']=='answered':
         result['question']=question
         operation=result['planner_receipt']['final_tier']
         answer_release.bind_computation(question,result,operation,[patient])

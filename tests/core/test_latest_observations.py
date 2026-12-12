@@ -9,6 +9,66 @@ from clinical_core.agere.tiered.chart_native import scalar_name
 
 
 class LatestSourceObservations(unittest.TestCase):
+    def test_omitted_year_resolves_only_one_complete_date_pair_for_the_analyte(self):
+        q='What did my eGFR say on May 2 and May 12, and how much did it change?'
+        with TemporaryDirectory() as folder:
+            chart=Path(folder)/'chart.sqlite3'
+            with sqlite3.connect(chart) as db:
+                db.executescript("""
+                    CREATE TABLE record(record_id,patient_id,stream,payload);
+                    CREATE TABLE measurement(record_id,patient_id,concept,loinc,name,event_date,
+                                             result_current,excluded_reason,result_status);
+                    INSERT INTO record VALUES ('first','p','labs','{}'),('second','p','labs','{}'),
+                                              ('other','q','labs','{}');
+                    INSERT INTO measurement VALUES
+                        ('first','p','egfr','33914-3','eGFR','2033-05-02',1,NULL,'final'),
+                        ('second','p','egfr','33914-3','eGFR','2033-05-12',1,NULL,'final'),
+                        ('other','q','egfr','33914-3','eGFR','2032-05-02',1,NULL,'final');
+                """)
+            token=observed.store.DB_OVERRIDE.set(chart)
+            try:
+                self.assertIn('2033-05-02 and 2033-05-12',observed.resolve_paired_dates(q,'p'))
+                with sqlite3.connect(chart) as db:
+                    db.execute("INSERT INTO record VALUES ('same-day','p','labs','{}')")
+                    db.execute("INSERT INTO measurement VALUES ('same-day','p','egfr','33914-3','eGFR','2032-05-02',1,NULL,'final')")
+                self.assertIsNone(observed.resolve_paired_dates(q,'p'))
+            finally:
+                observed.store.DB_OVERRIDE.reset(token)
+
+    def test_unqualified_clock_is_the_original_clock_and_requires_consistent_offsets(self):
+        question=('Can you pull the 08:15 and 11:45 high-sensitivity troponin T measurements from May 12, 2033 '
+                  'and give me the signed change from first to second?')
+        with TemporaryDirectory() as folder:
+            chart=Path(folder)/'chart.sqlite3'
+            with sqlite3.connect(chart) as db:
+                db.executescript("""
+                    CREATE TABLE record(record_id,patient_id,stream,payload);
+                    CREATE TABLE measurement(record_id,patient_id,name,concept,loinc,event_date,event_time,
+                         value,unit,result_status,result_current,excluded_reason,value_censor);
+                """)
+                for key,local_stamp,utc_stamp,value in [('earlier','08:15:00-05:00','13:15:00Z',12),
+                                                        ('later','11:45:00-05:00','16:45:00Z',8)]:
+                    db.execute("INSERT INTO record VALUES (?, 'p', 'labs', ?)",(key,json.dumps(
+                        dict(source_observation_id='Observation/'+key,event_time='2033-05-12T'+local_stamp,value=value,unit='ng/L'))))
+                    db.execute("""INSERT INTO measurement VALUES (?, 'p','High sensitivity troponin T', NULL,'67151-1',
+                        '2033-05-12',?,?,'ng/L','final',1,NULL,NULL)""",(key,'2033-05-12T'+utc_stamp,value))
+            token=observed.store.DB_OVERRIDE.set(chart)
+            try:
+                self.assertIsNone(observed.dated_lab_answer(question,'p'))
+                result=observed.dated_lab_answer(question,'p',allow_recorded_clock=True)
+                self.assertIn('-4 ng/L',result['answer']['headline'])
+                self.assertIn('08:15 UTC-0500',result['answer']['headline'])
+                self.assertEqual([item['source_id'] for item in result['record_citations']['sources']],
+                                 ['Observation/earlier','Observation/later'])
+                reversed_question=question.replace('08:15 and 11:45','11:45 and 08:15')
+                self.assertIsNone(observed.dated_lab_answer(reversed_question,'p',allow_recorded_clock=True))
+                with sqlite3.connect(chart) as db:
+                    db.execute("""UPDATE record SET payload=json_set(payload,'$.event_time','2033-05-12T11:45:00-04:00')
+                                WHERE record_id='later'""")
+                self.assertIsNone(observed.dated_lab_answer(question,'p',allow_recorded_clock=True))
+            finally:
+                observed.store.DB_OVERRIDE.reset(token)
+
     def test_optional_units_do_not_broaden_the_supported_question(self):
         question = ("On 2028-06-13, what arterial pH and PaO2 were recorded? Give the units if applicable "
                     "and the recorded time in UTC. Cite both exact observations.")
