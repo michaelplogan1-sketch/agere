@@ -1,5 +1,7 @@
 # Agere
 
+[Explore the stack and try the synthetic demos](https://michaelplogan1-sketch.github.io/agere/).
+
 Agere answers analytics questions about a healthcare population (readmissions, care gaps, cost per member, attributed
 panels, value-based contracts) from the customer's own warehouse. Every question goes to the cheapest method that answers
 it correctly, and a frontier model is only used when nothing cheaper can:
