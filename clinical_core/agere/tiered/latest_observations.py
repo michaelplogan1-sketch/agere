@@ -66,6 +66,9 @@ LAB_NAMES.update({
     'respiratory rate': ('respiratory_rate', '9279-1'),
     'estimated glomerular filtration rate': ('egfr', '33914-3'),
     'egfr': ('egfr', '33914-3'),
+    'high-sensitivity troponin t': (None, '67151-1'),
+    'high sensitivity troponin t': (None, '67151-1'),
+    'hs-troponin t': (None, '67151-1'),
     'oxygen saturation': ('spo2', '2708-6'),
     'measured weight': ('weight', '29463-7'),
     'weight': ('weight', '29463-7'),
@@ -94,7 +97,7 @@ DATED_WORDS = set("""for of on in during at from to was were is are do does you 
     observation observations both name fhir id ids selected chart ed triage exact sources
     compare change signed morning evening measured minus difference earlier later between how state her his say whether
     one higher lower increased decreased rose fell equal same unchanged direction went up down charted changed they
-    read original measurement measurements first second two rise fall go""".split())
+    read original measurement measurements first second two rise fall go can pull much all every""".split())
 EXPLICIT_DAY = re.compile(
     r"\b(?:\d{4}-\d{2}-\d{2}|(?:" + bound_evidence.MONTH + r")\.?\s+\d{1,2}(?:st|nd|rd|th)?[,]?\s+\d{4})\b",
     re.I,
@@ -135,7 +138,7 @@ def dated_lab_scope(question, patient_name):
     return None
 
 
-def _dated_scope(question, patient_name):
+def _dated_scope(question, patient_name, *, allow_recorded_clock=False):
     """Bind the full measurement question before executing a patient-scoped read."""
     text = ' '.join(question.casefold().replace('’', "'").split())
     text = re.sub(r'\b\w+_\w+\b',
@@ -158,7 +161,7 @@ def _dated_scope(question, patient_name):
     is_ed = bool(ED_VISIT.search(text) or ED_TRIAGE.search(text))
     text = ED_TRIAGE.sub('', ED_VISIT.sub('', MONTH_DAY.sub('',EXPLICIT_DAY.sub('', text))))
     clocks = list(dict.fromkeys(match.group() for match in CLOCK.finditer(text)))
-    if clocks and ('utc' not in text or len(days)!=1 or len(clocks)>2):
+    if clocks and (('utc' not in text and not allow_recorded_clock) or len(days)!=1 or len(clocks)>2):
         return None
     text = CLOCK.sub('', text)
     text = OPTIONAL_UNIT.sub(r'\1', text)
@@ -170,14 +173,18 @@ def _dated_scope(question, patient_name):
     # An ordinal points to the order of mention. Only share the chronological
     # calculation when that order agrees with the requested observations.
     if delta and re.search(r'\b(?:latter|second|first)\b', text):
-        if len(explicit) != 2 or [next(iter(found)) for found in explicit] != days:
+        forward = re.search(r'\bfrom (?:the )?first to (?:the )?second\b',text)
+        if forward and len(clocks)==2:
+            if clocks!=sorted(clocks):
+                return None
+            text = text[:forward.start()]+' '+text[forward.end():]
+        elif len(explicit) != 2 or [next(iter(found)) for found in explicit] != days:
             return None
-        text = re.sub(r'\blatter\b', 'later', text)
-        # The renderer describes the later value relative to the earlier one.
-        # Keep a request for the opposite direction available to the full planner.
-        if re.search(r'\bfirst\b', text) and not re.search(r'\bcompared (?:with|to) the first\b', text):
-            return None
-        text = re.sub(r'\bcompared (?:with|to) the first\b', '', text)
+        else:
+            text = re.sub(r'\blatter\b', 'later', text)
+            if re.search(r'\bfirst\b', text) and not re.search(r'\bcompared (?:with|to) the first\b', text):
+                return None
+            text = re.sub(r'\bcompared (?:with|to) the first\b', '', text)
     if delta:
         if len(days) != 2 and len(clocks) != 2:
             return None
@@ -229,15 +236,66 @@ def _dated_scope(question, patient_name):
     return DatedObservations(days, is_ed, list(selectors.values()), sorted(clocks), delta, explicit_units)
 
 
-def dated_lab_answer(question, patient, patient_name=None):
-    scope = _dated_scope(question, patient_name)
+def resolve_paired_dates(question, patient, patient_name=None, *, choose=None):
+    """Resolve omitted years against the current records for the requested analyte."""
+    matches=list(MONTH_DAY.finditer(question))
+    if len(matches) not in ((1,2) if choose else (2,)) or bound_evidence.dates_in(question)[1]:
+        return None
+    # First validate the complete request, including modifiers, without selecting a real year.
+    sample=MONTH_DAY.sub(lambda m: m[0]+' 2000',question)
+    scope=_dated_scope(sample,patient_name)
+    if (not scope or len(scope.days)!=len(matches) or (len(matches)==2 and not scope.compare)
+            or len(scope.measurements)!=1 or scope.emergency):
+        return None
+    concept,loinc,label=scope.measurements[0]
+    days=[next(iter(bound_evidence.dates_in(match[0]+' 2000')[0]))[5:] for match in matches]
+    sql="""SELECT DISTINCT m.event_date FROM measurement m JOIN record r USING(record_id,patient_id)
+        WHERE m.patient_id=:patient AND r.stream IN ('labs','vitals')
+          AND substr(m.event_date,6) IN (:first,:second)
+          AND (m.concept=:concept OR m.loinc=:loinc OR lower(trim(m.name))=:label)
+          AND m.result_current=1 AND m.excluded_reason IS NULL
+          AND lower(m.result_status) IN ('final','corrected','amended')
+        ORDER BY m.event_date LIMIT 13"""
+    params=dict(patient=patient,first=days[0],second=days[-1],concept=concept,loinc=loinc,label=label)
+    try:
+        with closing(store.connect(cohort=[patient])) as db:
+            found=primary_findings.read(db,sql,params,[patient])
+    except sqlite3.OperationalError:
+        return None
+    by_day={day:[full for full, in found if full[5:]==day] for day in days}
+    if not all(by_day.values()) or (not choose and any(len(full)!=1 for full in by_day.values())):
+        return None
+    resolved=[]
+    ambiguous=any(len(full)>1 for full in by_day.values())
+    for match,day in zip(matches,days):
+        options=by_day[day]
+        full=options[0] if len(options)==1 else choose(
+            f'date:{day}', f'Which {match[0]} did you mean?',
+            f'The chart has {label} results for this calendar date in more than one year.',
+            [(option,option) for option in options], truncated=len(found)==13)
+        if full is None:
+            return None
+        resolved.append(full)
+    if not ambiguous and len({day[:4] for day in resolved})!=1:
+        return None
+    full=iter(resolved)
+    return MONTH_DAY.sub(lambda _: next(full),question)
+
+
+def dated_lab_answer(question, patient, patient_name=None, *, allow_recorded_clock=False, choose=None):
+    scope = _dated_scope(question, patient_name, allow_recorded_clock=allow_recorded_clock)
     if scope is None:
         return None
     days, is_ed, requested, clocks, delta, explicit_units = scope
+    recorded_clock = bool(clocks and not re.search(r'\butc\b',question,re.I))
+    if recorded_clock and not choose and (not delta or len(clocks)!=2):
+        return None
     corrected=int(bool(CORRECTED.search(question)))
     operation = 'dated_lab_observations'
     if ask_context.bind_execution_scope(operation, patient=patient, measurement_dates=days,
-            clock='event_date', observation_times_utc=clocks, emergency_only=is_ed,
+            clock='recorded_display_time' if recorded_clock else 'event_date',
+            **{('observation_times_as_recorded' if recorded_clock else 'observation_times_utc'):clocks},
+            emergency_only=is_ed,
             measurements=[concept or loinc or label for concept, loinc, label in requested]):
         return None
     # The trusted adapter projects only scalar observation fields, never
@@ -252,6 +310,8 @@ def dated_lab_answer(question, patient, patient_name=None):
                     json_extract(r.payload,'$.source_vital_observations.'||m.name||'.unit') AS source_unit,
                     json_extract(r.payload,'$.source_vital_observations.'||m.name||'.value') AS source_value,
                     json_extract(r.payload,'$.source_collection_time') AS collection_time,
+                    coalesce(json_extract(r.payload,'$.event_time'),
+                             json_extract(r.payload,'$.effectiveDateTime')) AS source_event_time,
                     ((json_type(r.payload,'$.value') IN ('integer','real')
                      AND json_extract(r.payload,'$.value')=m.value
                      AND json_extract(r.payload,'$.unit') IS m.unit)
@@ -274,7 +334,9 @@ def dated_lab_answer(question, patient, patient_name=None):
                AND m.value IS NOT NULL AND coalesce(m.value_censor,'') IN ('','=')
                AND (m.concept=:concept OR m.loinc=:loinc
                     OR lower(trim(m.name)) IN (SELECT value FROM json_each(:labels)))
-               AND (:clock='' OR substr(strftime('%H:%M:%S',m.event_time),1,length(:clock))=:clock)
+               AND (:clock='' OR CASE WHEN :recorded_clock THEN
+                    substr(coalesce(json_extract(r.payload,'$.event_time'),json_extract(r.payload,'$.effectiveDateTime')),
+                           12,length(:clock)) ELSE substr(strftime('%H:%M:%S',m.event_time),1,length(:clock)) END=:clock)
             """
     if is_ed:
         sql += """ AND EXISTS (
@@ -282,6 +344,9 @@ def dated_lab_answer(question, patient, patient_name=None):
                      AND e.encounter_id=json_extract(r.payload,'$.encounter_id')
                      AND e.event_date=:day AND e.type_concept='emergency_visit')"""
     sql += ' ORDER BY m.event_time,m.record_id LIMIT 65'
+    wording = re.split(r'\bcite\b',question,maxsplit=1,flags=re.I)[0]
+    multiple = re.search(r'\b(?:all|every|both|values|readings|results|observations|measurements)\b',wording,re.I)
+    singular = re.search(r'\b(?:what|which)\s+(?:was|is)\b',wording,re.I) and not multiple
     rows = {}
     complete = True
     with closing(store.connect(cohort=[patient])) as db:
@@ -293,12 +358,15 @@ def dated_lab_answer(question, patient, patient_name=None):
             for concept, loinc, label in requested:
                 params = {'patient': patient, 'day': day, 'concept': concept,
                           'loinc': loinc, 'labels':json.dumps(ORAL_TEMPERATURE_LABELS
-                          if label=='oral temperature' else [label]), 'clock':clock,'corrected':corrected}
+                          if label=='oral temperature' else [label]), 'clock':clock,'corrected':corrected,
+                          'recorded_clock':int(recorded_clock)}
                 cursor = db.execute(sql, params)
                 columns = [column[0] for column in cursor.description]
                 values = cursor.fetchall()
                 points = [dict(zip(columns, value)) for value in values]
-                if len(points) > 64:
+                if len(points) > 64 and not choose:
+                    return None
+                if recorded_clock and any(not (point['source_event_time'] or '').startswith(day+'T') for point in points):
                     return None
                 complete = complete and bool(points)
                 for point in points:
@@ -306,20 +374,39 @@ def dated_lab_answer(question, patient, patient_name=None):
                         return None
                     if explicit_units and (point['unit'] or '').lower() not in explicit_units:
                         return None
-                    rows[(point['record_id'], point['name'])] = point
                 ask_context.query_result(sql, params, columns, [list(value) for value in values], [patient])
+                if choose and len(points)>1 and (delta or singular or clocks and not multiple):
+                    when=f'{day} at {clock}' if clock else day
+                    selected=choose(f'observation:{day}:{clock}:{label}', f'Which {label} result on {when} did you mean?',
+                        'More than one current observation matches that date or time.',
+                        [(f"{point['source_event_time'] or point['event_time'] or day} · "
+                          f"{point['source_id']} · {point['value']:g} {point['unit'] or ''}".rstrip(), point['record_id'])
+                         for point in points], truncated=len(points)>64)
+                    if selected is None:
+                        return None
+                    points=[point for point in points if point['record_id']==selected]
+                elif len(points)>64:
+                    return None
+                for point in points:
+                    rows[(point['record_id'], point['name'])] = point
     if not rows:
         return None
+    if recorded_clock:
+        offsets={datetime.fromisoformat(row['source_event_time'].replace('Z','+00:00')).utcoffset() for row in rows.values()}
+        if None in offsets or len(offsets)!=1:
+            return None
     findings, sources, lines = [], [], []
     for number, row in enumerate(rows.values(), start=1):
-        when = row['collection_time'] or row['event_time']
-        label = 'collected' if row['collection_time'] else 'recorded'
+        when = row['source_event_time'] if recorded_clock else row['collection_time'] or row['event_time']
+        label = 'collected' if row['collection_time'] and not recorded_clock else 'recorded'
         if when:
             stamp = datetime.fromisoformat(when.replace('Z', '+00:00'))
             if stamp.utcoffset() is None:
                 return None
-            clock = stamp.astimezone(timezone.utc).strftime('%H:%M:%S').removesuffix(':00')
-            when = f"{stamp.astimezone(timezone.utc).date().isoformat()} at {clock} UTC"
+            display = stamp if recorded_clock else stamp.astimezone(timezone.utc)
+            clock = display.strftime('%H:%M:%S').removesuffix(':00')
+            zone = 'UTC' if display.utcoffset().total_seconds()==0 else 'UTC'+display.strftime('%z')
+            when = f"{display.date().isoformat()} at {clock} {zone}"
         else:
             when = row['event_date']
         value = row['value']

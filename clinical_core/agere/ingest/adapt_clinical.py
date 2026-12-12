@@ -1871,6 +1871,17 @@ class _Run:
         return self.base(stream, r, table, vendor='fhir', instance=folder, org=folder, keys=keys, source_patient_id=mrn or pid,
                          encounter_id=f'fhir:{folder}:{encounter}' if encounter else None, event=event, recorded=recorded, signed=signed)
 
+    def _fhir_order_links(self, rec, res):
+        """Preserve the received link for encounter and appointment evidence."""
+        identifier = res.get('id')
+        if not identifier:
+            return
+        rec.update(source_fhir_reference=f"{res['resourceType']}/{identifier}", source_fhir_status=res.get('status'))
+        refs = [item['reference'] for item in res.get('basedOn') or []
+                if isinstance(item, dict) and isinstance(item.get('reference'), str) and item['reference']]
+        if refs:
+            rec['source_fhir_links'] = {'basedOn': list(dict.fromkeys(refs))}
+
     def _fhir_related_evidence(self, r, res, folder, pid, mrn, keys, presence=True):
         kind, identifier = res.get('resourceType'), res.get('id')
         if not pid or not kind or not identifier:
@@ -1906,6 +1917,12 @@ class _Run:
                    source_fhir_event_time=event, source_fhir_issued_time=issued, source_fhir_links=links,
                    source_fhir_version=(res.get('meta') or {}).get('versionId'),
                    status=res.get('status'), name=label or res.get('description'))
+        if kind == 'ServiceRequest':
+            labels = [_c(category.get('text')) for category in res.get('category') or [] if isinstance(category, dict)]
+            labels.extend(_c(coding.get('code')) for category in res.get('category') or [] if isinstance(category, dict)
+                          for coding in category.get('coding') or [] if isinstance(coding, dict))
+            if any(label and re.search(r'\breferral\b',label,re.I) for label in labels):
+                rec['source_fhir_is_referral'] = True
         if kind == 'DiagnosticReport':
             rec.update(conclusion=res.get('conclusion'), text=res.get('conclusion'), report_status=res.get('status'))
         elif kind == 'MedicationAdministration':
@@ -1960,6 +1977,7 @@ class _Run:
                     'place_of_service': '02' if etype == 'virtual' else '11' if etype == 'office' else None, 'diagnoses': diags,
                     'disposition': FHIR_DISPOSITION.get(dcode, _snake(dcode)) if dcode else None,
                     'discharge_disposition_code': dcode})
+        self._fhir_order_links(rec, res)
         return 'encounters', rec, None
 
     def _fhir_deaths(self):
@@ -2206,6 +2224,7 @@ class _Run:
         rec.update({'appointment_id': f'fhir:{folder}:{res.get("id")}', 'scheduled_date': _day(res.get('start')),
                     'scheduled_time': _iso(res.get('start')), 'scheduled_end_time': _iso(res.get('end')), 'status': status or _snake(st),
                     'slot_minutes': res.get('minutesDuration'), 'booked_at': _iso(res.get('created'))})
+        self._fhir_order_links(rec, res)
         return 'appointments', rec, None
 
     def _fhir_allergy(self, r, res, folder, pid, mrn, keys, presence=True):

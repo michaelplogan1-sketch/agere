@@ -11,6 +11,46 @@ from clinical_core.agere.tiered import bottles, chart_task_evidence, structured_
 
 
 class OrdinaryTaskEvidenceTest(unittest.TestCase):
+    def test_walk_test_keeps_each_condition_and_both_sources_for_the_delta(self):
+        question=('For the ambulatory oxygen assessment, what was the saturation at rest versus walking on room air, '
+                  'and how much did the walking reading change with oxygen?')
+        note={'record_id':'walk-assessment','text':
+            'Resting oxygen saturation was 97% on room air. Walking saturation fell to 87% on room air. '
+            'Walking saturation rose to 93% on supplemental oxygen.'}
+        findings=chart_task_evidence.bounded_assessment(question,note,'home_oxygen_assessment')
+        self.assertEqual(len(findings),4)
+        self.assertIn('+6 percentage points',findings[-1]['finding'])
+        self.assertEqual([item['quote'] for item in findings[-1]['sources']],
+            ['Walking saturation fell to 87% on room air.','Walking saturation rose to 93% on supplemental oxygen.'])
+        note['text']+=' On repeat the walking saturation was 89% on room air.'
+        self.assertIsNone(chart_task_evidence.bounded_assessment(question,note,'home_oxygen_assessment'))
+
+    def test_procedure_call_retains_no_hold_instruction_and_requested_input(self):
+        question=('Did the anticoagulation team give a hold instruction for warfarin before endoscopy? '
+                  'What information did the team ask for first? Cite the call.')
+        quote='The anticoagulation team gave no hold instruction and requested the planned procedure date first.'
+        note={'record_id':'call','text':quote}
+        findings=chart_task_evidence.bounded_assessment(question,note,'procedure_hold_call')
+        self.assertEqual(findings[0]['sources'][0]['quote'],quote)
+        note['text']+=' The clinician later recommended a 24 hour hold.'
+        self.assertIsNone(chart_task_evidence.bounded_assessment(question,note,'procedure_hold_call'))
+
+    def test_preliminary_report_does_not_choose_between_matching_reports(self):
+        q=('Does the preliminary chest X-ray give a final assessment? '
+           'What did the radiologist want done next? Cite the report.')
+        def rows(*results):
+            return patch.object(chart_task_evidence.primary_findings,'read',return_value=results)
+        recorded=('DiagnosticReport/chest-a','Chest X-ray','Follow-up views are recommended.','2031-02-03','preliminary')
+        with (patch.object(chart_task_evidence.store,'connect',side_effect=lambda **_:sqlite3.connect(':memory:')),
+              patch.object(chart_task_evidence.original_chart_record,'received_fhir_resource',return_value={}) as render):
+            with rows(recorded,('DiagnosticReport/chest-b','Chest X-ray','Repeat imaging is recommended.','2031-02-04','preliminary')):
+                self.assertIsNone(chart_task_evidence.diagnostic_report(q,'A',[]))
+            with rows(recorded,('DiagnosticReport/other','Breast ultrasound','Review is recommended.','2031-02-04','preliminary')):
+                self.assertEqual(chart_task_evidence.diagnostic_report(q,'A',[]),{})
+                self.assertIn('DiagnosticReport/chest-a',render.call_args.args[0])
+                self.assertEqual(chart_task_evidence.diagnostic_report(
+                    'Did the preliminary chest X-ray include a final impression? Cite the original report.','A',[]),{})
+
     def test_remittance_uses_observed_close_and_original_adjustment_records(self):
         q = ('For ACCT-18, what was the payer-paid amount we could see at the February 28, 2031 close, '
              'and what was left after the March adjustment? Cite the two payment events.')

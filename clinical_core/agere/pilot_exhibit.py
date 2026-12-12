@@ -117,8 +117,11 @@ class PilotExhibit:
             return checked_public(row['question'], {**prior, 'release_decision':decision},
                                   row['checkpoint'].get('chart_context'), cached=True)
         try:
+            checkpoint = row['checkpoint']
+            slot = checkpoint['pause']['request']['slot']
+            selection = checkpoint['chart_choices'][reply['option']['id']] if slot=='chart_source_choice' else None
             result = self._answer(row['question'], row['checkpoint']['chart_context'], reply, conversation,
-                                  slot=row['checkpoint']['pause']['request']['slot'])
+                                  slot=slot, chart_selection=selection)
         except Exception as exc:
             clarification.finish(self.continuations, ident, error=exc)
             raise
@@ -173,7 +176,7 @@ class PilotExhibit:
                                             'qualification': plan['reader']}
         return result
 
-    def _answer(self, question, saved, reply, conversation, *, slot=None):
+    def _answer(self, question, saved, reply, conversation, *, slot=None, chart_selection=None):
         from .clinical import answer_release, ask_context, clarification, cost_telemetry
         from .tiered import app, chart_packets, complete_chart, models, store, warehouse_gpt
         from subprocess import TimeoutExpired
@@ -189,6 +192,8 @@ class PilotExhibit:
                     context['intents'].append({'slot':slot,'reply':reply})
                 details = []
                 for item in context['intents']:
+                    if item['slot']=='chart_source_choice':
+                        continue
                     response = item['reply']
                     option = response.get('option') or {}
                     scope = response.get('text') or (option.get('meaning') if option.get('id') != 'continue' else None)
@@ -198,7 +203,19 @@ class PilotExhibit:
                 app._budget(fresh=True)
                 try:
                     selected = (reply.get('option') or {}).get('id') if reply and slot=='prescription_order' else None
-                    if (slot=='chart_interpretation' and (reply.get('option') or {}).get('id')=='continue'
+                    if chart_selection:
+                        from .tiered import chart_task_evidence
+                        choice = chart_task_evidence.ChartSourceChoice(question,self.patient,chart_selection)
+                        if any(key.startswith('report:') for key in chart_selection):
+                            result = chart_task_evidence.diagnostic_report(query,self.patient,shared_trace,choice)
+                        else:
+                            result = chart_task_evidence.lab(query,self.patient,self.patient_name,choice)
+                        if not result:
+                            result = choice.unresolved('The selected source did not verify all requested findings.')
+                        elif result['answer']['status']=='answered':
+                            result['question']=question
+                            answer_release.bind_computation(question,result,result['planner_receipt']['final_tier'],[self.patient])
+                    elif (slot=='chart_interpretation' and (reply.get('option') or {}).get('id')=='continue'
                             and warehouse_gpt.subscription_planner(first_line=True)
                             and warehouse_gpt.registered_scope([self.patient],personal=True)):
                         from .tiered import patient_source
@@ -209,12 +226,11 @@ class PilotExhibit:
                         from .tiered import chart_citations, latest_observations, original_chart_record, primary_findings, patient_parts, patient_events
                         if self.registered:
                             from .tiered import chart_task_evidence
+                            choice = chart_task_evidence.ChartSourceChoice(question,self.patient)
                             result = (original_chart_record.answer(query,self.patient,shared_trace)
-                                      or latest_observations.dated_lab_answer(query,self.patient,self.patient_name)
-                                      or latest_observations.recorded_comparison(query,self.patient,self.patient_name)
-                                      or latest_observations.answer(query,self.patient)
+                                      or chart_task_evidence.lab(query,self.patient,self.patient_name,choice)
                                       or original_chart_record.inpatient_sepsis(query,self.patient,shared_trace)
-                                      or chart_task_evidence.answer(query,self.patient,self.chart,shared_trace,self.patient_name))
+                                      or chart_task_evidence.answer(query,self.patient,self.chart,shared_trace,choice))
                             if result is None and not details:
                                 from .tiered import research_intent
 
