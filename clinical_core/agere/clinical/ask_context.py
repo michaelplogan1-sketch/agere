@@ -102,7 +102,7 @@ def bind_execution_scope(operation, **scope):
     return issues
 
 
-def evidence_checklist(operation, scope, items, *, cohort=None, source_versions=None):
+def evidence_checklist(operation, scope, items, *, cohort=None, source_versions=None, required=()):
     """Publish the same finding-level state to the answer, readers and continuation."""
     state = current() or {}
     bound=deepcopy(list(items))
@@ -120,6 +120,8 @@ def evidence_checklist(operation, scope, items, *, cohort=None, source_versions=
         'evidence_contract_id':(state.get('evidence_contract') or {}).get('id'),
         'items':bound,
     }
+    if required:
+        packet['required'] = list(required)
     remember('evidence_checklist',packet,cohort=cohort)
     return packet
 

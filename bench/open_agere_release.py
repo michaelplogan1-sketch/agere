@@ -3,6 +3,7 @@ import argparse
 import hashlib
 import json
 import sqlite3
+import sys
 from contextlib import closing
 from pathlib import Path
 from urllib.error import HTTPError
@@ -10,7 +11,8 @@ from urllib.request import ProxyHandler, Request, build_opener
 from uuid import uuid4
 
 
-FIXTURE = Path(__file__).resolve().parents[1] / 'tests/fixtures/open_agere_evidence.json'
+REPO_ROOT = Path(__file__).resolve().parents[1]
+FIXTURE = REPO_ROOT / 'tests/fixtures/open_agere_evidence.json'
 HTTP = build_opener(ProxyHandler({}))
 
 
@@ -134,12 +136,25 @@ def run(manifest, revision, output, *, freeze_learning=False):
             failures.append(case['id'])
             results[case['id']]={'status':'failed','error':str(exc)}
         print(case['id'],results[case['id']]['status'],flush=True)
+    # The same release gate exercises browser-shaped Workspace Ask after
+    # importing two independent synthetic source families.
+    sys.path.insert(0,str(REPO_ROOT))
+    try:
+        from bench import follow_up_transfer
+        workspace_root=Path(release['source']).resolve()/'artifacts/workspaces'
+        workspace_root.mkdir(parents=True,exist_ok=True)
+        transfer=follow_up_transfer.run(origin,workspace_root,output/'follow-up-transfer',config,ask,
+                                        freeze_learning=freeze_learning,revision=revision)
+    finally:
+        sys.path.pop(0)
     assert digest(manifest)==initial_digest
     assert digest(FIXTURE)==fixture_digest, 'The check fixture changed during the run'
     summary={'revision':revision,'launcher_manifest_sha256':initial_digest,'fixture_sha256':fixture_digest,
-             'results':results,'failures':failures,'verified':len(results)-len(failures),'frozen_learning':freeze_learning}
+             'results':results,'failures':failures,'verified':len(results)-len(failures),'frozen_learning':freeze_learning,
+             'transfer_verified':transfer['verified'],'transfer_failures':transfer['failures'],
+             'transfer_receipt':str(output/'follow-up-transfer/transfer-check.json')}
     (output/'release-check.json').write_text(json.dumps(summary,indent=2,ensure_ascii=False)+'\n')
-    return not failures
+    return not (failures or transfer['failures'])
 
 
 if __name__=='__main__':

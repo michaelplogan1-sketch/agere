@@ -234,22 +234,30 @@ def assess(context, result, *, database=None):
     shown=list(_shown_rows(result))
     ids=_record_ids(result,shown)
     known=_records(database,ids)
-    cutoff=_availability_cutoff(contract)
+    checklists=[item['evidence'] for item in obs if item.get('kind')=='evidence_checklist']
+    required_checklists=[item for item in checklists if item.get('required')]
+    typed_cutoffs={item['scope'].get('cutoff') for item in required_checklists} - {None}
+    cutoff=_availability_cutoff(contract) or (next(iter(typed_cutoffs)) if len(typed_cutoffs)==1 else None)
     if len(subjects)==1 and any(owner and patient_ids.normalize(owner)!=patient_ids.normalize(subjects[0]) for _,owner,_ in known):
         conflicts.append('A cited record belongs to a different patient.')
     if cutoff and (any(_late(available,cutoff) for _,_,available in known)
                    or any(_late(value,cutoff) for row in shown for value in _availability_values(row))):
         conflicts.append('A cited record was received after the requested availability cutoff.')
-    checklists=[item['evidence'] for item in obs if item.get('kind')=='evidence_checklist']
     findings={}
     for checklist in checklists:
         findings[checklist['operation']] = {
             'scope':checklist['scope'], 'items':checklist['items'], 'source_digest':checklist.get('source_digest')}
+        if checklist.get('required'):
+            findings[checklist['operation']]['required']=checklist['required']
     exact_requested=any(item['exact_citation'] for item in contract['requested_outputs'])
     citation_state=('resolved' if ids and len({row[0] for row in known})==len(ids)
                     else 'needs_review' if exact_requested else 'unassessed')
+    request={key:contract[key] for key in
+             ('named_patients','availability_cutoffs','windows','measure_years','requested_outputs')}
+    if required_checklists and not request['availability_cutoffs'] and cutoff:
+        request['availability_cutoffs']=[cutoff]
     return {'version':VERSION, 'id':contract['id'], 'source_binding':contract['source_binding'],
-            'request':{key:contract[key] for key in ('named_patients','availability_cutoffs','windows','measure_years','requested_outputs')},
+            'request':request,
             'bound_execution_scopes':scoped_calls, 'source_findings':findings,
             'record_citations_resolved':len({row[0] for row in known}), 'record_citations_checked':len(ids),
             'scope_status':'conflict' if conflicts else 'checked' if known or scoped_calls else 'requested',
@@ -288,11 +296,20 @@ def protect(result, context, *, database=None):
         if (len(resolved)<minimum or len(resolved)!=len(cited)
                 or not _named_citations_verified(database,cited,question)):
             open_items.append('The requested exact source citations are unresolved.')
-    checklists = [receipt['source_findings'][operation]
-                  for operation in ('named_note_parts', 'dated_lab_observations')
-                  if operation in receipt['source_findings']]
-    open_items.extend(item['request'] for checklist in checklists for item in checklist['items']
-                      if item.get('status') != 'resolved')
+    checklists = [checklist for operation, checklist in receipt['source_findings'].items()
+                  if checklist.get('required') or operation in ('named_note_parts','dated_lab_observations')]
+    for checklist in checklists:
+        items={item['id']:item for item in checklist['items']}
+        required=checklist.get('required',[])
+        open_items.extend(f'Required source finding missing: {key}.' for key in required if key not in items)
+        open_items.extend(item['request'] for item in items.values() if item.get('status') != 'resolved')
+        if required:
+            cited=_record_ids(result,[])
+            verified={row[0] for row in _records(database,cited)}
+            for key in required:
+                item=items.get(key)
+                if item and set(item.get('evidence_ids') or [])-verified:
+                    open_items.append(f'The exact records supporting {key} are unresolved.')
     if minimum or checklists:
         receipt['completion_status']='partial' if open_items or answer['status']=='partial' else 'verified'
         receipt['open_requirements']=open_items
