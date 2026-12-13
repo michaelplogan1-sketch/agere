@@ -1,14 +1,11 @@
 """Read EHR referral completion and received billing evidence at one cutoff."""
 from contextlib import closing
-from datetime import date
 import os
-import re
 import sqlite3
 
-from ..clinical import ask_context, evaluation, patient_ids
+from ..clinical import ask_context, evaluation, follow_up_intent, patient_ids
 from . import bottles, ledger, primary_findings, source_composition, store, structured_workflows
 
-REFERRAL = re.compile(r'\b([a-z][a-z-]+)\s+referral\b(?:\s+(ServiceRequest/[\w.-]+))?', re.I)
 WORKFLOW = 'received_fhir_referral_timeline/1'
 GRAIN = ('referral_record_id','linked_record_id')
 TEMPLATE = 'verify referral timeline for {patient} specialty {specialty} cutoff {cutoff}'
@@ -59,32 +56,7 @@ ORDER BY r.record_id,e.available_date,e.event_date,e.record_id LIMIT 65
 """
 
 
-def bind(question):
-    referral=list(REFERRAL.finditer(question))
-    people={m[0] for m in patient_ids.NAMED_FORMAT.finditer(question)}
-    cutoff=source_composition.unique(source_composition.CUTOFF.pattern,question)
-    window=source_composition.unique(source_composition.WINDOW.pattern,question)
-    if (len(people)!=1 or len(referral)!=1 or not cutoff or not window
-            or not re.search(r'\bcomplet(?:e|ed|ion)\b',question,re.I)
-            or not re.search(r'\b(?:count|how many)\b[^.!?]*\bclaim headers?\b',question,re.I)):
-        return None
-    dates={cutoff,*window}
-    if set(re.findall(source_composition.DAY,question))!=dates:
-        return None
-    patient,=people
-    specialty,reference=referral[0].groups()
-    wording=REFERRAL.sub('',question)
-    for literal in (patient,*dates):
-        wording=wording.replace(literal,'')
-    if not primary_findings.covers(wording,'patient completed complete completion count received medical claim headers '
-            'header service dates cite original chart referral records'):
-        return None
-    try:
-        if not date.fromisoformat(window[0])<=date.fromisoformat(window[1])<=date.fromisoformat(cutoff):
-            return None
-    except ValueError:
-        return None
-    return dict(patient=patient,cutoff=cutoff,start=window[0],end=window[1],specialty=specialty.casefold(),reference=reference or NO_REFERENCE)
+bind = follow_up_intent.referral
 
 
 def source(record,reference,status,day,field='source_fhir_status'):
@@ -147,23 +119,30 @@ def answer(question):
                     match=None
         try:
             chart=primary_findings.read(db,match[0]['sql'] if match else CHART_SQL,chart_params,[who])
+        except (OverflowError,sqlite3.Error,store.RecipeError):
+            chart=None
+        try:
             claims,problem=source_composition.observation(db,source_composition.HEADERS,bindings)
-        except (OverflowError,sqlite3.Error):
-            return None
-    if len(chart)==65:
+        except (OverflowError,sqlite3.Error,store.RecipeError):
+            claims,problem=None,'could not be verified in the received billing records'
+    if chart is None:
+        reason='The linked referral and visit records could not be verified.'
+        chart_text, chart_sources, missing=reason,[],[reason]
+    elif len(chart)==65:
         reason='More than 64 records match the referral scope. A specific referral record is needed.'
         chart_text, chart_sources, missing=reason,[],[reason]
     else:
         chart_text,chart_sources,missing=chart_finding(chart,bindings)
+    chart_unresolved=bool(missing)
     billing=source_composition.summarize(source_composition.HEADERS,claims,problem)
     if problem:
         missing.append(problem)
     ask_context.evidence_checklist(operation,bindings,[
-        {'id':'clinical','request':'Referral completion','status':'unresolved' if len(chart)==65 or len({r[0] for r in chart})>1 else 'resolved',
+        {'id':'referral_attendance','request':'Referral completion','status':'unresolved' if chart_unresolved else 'resolved',
          'evidence_ids':[row['record_id'] for row in chart_sources]},
-        {'id':'billing','request':'Received claims','status':'unresolved' if problem else 'resolved',
+        {'id':'claim_headers','request':'Received claims','status':'unresolved' if problem else 'resolved',
          'evidence_ids':[row[0] for row in claims or ()]},
-    ],cohort=[who])
+    ],cohort=[who],required=['referral_attendance','claim_headers'])
     cited=[]
     findings=[]
     for text,items in ((chart_text,chart_sources),(billing,[source(rid,rid,status,day,'claim_status')

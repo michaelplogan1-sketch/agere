@@ -1,6 +1,5 @@
 """Read documented medication use and time-bound payer evidence separately."""
 from contextlib import closing
-from datetime import date
 import json
 import os
 import re
@@ -8,19 +7,13 @@ import sqlite3
 import subprocess
 from time import monotonic
 
-from ..clinical import ask_context, evaluation, medgemma_model, patient_ids
+from ..clinical import ask_context, evaluation, follow_up_intent, medgemma_model, patient_ids
 from . import bottles, ledger, note_sentences, primary_findings, store, structured_workflows
 
 WORKFLOW = 'received_medication_followup/1'
 OPERATION = 'native_medication_followup'
 GRAIN = ('stream','record_id')
 TEMPLATE = 'review medication follow-up for {patient} medication {drug} service {start} through {end} cutoff {cutoff}'
-DAY = r'20\d{2}-\d{2}-\d{2}'
-CUTOFF = re.compile(r'\b(?:as of|by|available by|known on) ('+DAY+r')\b',re.I)
-WINDOW = re.compile(r'\b(?:fills? (?:dated|dates)|service dates?) ('+DAY+r') (?:through|to) ('+DAY+r')\b',re.I)
-DRUG = r"[A-Za-z][A-Za-z0-9-]{1,48}"
-REVIEW = re.compile(r'\bmedication follow[- ]up for ('+DRUG+r')\b',re.I)
-USE = re.compile(r'\b(?:started|taking|using|takes) (?:taking )?('+DRUG+r')\b',re.I)
 METHOD = ('Read each named patient’s received order, original chart wording and payer transactions at the stated cutoff. '
           'A payer payment is separate from documented medication use.')
 
@@ -68,42 +61,7 @@ ORDER BY event_date,available_date,record_id
 """
 
 
-def _one(pattern, question):
-    values=set(pattern.findall(question))
-    return values.pop() if len(values)==1 else None
-
-
-def bind(question):
-    ids=list(dict.fromkeys(m[0] for m in patient_ids.NAMED_FORMAT.finditer(question)))
-    cutoff=_one(CUTOFF,question)
-    if not cutoff or not 1<=len(ids)<=16:
-        return None
-    match=_one(REVIEW,question)
-    window=_one(WINDOW,question)
-    if match and window and re.search(r'\bpaid fills?\b',question,re.I) and re.search(r'\breversals?\b',question,re.I):
-        pattern=REVIEW
-    elif not window and (match:=_one(USE,question)) and re.search(r'\bchart\b',question,re.I) and not re.search(r'\b(?:fills?|claims?|payer|dispens\w+)\b',question,re.I):
-        pattern=USE
-    else:
-        return None
-    dates={cutoff,*(window or ())}
-    if set(re.findall(DAY,question))!=dates:
-        return None
-    wording=pattern.sub('',question)
-    for literal in (*ids,*dates):
-        wording=wording.replace(literal,'')
-    if not primary_findings.covers(wording,'review reconcile medication follow up fills fill dates dated paid reversals reversal '
-            'report chart documents documented about use using barriers barrier quote exact cite original records record note '
-            'says we know whether started taking took status evidence'):
-        return None
-    try:
-        days=list(map(date.fromisoformat,window or ()))
-        if days and not days[0]<=days[1]<=date.fromisoformat(cutoff):
-            return None
-        date.fromisoformat(cutoff)
-    except ValueError:
-        return None
-    return ids,dict(drug=match.casefold(),cutoff=cutoff,**(dict(zip(('start','end'),window)) if window else {}))
+bind = follow_up_intent.medication
 
 
 def _source(record_id,day,source_id,field,excerpt):
@@ -237,6 +195,7 @@ def answer(question):
     requested,binding=parsed
     operation=OPERATION if 'start' in binding else 'native_medication_use_note'
     steps=[]
+    requirements = ['chart_use'] if 'start' not in binding else ['paid_fills','chart_use']
     try:
         with closing(store.connect()) as db:
             subjects=patient_ids.find(db,question)
@@ -252,38 +211,47 @@ def answer(question):
                 return None
             payer_received=db.execute("SELECT 1 FROM record WHERE stream='payer_pharmacy_claims' AND available_date<=? LIMIT 1",
                                       (binding['cutoff'],)).fetchone() is not None
-            results=[_read_patient(db,who,binding,steps,payer_received) for who in owners]
-    except (OverflowError,sqlite3.Error):
-        return None
+            results=[]
+            for who in owners:
+                try:
+                    results.append(_read_patient(db,who,binding,steps,payer_received))
+                except (OverflowError,sqlite3.Error,store.RecipeError):
+                    results.append({'patient':who,'orders':[],'claims':[],'chart':[],'overflow':True,
+                                    'active_paid_fills':None,'payer_unresolved':'start' in binding,
+                                    'bottle':None,'params':{}})
+    except sqlite3.Error:
+        issue='The received medication evidence could not be read for this request.'
+        return primary_findings.deliver(question,[],operation,{},None,issue,[],METHOD,unmet=[issue])
     citations,findings,unmet,summary,transactions=[],[],[],[],[]
     checklist=[]
     for row in results:
         who=row['patient']
         count=row['active_paid_fills']
-        def publish(text,records,status="resolved"):
+        def publish(finding_id,text,records,status="resolved"):
             numbers=[]
             for item in records:
                 number=len(citations)+1
                 citations.append({'number':number,**item})
                 numbers.append(number)
             findings.append({'finding':text,'citations':numbers})
-            checklist.append({'id':str(len(checklist)+1),'request':text,'status':status,
-                              'evidence_ids':[item['record_id'] for item in records]})
+            if finding_id:
+                checklist.append({'id':f'{finding_id}:{who}','request':text,'status':status,
+                                  'evidence_ids':[item['record_id'] for item in records]})
         if 'start' in binding:
             if row['payer_unresolved']:
                 issue=f'{who}: The paid fill count is unresolved in the received pharmacy records.'
                 unmet.append(issue)
-                publish(issue,row['claims'],'unresolved')
+                publish('paid_fills',issue,row['claims'],'unresolved')
             else:
-                publish(f'{who}: {count} recorded paid fill(s) remain after reversals for {binding["start"]} '
+                publish('paid_fills',f'{who}: {count} recorded paid fill(s) remain after reversals for {binding["start"]} '
                         f'through {binding["end"]} as of {binding["cutoff"]}.',row['claims'])
             if row['orders']:
                 status=', '.join(sorted({item['excerpt'] for item in row['orders']}))
-                publish(f'{who}: Received order status for {binding["drug"]}: {status}.',row['orders'])
+                publish(None,f'{who}: Received order status for {binding["drug"]}: {status}.',row['orders'])
         if row['overflow']:
             unmet.append(f'{who}: More chart detail requires a narrower date or note.')
         chart=' '.join(item['excerpt'] for item in row['chart'])
-        publish(f'{who}: Chart wording: {chart}' if chart else
+        publish('chart_use',f'{who}: Chart wording: {chart}' if chart else
                 f'{who}: The received notes do not establish whether the patient is taking {binding["drug"]}.',row['chart'],
                 'unresolved' if row['overflow'] else 'resolved')
         summary.append({'Patient':who,'Medication':binding['drug'],'Paid fills after reversals':count,'As of':binding['cutoff'],
@@ -298,7 +266,8 @@ def answer(question):
     if transactions:
         tables.append(primary_findings.table('Original pharmacy transactions',
                      ('Patient','Record ID','Payer claim ID','Status','Fill date','First available','Reverses record ID'),transactions))
-    ask_context.evidence_checklist(operation,binding,checklist,cohort=owners)
+    ask_context.evidence_checklist(operation,binding,checklist,cohort=owners,
+        required=[f'{field}:{who}' for who in owners for field in requirements])
     out=primary_findings.deliver(question,owners,operation,{},None,headline,tables,METHOD,rows=summary,unmet=unmet)
     out['answer']['sources']=list(dict.fromkeys(item['record_id'] for item in citations))
     out['record_citations']={'sources':citations,'findings':findings}

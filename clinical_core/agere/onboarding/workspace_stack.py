@@ -471,6 +471,8 @@ def envelope(result, *, answer_type=None):
     econ = result.get('planning_economics') or {}
     receipt = result.get('planner_receipt') or {}
     missing = list(a.get('missing') or [])
+    coverage = result.get('evidence_contract') or {}
+    bound_findings = any(item.get('required') for item in (coverage.get('source_findings') or {}).values())
     interpretation = f"full pipeline ({receipt.get('route') or result.get('route')}; {', '.join(ops) or 'no operation'}"
     interpretation += f"; {together.get('decision')})" if together.get('decision') else ')'
     if status not in ('answered', 'partial'):
@@ -489,6 +491,7 @@ def envelope(result, *, answer_type=None):
             'workflow': result.get('workflow') or [],
             'route': receipt.get('route') or result.get('route'), 'operations': ops, 'missing': missing,
             **({'record_citations': result['record_citations']} if result.get('record_citations') else {}),
+            **({'evidence_contract': coverage} if bound_findings else {}),
             **({'final_tier': receipt['final_tier']} if receipt.get('final_tier') else {}),
             'workspace_decline': {k: v for k, v in (decline or {}).items() if k != 'declined_graph'} or None,
             'decline': ({'kind': status, 'readings': a.get('readings') or [], 'missing': missing}
