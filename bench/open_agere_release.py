@@ -85,7 +85,7 @@ def check(case, result):
     return {'route':route,'paid_calls':0,'status':'passed'}
 
 
-def run(manifest, revision, output, *, freeze_learning=False):
+def run(manifest, revision, output, *, freeze_learning=False, keep_clinical_demos=False):
     initial_digest=digest(manifest)
     release=load(manifest)
     assert release['revision']==revision, release['revision']
@@ -145,6 +145,11 @@ def run(manifest, revision, output, *, freeze_learning=False):
         workspace_root.mkdir(parents=True,exist_ok=True)
         transfer=follow_up_transfer.run(origin,workspace_root,output/'follow-up-transfer',config,ask,
                                         freeze_learning=freeze_learning,revision=revision)
+        clinical=None
+        if release.get('clinical_release_fixture'):
+            from bench import clinical_release_check
+            clinical=clinical_release_check.run(origin,workspace_root,output/'clinical-evidence',release,ask,
+                                                keep_demos=keep_clinical_demos)
     finally:
         sys.path.pop(0)
     assert digest(manifest)==initial_digest
@@ -153,6 +158,9 @@ def run(manifest, revision, output, *, freeze_learning=False):
              'results':results,'failures':failures,'verified':len(results)-len(failures),'frozen_learning':freeze_learning,
              'transfer_verified':transfer['verified'],'transfer_failures':transfer['failures'],
              'transfer_receipt':str(output/'follow-up-transfer/transfer-check.json')}
+    if clinical:
+        summary['clinical_verified']=clinical['verified']
+        summary['clinical_receipt']=str(output/'clinical-evidence/clinical-release-check.json')
     (output/'release-check.json').write_text(json.dumps(summary,indent=2,ensure_ascii=False)+'\n')
     return not (failures or transfer['failures'])
 

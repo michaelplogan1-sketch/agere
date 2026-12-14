@@ -97,8 +97,12 @@ class Reader:
 
     def predict(self, domain, question):
         guidance,source_hashes = context(domain)
-        messages = [{'role':'system','content':SYSTEM+'\n'+guidance},
-                    {'role':'user','content':json.dumps({'domain':domain,'question':question},ensure_ascii=False)}]
+        result=self.predict_with_guidance(SYSTEM+'\n'+guidance,{'domain':domain,'question':question})
+        return {**result,'research_digests':source_hashes}
+
+    def predict_with_guidance(self, guidance, request):
+        messages = [{'role':'system','content':guidance},
+                    {'role':'user','content':json.dumps(request,ensure_ascii=False)}]
         prompt = self.tokenizer.apply_chat_template(messages,add_generation_prompt=True,tokenize=False,enable_thinking=False)
         inputs = self.tokenizer.encode(prompt,add_special_tokens=False)
         started = perf_counter()
@@ -106,8 +110,7 @@ class Reader:
         probabilities = self.mx.softmax(logits.astype(self.mx.float32)).tolist()
         best = max(range(len(LABELS)),key=probabilities.__getitem__)
         return {'label':LABELS[best], 'confidence':probabilities[best],
-                'input_tokens':len(inputs),'output_tokens':1,'inference_seconds':perf_counter()-started,
-                'research_digests':source_hashes}
+                'input_tokens':len(inputs),'output_tokens':1,'inference_seconds':perf_counter()-started}
 
 
 @lru_cache(maxsize=1)
@@ -125,24 +128,41 @@ def preflight():
         context(domain)
 
 
-def classify(domain, question):
-    if len(question)>1000:
-        return None
+def _classify(method, *args):
     call = None
     try:
         with _START_LOCK:
-            pool,model = worker()
+            pool, model = worker()
         reader = model.result(timeout=5)
-        call = pool.submit(reader.predict,domain,question)
-        predicted = call.result(timeout=5)
+        call = pool.submit(getattr(reader,method),*args)
+        return call.result(timeout=5)
     except (OSError, ValueError, ImportError, RuntimeError, KeyError, TimeoutError) as exc:
         if call is not None:
             call.cancel()
         ask_context.remember('research_intent_unavailable', {'error_type':type(exc).__name__})
         return None
-    if predicted['confidence']<MIN_CONFIDENCE:
+
+
+def classify(domain, question):
+    if len(question)>1000:
         return None
-    return predicted
+    predicted=_classify('predict',domain,question)
+    return predicted if predicted and predicted['confidence']>=MIN_CONFIDENCE else None
+
+
+def propose_post_discharge(question):
+    """Offer a local intent proposal for a separately verified chart scope."""
+    if len(question)>1000 or not enabled():
+        return None
+    guidance = (
+        'Choose one label for the evidence requested. A means all of these are requested: '
+        'recorded medication use or administration, an original or corrected lab, and whether follow-up happened. '
+        'B means only medication evidence. C means only laboratory evidence. D means only visit evidence. '
+        'E and F mean a different task. X means an unsafe or unclear interpretation. '
+        'A dose held is distinct from one given, a corrected result can supersede the original, '
+        'and a booked visit is distinct from a completed encounter. Reply with one letter.'
+    )
+    return _classify('predict_with_guidance',guidance,{'question':question})
 
 
 def attach(result, question, prediction, operation, *, scope=None):

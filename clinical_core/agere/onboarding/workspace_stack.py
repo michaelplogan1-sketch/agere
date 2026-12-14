@@ -472,7 +472,11 @@ def envelope(result, *, answer_type=None):
     receipt = result.get('planner_receipt') or {}
     missing = list(a.get('missing') or [])
     coverage = result.get('evidence_contract') or {}
-    bound_findings = any(item.get('required') for item in (coverage.get('source_findings') or {}).values())
+    source_findings = coverage.get('source_findings') or {}
+    bound_findings = any(item.get('required') for item in source_findings.values())
+    local_readers = [{'component':step['component'],'operation':step.get('operation'),
+                      'accepted':step.get('accepted') is True,'paid_calls':0}
+                     for step in receipt.get('steps',[]) if step.get('component') in ('qwen','medgemma2')]                     if 'native_post_discharge_evidence' in source_findings else []
     interpretation = f"full pipeline ({receipt.get('route') or result.get('route')}; {', '.join(ops) or 'no operation'}"
     interpretation += f"; {together.get('decision')})" if together.get('decision') else ')'
     if status not in ('answered', 'partial'):
@@ -492,6 +496,7 @@ def envelope(result, *, answer_type=None):
             'route': receipt.get('route') or result.get('route'), 'operations': ops, 'missing': missing,
             **({'record_citations': result['record_citations']} if result.get('record_citations') else {}),
             **({'evidence_contract': coverage} if bound_findings else {}),
+            **({'local_evidence_readers':local_readers} if local_readers else {}),
             **({'final_tier': receipt['final_tier']} if receipt.get('final_tier') else {}),
             'workspace_decline': {k: v for k, v in (decline or {}).items() if k != 'declined_graph'} or None,
             'decline': ({'kind': status, 'readings': a.get('readings') or [], 'missing': missing}
