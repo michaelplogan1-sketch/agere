@@ -1,0 +1,508 @@
+"""Bind chart questions to original received FHIR evidence using only local readers."""
+from contextlib import closing
+import os
+import re
+import sqlite3
+
+from ..clinical import ask_context, learning, patient_ids, system_one
+from . import bound_evidence, exact_note, fhir_ed_episode as ed, medgemma_evidence, note_sentences, primary_findings, store
+
+OPERATION = 'native_fhir_visit_evidence'
+METHOD = 'Read FHIR fields and dated source passages for the selected patient and encounter.'
+SQL = """SELECT record_id,stream,event_date,payload FROM record
+WHERE patient_id=:patient AND json_extract(payload,'$.source_table')=stream
+  AND json_extract(payload,'$.source_system') LIKE 'fhir:%'
+  AND stream IN ('encounters','notes','labs','diagnostic_test_reports','service_requests',
+                  'medication_orders','medication_lists','vitals','immunizations')"""
+ROLES = {
+    'vaccines':r'\b(?:vaccine\w*|vaccinati\w*|immuni[sz]\w*|tdap|hpv|influenza shot)\b',
+    'orders':r'\b(?:prescri\w*|alpha blocker)\b',
+    'referrals':r'\breferral\w*\b',
+    'vitals':r'\b(?:blood pressure|heart rate|pulse|vital.signs?)\b',
+    'exam':r'\b(?:exam|examination)\b',
+    'imaging':ed.IMAGING+r'|\b(?:echocardiogra\w*|ejection fraction)\b',
+}
+LAB_RESULT_NAMES = re.compile(r'\b(?:platelets?|inr|creatinine|egfr)\b',re.I)
+LAB_REQUEST = r'\b(?:labs?|panels?|observations?|blood work|chemistry)\b|'+LAB_RESULT_NAMES.pattern
+ATTRIBUTED_NOTE = re.compile(r'\baccording to\s+(?P<description>[^?.,;]*(?:,\s+\d{4})?[^?.,;]*?)\bnote\b',re.I)
+ENDOSCOPY = r'\b(?:endoscop(?:y|ies|ic)|colonoscop(?:y|ies)|egd|esophagogastroduodenoscop(?:y|ies)|sigmoidoscop(?:y|ies))\b'
+CLINICAL_READ = re.compile(
+    r'\b(?:note|appointment|visit|work.up|results?|exam|prescription|referral|vaccine|ecg|medication)\b|'
+    + '|'.join((*ROLES.values(),LAB_REQUEST,ENDOSCOPY)),re.I)
+NO_ROUTE = re.compile(r'\b(?:cohort|population|denominator|payer|billing|claim|readmission rate|across patients|'
+                     r'which patients|predict|what should i|treatment recommendation)\b',re.I)
+NOTE_PARTS = (
+    (r'\b(?:follow.up|sooner|earlier visit|again|return triggers?)\b',r'\b(?:follow.up|continuity|return|recheck|weeks?|months?|annual)\b'),
+    (r'\b(?:defer\w*|interim|carvedilol|reason|why)\b',r'\b(?:plan|impression|assessment|decisions?|contraindicat|hypotens)\w*\b'),
+    (r'\b(?:function\w*|walks?|shoes?|dressed|stairs?)\b',r'\b(?:joint reconstruction|function\w*|walks?|shoes?|daily activities|stairs?)\b'),
+    (r'\b(?:blood thinner|anticoagula\w*|reaction|medication|strength|dose|reconcil\w*)\b',
+     r'\b(?:interval|medication|pharmac\w*|reconcil\w*|prescription|bottle|reaction)\b'),
+    (r'\b(?:images?|imaging|abnormality|restriction)\b',r'\b(?:imaging|images?|restriction|joint.space)\b'),
+    (r'\b(?:surger\w*|procedure|replacement|planning|planned|performed)\b',
+     r'\b(?:assessment and plan|handoff|plan|coordinate|operative|scheduled|date)\b'),
+    (ENDOSCOPY,ENDOSCOPY),
+)
+
+
+def words(text):
+    text=re.sub(r'\bblood thinner\b','anticoagulant',text,flags=re.I)
+    text=re.sub(r'\becg\b','ecg tracing',text,flags=re.I)
+    text=re.sub(r'\bmedicines?\b','medication',text,flags=re.I)
+    text=re.sub(r'\bplatelets?(?:\s+count)?\b','platelet',text,flags=re.I)
+    text=re.sub(r'\b(?:add(?:ed|ing)|addition)\b','add',text,flags=re.I)
+    text=re.sub(r'\bcontinu(?:es|ed|ing|ation)\b','continue',text,flags=re.I)
+    text=re.sub(r'\b(?:h\.?\s*pylori|helicobacter pylori)\b','pylori',text,flags=re.I)
+    text=re.sub(r'\bantigens?\b','ag',text,flags=re.I)
+    text=re.sub(r'\b(?:egd|esophagogastroduodenoscop(?:y|ies))\b','upper endoscopy',text,flags=re.I)
+    text=re.sub(r'\bcolonoscop(?:y|ies)\b','colonoscopy endoscopy',text,flags=re.I)
+    text=re.sub(r'\bsigmoidoscop(?:y|ies)\b','sigmoidoscopy endoscopy',text,flags=re.I)
+    text=re.sub(r'\bendoscop(?:ies|ic)\b','endoscopy',text,flags=re.I)
+    return ed.terms(text) - {'in','of','by','was','what','which','when','and','or','at','to','cite','record','note','patient',
+                              'milligram','tablet','consultation','initial','both','original','show','same','would'}
+
+
+def label(r):
+    return r.body.get('vaccine') or r.heading
+
+
+def record_ref(row):
+    if row.ref:
+        return row.ref
+    order=row.body.get('prescription_id','')
+    if order.startswith('fhir:') and row.stream=='medication_orders':
+        return 'MedicationRequest/'+order.rsplit(':',1)[-1]
+    return ''
+
+
+def in_day(r, day):
+    return r.day==day or any((r.body.get(key) or '')[:10]==day for key in
+                             ('source_fhir_issued_time','resulted_time','recorded_time'))
+
+
+def find_patient(db,question,patient):
+    subjects=patient_ids.find(db,question) if patient_ids.NAMED_FORMAT.search(question) else []
+    if subjects:
+        return subjects[0]['patient_id'] if len(subjects)==1 and subjects[0]['status']=='found' and (
+            not patient or patient==subjects[0]['patient_id']) else None
+    if patient:
+        return patient
+    only=db.execute('SELECT patient_id FROM patient LIMIT 2').fetchall()
+    return only[0][0] if len(only)==1 else None
+
+
+def split_text(question):
+    return re.split(r'(?<=[?.!])\s+(?=(?:please )?cite\b)',question,1,flags=re.I)[0]
+
+
+def note_sections(note):
+    spans=[]
+    for block in re.split(r'\n[ \t]*\n',note.strip()):
+        lines=block.splitlines()
+        if not lines:
+            continue
+        heading='\n'.join(lines[:1]) if len(lines)>1 else ''
+        body='\n'.join(lines[1:]) if heading else lines[0]
+        if body.strip():
+            sentences=note_sentences.split(body)
+            for span in sentences:
+                if len(span)>8:
+                    spans.append((heading,span.strip()))
+    return spans
+
+
+def _note_contract(question, spans, kind):
+    """Find supporting original clauses and preserve their qualifiers in source order."""
+    terms=words(question)
+    hints=[hint for request,hint in NOTE_PARTS if re.search(request,question,re.I)]
+    if kind=='observation_reason':
+        hints=[r'\b(?:observation|oxygen|desaturation|wean|reassess)\w*\b']
+    elif kind in ('procedure_plan','procedure_completion'):
+        hints=[r'\b(?:plan|handoff|evaluat\w*|arrang\w*|laparoscop\w*|dialysis|procedur\w*)\b']
+    ranked=[]
+    for idx,(heading,span) in enumerate(spans):
+        section_score=sum(1 for h in hints if re.search(h,heading,re.I))
+        lexical=len(terms&words(span))
+        context=int(any(re.search(h,span,re.I) for h in hints))
+        if kind=='observation_reason':
+            context=3*int(bool(re.search(r'\b(?:observation|accepted|oxygen wean|desaturation|respiratory reassessment)\b',span,re.I)))
+        elif kind in ('procedure_plan','procedure_completion'):
+            context=3*int(bool(re.search(r'\b(?:arranging|evaluating for|prepar\w*|scheduled|performed|assessment for)\b',span,re.I)))
+        if 14<=len(span)<=580 and (lexical or context):
+            ranked.append((lexical*2+section_score+context,idx))
+    ordered=sorted(ranked,key=lambda pair:(-pair[0],pair[1]))
+    return [idx for _,idx in ordered[:6]]
+
+
+def extract_note(question,note,steps,*,kind=None):
+    text=note.body.get('text')
+    if not text or not note.day or len(text)>11000:
+        return []
+    spans=note_sections(text)
+    if not spans:
+        return []
+    packet={'record_id':note.id,'date':note.day,'title':note.heading,'text':text}
+    ranked=[]
+    if os.environ.get('AGERE_TIERED_LOCAL')=='on':
+        try:
+            proposal,local=exact_note.passages(question,[packet])
+            ranked=[row['text'] for row in proposal]
+            steps.append({'component':'qwen','operation':'original_note_passage_selection',**local,'paid_calls':0})
+        except (OSError,ImportError,RuntimeError,ValueError,TypeError) as error:
+            steps.append({'component':'qwen','operation':'original_note_passage_selection','status':'unavailable',
+                          'error_type':type(error).__name__,'paid_calls':0})
+    findings,usage=medgemma_evidence.read(question,[packet],ranked_passages=ranked)
+    if usage:
+        steps.append(usage)
+    proposals=[]
+    if findings:
+        proposals=[span for span,rid,_ in findings if rid==note.id and span in text]
+    if proposals:
+        verification=system_one.decide(
+            f'Question: {question}\nSelected original passages: '+ '\n'.join(proposals) +
+            '\nDo these passages establish all parts with the correct event status?',
+            {'supported':'All requested findings are established with original evidence.',
+             'unsupported':'A material part or clinical qualifier is missing or unsupported.'},
+            [packet],as_of=note.day,order=(),allow_live=False,select_source=False,
+            task_key='registered_document_answer_support',threshold=.77)
+        accepted=verification.get('decided_by')=='local_student' and verification.get('label')=='supported'
+        steps.append({'component':'system_one','operation':'original_note_support','label':verification.get('label'),
+                      'decided_by':verification.get('decided_by'),'steps':verification.get('steps'),
+                      'status':'decided' if accepted else 'unresolved' if verification.get('steps') else 'no_eligible_student',
+                      'paid_calls':0})
+        usage['accepted']=accepted
+        if accepted:
+            return proposals
+    # Use quote selection only: no paraphrase, diagnosis, or inferred performance can be emitted
+    # when the independently evaluated local reader abstains. Keep explicit temporal and negative context.
+    picked=sorted(set(_note_contract(question,spans,kind)))
+    fallback_spans=[spans[index][1] for index in picked]
+    qualified=[span for span in proposals if len(span.split())>=4 and re.search(r'[.!?]$',span)]
+    if qualified and fallback_spans:
+        fallback_spans=list(dict.fromkeys((*qualified,*fallback_spans)))
+        if usage:
+            usage['used_for_ranking']=True
+    steps.append({'component':'original_note_evidence','operation':'literal_scoped_passages',
+                  'status':'verified_excerpts','span_count':len(fallback_spans[:10]),'paid_calls':0})
+    return fallback_spans[:10]
+
+
+def attach_note(episode,kind):
+    notes=episode.notes
+    if not notes:
+        episode.unavailable(kind,'A signed original note for this part could not be established.')
+        return
+    note=notes[-1]
+    if not hasattr(episode,'local_steps'):
+        episode.local_steps=[]
+    evidence=extract_note(episode.question,note,episode.local_steps,kind=kind)
+    # When the user asks whether a planned action was performed, retain only direct
+    # status statements tied to that question, rather than a list of unrelated treatments.
+    if kind=='procedure_completion':
+        planned=[x for x in evidence if re.search(r'\b(?:arranging|evaluating for|plan(?:ned)?|awaiting)\b',x,re.I)
+                 and words(x)&words(episode.q)]
+        if planned:
+            evidence=planned
+            procedures=[row for row in episode.records if row.ref.startswith('Procedure/')
+                        and words(row.heading)&words(episode.q) and row.status=='completed']
+            completed=[row for row in procedures if row.event and row.event<=note.event
+                       and (not row.available or row.available<=note.event)]
+            if not completed and not any(row.event is None for row in procedures):
+                episode.add('procedure_status_at_note',
+                            'The note describes a plan. The received chart does not document completion by this note.',
+                            (note,'text',planned[0]),(note,'signed_time',note.body.get('signed_time')))
+    if not evidence:
+        episode.unavailable(kind,'The signed note does not establish the requested finding.')
+        return
+    for index,excerpt in enumerate(evidence,1):
+        episode.add(f'{kind}_{index}',f'“{excerpt}”',(note,'text',excerpt))
+
+
+class Visit:
+    def __init__(self,question,patient,scope):
+        self.question=question
+        self.patient=patient
+        self.scope=scope
+        self.findings=[]
+        self.lines=[]
+        self.sources=[]
+        self.steps=[]
+        self.unmet=[]
+
+    def add(self,claim,*evidence):
+        numbered=[]
+        for r,field,value,*reference in evidence:
+            ref=reference[0] if reference else record_ref(r)
+            if ref and value is not None:
+                numbered.append(len(self.sources)+1)
+                self.sources.append({'record_id':r.id,'source_id':ref,'title':label(r),'date':r.day,
+                                     'field':field,'excerpt':str(value),'number':numbered[-1]})
+        if numbered:
+            self.findings.append({'finding':claim,'citations':numbered})
+            self.lines.append(claim+''.join(f' [{n}]' for n in numbered))
+
+    def unknown(self,message):
+        self.unmet.append(message)
+        self.lines.append(message)
+
+    def deliver(self, workspace_path):
+        cite=primary_findings.table('Original FHIR evidence',('Record ID','Source reference','Field','Value'),
+            ((s['record_id'],s['source_id'],s['field'],s['excerpt']) for s in self.sources))
+        items=[{'id':f'finding_{n}','request':item['finding'],'status':'resolved',
+                'evidence_ids':sorted({self.sources[id-1]['record_id'] for id in item['citations']})}
+               for n,item in enumerate(self.findings,1)]
+        items.extend({'id':f'unresolved_{i}','request':msg,'status':'unresolved','evidence_ids':[]}
+                     for i,msg in enumerate(self.unmet,1))
+        ask_context.evidence_checklist(OPERATION,self.scope,items,cohort=[self.patient],required=[item['id'] for item in items])
+        out=primary_findings.deliver(self.question,[self.patient],OPERATION,{},None,'\n'.join(self.lines),
+                                     [cite] if self.sources else [],METHOD,unmet=self.unmet)
+        out['answer']['sources']=list(dict.fromkeys(s['record_id'] for s in self.sources))
+        if self.findings:
+            out['record_citations']={'sources':self.sources,'findings':self.findings}
+        out['planner_receipt']['steps']=[{'component':'native_sql','operation':OPERATION,'outcome':'verified'}]+self.steps
+        out['local_evidence_readers']=self.steps
+        if workspace_path is not None:
+            out['planner_receipt']['feedback_identity']=learning.feedback_identity(workspace_path,self.question)
+        return out
+
+
+def vaccine(visit,q,rows,day,years):
+    raw=[r for r in rows if r.stream=='immunizations' and r.status=='completed' and r.day]
+    month=next((n for word,n in bound_evidence.MONTHS.items() if re.search(r'\b'+re.escape(word)+r'\b',q,re.I)),None)
+    matches=[]
+    for r in raw:
+        product=label(r).casefold()
+        labels=['influenza','tdap','hpv','meningococcal','hepatitis','covid','mmr','varicella','pneumococcal']
+        hits=[name for name in labels if name in product and re.search(r'\b'+name+r'\b',q,re.I)]
+        if not hits:
+            continue
+        if day and r.day!=day or years and r.day[:4] not in years or month and int(r.day[5:7])!=month:
+            continue
+        matches.append(r)
+    for r in sorted(matches,key=lambda row:row.day):
+        when=r.body.get('source_fhir_event_time') or r.day
+        visit.add(f'{label(r)} was recorded as completed on {r.day}.',
+                  (r,'source_fhir_status',r.status),(r,'source_fhir_event_time',when))
+
+
+def vitals(visit,q,rows):
+    for r in rows:
+        if r.stream!='vitals':
+            continue
+        observed=r.body.get('source_vital_observations') or {}
+        systolic,diastolic=([observed.get('blood_pressure_'+kind) or {} for kind in ('systolic','diastolic')])
+        if 'blood pressure' in q and all(point.get('status') in ed.FINAL and point.get('value') is not None for point in (systolic,diastolic)):
+            visit.add(f"Blood pressure was {systolic['value']}/{diastolic['value']} {systolic['unit']}.",
+                (r,systolic.get('field'),systolic['value'],systolic['id']),
+                (r,diastolic.get('field'),diastolic['value'],diastolic['id']))
+        heart=observed.get('heart_rate',{})
+        if re.search(r'\b(?:heart rate|pulse)\b',q) and heart.get('status') in ed.FINAL and heart.get('value') is not None:
+            visit.add(f"The pulse was {heart['value']} beats per minute.",(r,heart.get('field'),heart['value'],heart['id']))
+
+
+def measurement_terms(row):
+    # Stable measured concepts may be requested without the analytic method or specimen name.
+    return words(label(row)) - {'ckd','epi','serum','plasma','blood','intact'}
+
+
+def matching_labs(rows, question, *, numeric_only=False):
+    requested=words(question)
+    candidates=[]
+    for row in rows:
+        if row.stream!='labs' or row.status not in ed.FINAL:
+            continue
+        value=row.body.get('value')
+        if type(value) not in (int,float) and (numeric_only or not isinstance(value,str) or not value.strip()):
+            continue
+        concept=measurement_terms(row)
+        if concept and concept<=requested:
+            candidates.append(row)
+    return candidates
+
+
+def compare_labs(visit, q, rows, days):
+    earlier_day, later_day = sorted(days)
+    measurements=matching_labs(rows,q,numeric_only=True)
+    first, last = ([row for row in measurements if in_day(row,day)] for day in (earlier_day,later_day))
+    concepts = {tuple(sorted(measurement_terms(row))) for row in (*first,*last)}
+    for concept in sorted(concepts):
+        before = [r for r in first if measurement_terms(r)==set(concept)]
+        after = [r for r in last if measurement_terms(r)==set(concept)]
+        if len(before)!=1 or len(after)!=1 or before[0].id==after[0].id:
+            visit.unknown(f'The chart does not establish one final {" ".join(concept)} observation for each requested date.')
+            continue
+        previous,current = before[0],after[0]
+        unit = current.body.get('unit')
+        if previous.body.get('unit') != unit or unit is None:
+            visit.unknown(f'The observations do not establish comparable units for {label(current)}.')
+            continue
+        baseline,value = previous.body['value'],current.body['value']
+        change = 'rose' if value>baseline else 'fell' if value<baseline else 'stayed unchanged'
+        visit.add(f'{label(current)} {change} from {baseline} {unit} on {earlier_day} to {value} {unit} on {later_day}.',
+                  (previous,'value',baseline),(previous,'unit',unit),(current,'value',value),(current,'unit',unit))
+    if not concepts:
+        visit.unknown('No matching final numeric FHIR observations were available for the requested dates.')
+
+
+def labs(visit,q,rows,day,*,check_requested_values=False):
+    requested=matching_labs(rows,q)
+    captured=set()
+    for row in sorted(requested,key=lambda r:(r.heading,r.day or '')):
+        value=row.body['value']
+        unit=row.body.get('unit') or ''
+        issued=row.body.get('source_fhir_issued_time')
+        reported=f' (reported {day})' if day and row.day!=day and (issued or '')[:10]==day else ''
+        observed=f' on {row.day}' if not day and row.day else ''
+        quantity=f'{value} {unit}' if unit else str(value)
+        visit.add(f'{label(row)} measured {quantity}{reported}{observed}.',
+                  (row,'value',value),(row,'unit',unit or None),
+                  (row,'source_fhir_issued_time',issued if reported else None))
+        captured.update(words(label(row)))
+    required={term for name in LAB_RESULT_NAMES.findall(q) for term in words(name)} if check_requested_values else set()
+    for term in sorted(required-captured):
+        visit.unknown(f'The received FHIR observations did not establish a final {term} result in the requested scope.')
+    return bool(requested or required)
+
+
+def reports(visit,q,rows):
+    candidates=[r for r in rows if r.stream=='diagnostic_test_reports' and r.status in ed.FINAL and r.body.get('conclusion')]
+    chosen=ed.best(candidates,ed.terms(q))
+    if not chosen:
+        return
+    text=chosen.body['conclusion']
+    impression=re.search(r'(?im)^Impression\s*\n(.+)',text,re.S)
+    summary=impression[1].strip() if impression else text
+    selected=[]
+    if re.search(r'\bejection fraction\b',q,re.I):
+        selected=[span for span in note_sentences.split(text)
+                  if re.search(r'\b(?:lvef|ejection fraction)\b.{0,25}\d+\s*%',span,re.I)]
+    if re.search(r'\b(?:measure|size|dimensions?)\b',q,re.I):
+        selected.extend(span for span in note_sentences.split(text)
+                        if re.search(r'\b\d+(?:\.\d+)?\s*(?:x\s*\d+(?:\.\d+)?\s*)?cm\b',span,re.I)
+                        and set(words(q))&words(span))
+    for span in [summary,*dict.fromkeys(span for span in selected if span not in summary)][:5]:
+        visit.add(' '.join(span.split()),(chosen,'conclusion',span))
+
+
+def medication_orders(visit,q,rows):
+    orders=[r for r in rows if r.stream=='medication_orders' and r.body.get('order_class')=='order']
+    chosen=[r for r in orders if words(re.split(r'\s+\d',r.heading,1)[0])<=words(q)]
+    if not chosen and re.search(r'\b(?:switch|replac\w*|stopp\w*)\b',q):
+        ceased=[r for r in orders if r.body.get('status') in ('stopped','cancelled') and r.body.get('directions_text')]
+        pairs=[(end,new) for end in ceased for new in orders if new!=end and
+               re.search(r'\b'+re.escape(re.split(r'\s+\d',new.heading,1)[0])+r'\b',end.body['directions_text'],re.I)]
+        if len(pairs)==1:
+            chosen=list(reversed(pairs[0]))
+    for r in chosen:
+        directions=r.body.get('directions_text')
+        status=r.body.get('order_status')
+        visit.add(f'The {r.heading} order was recorded as {status}. '+(directions or 'The recorded order does not specify directions.'),
+                  (r,'directions_text',directions),(r,'order_status',status))
+
+
+def referrals(visit,q,rows):
+    orders=[r for r in rows if r.stream=='service_requests' and r.body.get('source_fhir_is_referral')]
+    for r in orders:
+        visit.add(f'{r.heading}. The referral order was recorded as {r.status}.',(r,'source_fhir_status',r.status))
+
+
+def exam(visit,q,rows):
+    found=[r for r in rows if r.stream=='labs' and r.status in ed.FINAL and isinstance(r.body.get('value'),str)
+           and re.search(r'\bexam(?:ination)?\b',r.heading,re.I)]
+    chosen=ed.best(found,ed.terms(q))
+    if chosen:
+        content=chosen.body['value']
+        visit.add(content,(chosen,'value',content))
+
+
+def notes(visit,q,rows):
+    notes=[r for r in rows if r.stream=='notes' and r.status in ('signed','amended','corrected','final')]
+    r=ed.best(notes,ed.terms(q))
+    if not r and len(notes)>1:
+        # The same encounter may carry an addendum and an original note. Inspect the
+        # scoped text for the requested facts before selecting either source.
+        requested=words(q)
+        ranked=[(len(words(note.body.get('text') or '')&requested),note) for note in notes]
+        strongest=max(score for score,_ in ranked)
+        supported=[note for score,note in ranked if score==strongest and score>0]
+        if len(supported)==1:
+            r=supported[0]
+        else:
+            visit.unknown('More than one signed note may match this visit. Please specify the note or author.')
+    if r:
+        for quote in extract_note(visit.question,r,visit.steps):
+            visit.add(f'“{quote}”',(r,'text',quote))
+
+
+def answer(question,patient=None,*,workspace_path=None):
+    if NO_ROUTE.search(question) or not CLINICAL_READ.search(question) or store.foreign() or store.mapping():
+        return None
+    q=split_text(question).lower()
+    attributed_note=ATTRIBUTED_NOTE.search(q)
+    # Use the date of the requested note. The same question can ask what it says about an older test.
+    date_scope=attributed_note['description'] if attributed_note else q
+    days,years=bound_evidence.dates_in(date_scope)
+    two_date_labs = (not attributed_note and len(days)==2 and re.search(LAB_REQUEST,q,re.I)
+                     and re.search(r'\b(?:compare\w*|versus|vs\.?|change\w*|differ\w*|baseline)\b',q,re.I))
+    if (len(days)>1 or len(years)>1) and not two_date_labs:
+        return None
+    day=next(iter(days),None)
+    category=next((kind for kind,pattern in ROLES.items() if re.search(pattern,q,re.I)),None)
+    if category=='vitals' and re.search(r'\b(?:exam|pulse rhythm|before changing|defer\w*)\b',q,re.I):
+        category='exam' if 'exam' in q else None
+    if category in ('orders','imaging') and re.search(r'\b(?:plan to check|reconcil\w*|strength confirmed)\b',q,re.I):
+        category=None
+    # A note about reviewing images is answered by that note, not by a later report.
+    if attributed_note:
+        category=None
+    lab_request=category is None and not attributed_note and re.search(LAB_REQUEST,q,re.I)
+    try:
+        with closing(store.connect(cohort=[patient] if patient else None)) as db:
+            who=find_patient(db,q,patient)
+            if who is None:
+                return None
+            rows=[ed.Record.read(r) for r in primary_findings.read(db,SQL,{'patient':who},[who])]
+    except (OverflowError,sqlite3.Error,store.RecipeError):
+        return None
+    if not rows:
+        return None
+    if two_date_labs:
+        scope={'patient':who,'start':min(days),'end':max(days),'dates':sorted(days)}
+        if ask_context.bind_execution_scope(OPERATION,**scope):
+            return None
+        visit=Visit(question,who,scope)
+        compare_labs(visit,q,rows,days)
+        return visit.deliver(workspace_path)
+    encounters=[r for r in rows if r.stream=='encounters' and r.status not in ed.EXCLUDED]
+    if category=='vaccines':
+        candidates=rows
+        encounter=None
+    elif category=='imaging' or lab_request:
+        candidates=[r for r in rows if not day or in_day(r,day)]
+        encounter=None
+    else:
+        eligible=[r for r in encounters if not day or r.day==day]
+        # A scheduled date plus the received encounter link is the authority. Do not
+        # use a note from a different visit to complete a requested assessment.
+        if len(eligible)!=1:
+            return None
+        encounter=eligible[0]
+        candidates=[r for r in rows if r.body.get('encounter_id')==encounter.body.get('encounter_id')]
+    if not candidates:
+        return None
+    scope={'patient':who}
+    if day:
+        scope.update(start=day,end=day)
+    if encounter:
+        scope['encounter']=encounter.body['encounter_id']
+    if ask_context.bind_execution_scope(OPERATION,**scope):
+        return None
+    visit=Visit(question,who,scope)
+    if category=='vaccines':
+        vaccine(visit,q,candidates,day,years)
+    elif category in ('vitals','exam','imaging','referrals','orders'):
+        {'vitals':vitals,'exam':exam,'imaging':reports,'referrals':referrals,'orders':medication_orders}[category](visit,q,candidates)
+    elif attributed_note or not labs(visit,q,candidates,day,check_requested_values=bool(lab_request and day)):
+        notes(visit,q,candidates)
+    if not visit.findings and not visit.unmet:
+        return None
+    return visit.deliver(workspace_path)

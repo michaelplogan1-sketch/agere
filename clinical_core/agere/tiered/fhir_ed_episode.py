@@ -7,7 +7,7 @@ import re
 import sqlite3
 
 from ..clinical import answer_release, ask_context, healthcare_learning, learning, patient_ids
-from . import bound_evidence, original_chart_record, primary_findings, store
+from . import bound_evidence, note_sentences, original_chart_record, primary_findings, store
 
 OPERATION = 'native_fhir_ed_episode'
 METHOD = 'Read original FHIR records in one patient and ED encounter, using report availability and recorded event status.'
@@ -26,12 +26,15 @@ ACTIVE = {'active', 'on-hold'}
 EXCLUDED = {'entered-in-error', 'cancelled', 'superseded'}
 ED = r'\b(?:ed|er|emergency (?:department|room)|triag\w*|initial (?:provider |physician )?assessment)\b'
 TIMELINE = r'\b(?:timeline|walk (?:me |us )?through|chronolog\w*|sequence of events)\b'
-IMAGING = r'\b(?:doppler|cta|ct angiogra\w*|mri|imaging|radiograph\w*|ultrasound|aneurysm)\b'
-ADMISSION = r'\b(?:admissions?|admitt\w*|admit|disposition|placement|go home|end up)\b'
+IMAGING = r'\b(?:doppler|cta|ct|mri|imaging|radiograph\w*|x[ -]?ray|ecg|ekg|ultrasound|aneurysm)\b'
+ADMISSION = (r'\b(?:admissions?|admitt\w*|admit|disposition|placement|discharged|observation stay|under observation|'
+             r'go home|end up|accepted (?:to|by|for)|(?:actual|completed|already) transfer|transferred to)\b')
 CONSULT = r'\b(?:consult\w*|specialist\w*|review|which.{0,16}surgical services)\b'
 PROCEDURE = r'\b(?:surgery itself|exploration|operation|procedures?)\b'
 MEDICATION = r'\b(?:medications?|doses?|administ\w*|given)\b'
-LAB = r'\b(?:labs?|tests?|urinalysis|nitrite|white blood cells?|wbc|lactate|cultures?)\b'
+ADMINISTRATION_STATUS = r'\b(?:infusion|running|in.progress|stopped|paused|completed)\b'
+LAB = (r'\b(?:labs?|tests?|urinalysis|nitrite|white (?:blood )?cells?|wbc|lactate|cultures?|crystals?|'
+       r'(?:joint|synovial) fluid|potassium|troponin|(?:venous|arterial) (?:ph|pco2|blood gas)|carbon dioxide pressure)\b')
 NO_ROUTE = (r'\b(?:populations?|cohorts?|across (?:visits|patients|members)|readmissions?|risk adjust\w*|'
             r'how many patients|which patients|payer|claim\w*|predict\w*|recommend\w*|'
             r'what should|why (?:should|did)|compare|versus|past (?:day|week|month|year)|next (?:day|week|month|year))\b')
@@ -51,8 +54,12 @@ def terms(value):
     plain = value.lower()
     for pattern, synonym in (
         (r'\bcta\b', 'ct angiogram'), (r'\bpicu\b', 'pediatric intensive care'),
-        (r'\bwhite blood cells?\b', 'wbc'), (r'\burinalysis\b', 'urine'),
+        (r'\bwhite (?:blood )?cells?(?: count)?\b', 'wbc'), (r'\burinalysis\b', 'urine'),
+        (r'\bjoint fluid\b', 'synovial fluid'),
         (r'\bscrotum\b', 'scrotal'), (r'\bsonogram\b', 'ultrasound'),
+        (r'\bx[ -]?rays?\b', 'radiograph'), (r'\bekg\b', 'ecg'),
+        (r'\bcarbon dioxide pressure\b', 'pco2'),
+        (r'\b(?:growth[ -]+plates?|physeal|physis|physes)\b', 'physis'),
     ):
         plain = re.sub(pattern, synonym, plain)
     return set(re.findall(r'[a-z][a-z0-9]*', plain)) - IGNORE
@@ -70,6 +77,21 @@ def stamp(value):
 
 def clock(value):
     return value.strftime('%H:%M UTC') if value else 'time unavailable'
+
+
+ROUTES = (
+    (r'\b(?:intranasal|through (?:the )?nose|nasally)\b', 'intranasal'),
+    (r'\b(?:intravenous|iv)\b', 'intravenous'),
+    (r'\b(?:intramuscular|im)\b', 'intramuscular'),
+    (r'\b(?:oral|orally|by mouth|po)\b', 'oral'),
+    (r'\b(?:sublingual|under (?:the )?tongue)\b', 'sublingual'),
+    (r'\b(?:subcutaneous|subcutaneously|under (?:the )?skin)\b', 'subcutaneous'),
+)
+
+
+def administration_route(text):
+    matched = {route for pattern,route in ROUTES if re.search(pattern,text,re.I)}
+    return next(iter(matched)) if len(matched)==1 else None
 
 
 @dataclass
@@ -134,6 +156,7 @@ def order_kind(order):
     name = order.heading.lower()
     for kind, hint in (
         ('admission', r'\badmission\b|^admit\b'),
+        ('observation',r'\bobservation\b'),
         ('consult', r'\bconsult\w*\b'),
         ('lab', r'\blaboratory\b|\bculture\b|^repeat (?!imaging)'),
         ('procedure', r'\bprocedure\b|\barrange\b'),
@@ -227,7 +250,12 @@ class Episode:
         return matching or (reports if self.is_timeline() else [])
 
     def imaging(self):
-        report = best(self.imaging_candidates(), self.words)
+        candidates=self.imaging_candidates()
+        report = best(candidates, self.words)
+        if not report and re.search(r'\b(?:first|initial)\b',self.q):
+            timed=sorted((r for r in candidates if r.event),key=lambda r:r.event)
+            if timed and (len(timed)==1 or timed[0].event!=timed[1].event):
+                report=timed[0]
         if report is None:
             self.unavailable('final_imaging', 'A unique final imaging report matching this ED request could not be verified.')
             return
@@ -240,11 +268,43 @@ class Episode:
                  (report,'source_fhir_issued_time',issued),(report,'source_fhir_status',report.status),
                  event=stamp(issued),
                  unresolved=bool(not stamp(issued) and (self.is_timeline() or re.search(r'\b(?:when|time)\b',self.q))))
+        if match:
+            # The impression may omit a specific negative or measurement in the Findings section.
+            requested = self.words - terms(summary) - terms(report.heading) - {
+                'what','which','how','did','does','cited','about','any','patient','study','ref','describe','find','also','see',
+            }
+            details = [span for span in note_sentences.split(original[:match.start()])
+                       if terms(span)&requested and re.search(r'[.!?]$',span)]
+            for index,span in enumerate(details[:4],1):
+                self.add(f'imaging_detail_{index}',span,(report,'conclusion',span),event=stamp(issued))
+        if 'repeat' in self.q:
+            orders=[r for r in self.records if r.stream=='service_requests'
+                    and re.search(r'\brepeat\b',r.heading,re.I) and terms(r.heading)&terms(report.heading)]
+            repeat=best(orders,self.words)
+            if repeat is None:
+                self.unavailable('repeat_study','A distinct repeat study order could not be verified.')
+            else:
+                results=self.pending_reports(repeat)
+                status='A linked final report is recorded.' if results else 'No linked final report is documented.'
+                self.add('repeat_study',f'{repeat.heading}: order {repeat.status}. {status}',
+                         (repeat,'source_fhir_status',repeat.status),
+                         *((r,'source_fhir_status',r.status) for r in results))
+
+    def medication_records(self):
+        named = self.named('MedicationAdministration')
+        if named:
+            return named
+        administrations = [r for r in self.records if r.stream=='medication_administrations']
+        by_name = [r for r in administrations if terms(r.heading)&self.words]
+        route = administration_route(self.q)
+        if by_name:
+            return [r for r in by_name if administration_route(r.body.get('route') or '')==route] if route else by_name
+        if route and re.search(r'\b(?:what|which) (?:medication|medicine|drug)\b',self.q):
+            return [r for r in administrations if r.status=='completed' and administration_route(r.body.get('route') or '')==route]
+        return []
 
     def medication(self):
-        named = self.named('MedicationAdministration')
-        meds = named or [r for r in self.records if r.stream=='medication_administrations'
-                         and terms(r.heading) & self.words]
+        meds = self.medication_records()
         cutoff = CLOCK.search(self.q)
         if cutoff and re.search(r'\b(?:by|before|when|at the time)\b', self.q) and re.search(r'\b(?:note|filed|signed)\b', self.q):
             at = next((n for n in self.notes if n.event.strftime('%H:%M') == cutoff[0].zfill(5)),None)
@@ -255,8 +315,9 @@ class Episode:
                        and (r.available is None or r.available <= at.event)]
             if not through:
                 plan = section(at,r'(?:ED )?plan')
-                sentences = re.split(r'(?<=[.!?])\s+', plan or '')
-                excerpt = next((s for s in sentences if re.search(r'\b(?:no|not yet|none)\b',s,re.I)
+                note_text=at.body.get('text') or ''
+                sentences=re.split(r'(?<=[.!?])\s+|\n+','\n'.join(filter(None,(plan,note_text))))
+                excerpt = next((s.strip() for s in sentences if re.search(r'\b(?:no|not yet|none)\b',s,re.I)
                                 and re.search(MEDICATION+r'|\b(?:analgesic|antiemetic)\b',s,re.I)),None)
                 self.add('dose_at_note_time',f'By the {clock(at.event)} physician note, no completed administration of the requested drugs was documented in this ED encounter.'
                          + (f' The contemporaneous plan states: “{excerpt}”' if excerpt else ''),
@@ -306,16 +367,47 @@ class Episode:
 
     def labs(self):
         observations = self.named('Observation') or [r for r in self.records if r.stream=='labs'
-                                                     and terms(r.heading)<=self.words and terms(r.heading)]
-        if re.search(r'\b(?:urine|urinalysis)\b',self.q) and not re.search(r'\b(?:cbc|blood (?:count|wbc))\b',self.q):
-            observations = [r for r in observations if 'urine' in terms(r.heading)]
+                              and terms(r.heading) and (terms(r.heading)<=self.words
+                                or ('troponin' in self.words and 'troponin' in terms(r.heading)))]
+        if not re.search(r'\b(?:cbc|blood (?:count|wbc))\b',self.q):
+            if 'urine' in self.words:
+                observations = [r for r in observations if 'urine' in terms(r.heading)]
+            if {'synovial','fluid'}<=self.words:
+                observations = [r for r in observations if {'synovial','fluid'}<=terms(r.heading)]
         # Group by test concept before ordering by collection. Preserve the received reported value.
         groups = {}
         for r in observations:
             if r.status in FINAL and r.body.get('value') is not None:
                 groups.setdefault(r.body.get('loinc') or r.heading.lower(),[]).append(r)
+        trend = bool(re.search(r'\b(?:change\w*|trend\w*|fell|rose|from .* to)\b',self.q)
+                     and re.search(r'\b(?:repeat|serial|initial|first)\b',self.q))
         for index,(_,rows) in enumerate(groups.items(),1):
             ordered = sorted(rows,key=lambda r:(r.event is None,r.event,r.available is None,r.available))
+            if trend:
+                by_collection = bool(re.search(r'\b(?:drawn|collected|collection time|sampling time)\b',self.q))
+                timestamp = 'source_fhir_event_time' if by_collection else 'source_fhir_issued_time'
+                timed = {}
+                for record in ordered:
+                    point = record.event if by_collection else record.available
+                    if point and type(record.body['value']) in (int,float):
+                        timed.setdefault(point,[]).append(record)
+                clocks = sorted(timed)
+                if len(clocks)<2:
+                    self.unavailable(f'lab_{index}','The chart does not establish two ordered measurements on the requested clock.')
+                    continue
+                last_clock = clocks[1] if 'repeat' in self.q and 'latest' not in self.q else clocks[-1]
+                start_rows,end_rows = timed[clocks[0]],timed[last_clock]
+                if len(start_rows)!=1 or len(end_rows)!=1 or start_rows[0].body.get('unit')!=end_rows[0].body.get('unit'):
+                    self.unavailable(f'lab_{index}','The requested endpoints are ambiguous or use different units.')
+                    continue
+                first,repeat = start_rows[0],end_rows[0]
+                unit=first.body.get('unit') or ''
+                start,end=first.body['value'],repeat.body['value']
+                direction='fell' if end<start else 'rose' if end>start else 'stayed the same'
+                self.add(f'lab_{index}',f'{first.heading} {direction} from {start} {unit} to {end} {unit}.',
+                         (first,'value',start),(first,'unit',unit or None),(first,timestamp,first.body.get(timestamp)),
+                         (repeat,'value',end),(repeat,'unit',unit or None),(repeat,timestamp,repeat.body.get(timestamp)))
+                continue
             r = ordered[0] if re.search(r'\b(?:initial|first)\b', self.q) else ordered[-1]
             value, unit = r.body['value'], r.body.get('unit')
             display_unit = {'/[HPF]':'per high-power field'}.get(unit,unit or '')
@@ -350,7 +442,15 @@ class Episode:
         placement = f' ED disposition: {disposition.rstrip(".")}.' if disposition else ''
         self.add('ed_encounter_disposition',f'The ED encounter status is {e.status}.{placement}',
                  (e,'source_fhir_status',e.status),(e,field,disposition))
-        options = self.orders('admission')
+        observation=bool(re.search(r'\bobservation\b',self.q))
+        options = self.orders('observation' if observation else 'admission')
+        if observation and options:
+            for order in options:
+                self.add('observation_order',f'{order.heading}: order {order.status}.',
+                         (order,'source_fhir_status',order.status))
+            from . import fhir_visit_evidence
+            fhir_visit_evidence.attach_note(self, 'observation_reason')
+            return
         ranking = [r for r in options if terms(r.heading) & self.words]
         options = ranking or options
         if not options:
@@ -365,6 +465,18 @@ class Episode:
                       if r.status in ACTIVE else f'The admission order is {r.status}.')
             self.add(f'admission_{index}',f'{r.heading}. {status}'+(f' {reason}' if reason else ''),
                      (r,'source_fhir_status',r.status),(r,'source_fhir_reason',reason))
+        if re.search(r'\b(?:accept\w*|handoff)\b',self.question,re.I):
+            handoffs = []
+            for note in self.notes:
+                text = note.body.get('text') or ''
+                for span in note_sentences.split(text):
+                    if re.search(r'\b(?:admission|transfer|admit)\b.*\baccepted\b|\baccepted\b.*\b(?:admission|transfer)\b',span,re.I):
+                        handoffs.append((note,span))
+            if handoffs:
+                note,span = handoffs[-1]
+                self.add('admission_acceptance',f'“{span}”',(note,'text',span),(note,'signed_time',note.body.get('signed_time')))
+            elif re.search(r'\baccepted\b',self.q):
+                self.unavailable('admission_acceptance','The received signed ED notes do not establish acceptance of the admission.')
 
     def procedure(self):
         orders = self.orders('procedure')
@@ -379,7 +491,8 @@ class Episode:
                 self.add(f'procedure_{index}',f'{r.heading}: request {r.status}. The procedure is not documented as performed in the received ED chart.',
                          (r,'source_fhir_status',r.status))
         else:
-            self.unavailable('procedure','No original procedure or request was identified in the received ED encounter.')
+            from . import fhir_visit_evidence
+            fhir_visit_evidence.attach_note(self, 'procedure_plan')
 
     def reassessment(self):
         matches = [n for n in self.notes if re.search(r'\breassess\w*\b',n.heading,re.I)]
@@ -422,12 +535,17 @@ class Episode:
             needs.append(self.initial)
         elif re.search(IMAGING,q) or self.named('DiagnosticReport'):
             needs.append(self.imaging)
-        if not self.is_timeline() and (re.search(MEDICATION,q) or self.named('MedicationAdministration')) and not re.search(r'\b(?:culture|urinalysis)\b',q):
+        medication = re.search(MEDICATION,q) or self.named('MedicationAdministration')
+        medication = medication or re.search(ADMINISTRATION_STATUS,q) and self.medication_records()
+        if not self.is_timeline() and medication and not re.search(r'\b(?:culture|urinalysis)\b',q):
             needs.append(self.medication)
         if (re.search(LAB,q) and not re.search(IMAGING,q)) or self.named('Observation'):
             needs.append(self.labs)
         if not self.is_timeline() and re.search(CONSULT,q) and (self.orders('consult') or not re.search(IMAGING,q)):
             needs.append(self.consult)
+            if re.search(r'\b(?:performed|completion)\b',q) and re.search(r'\b(?:note|actually|already)\b',q):
+                from . import fhir_visit_evidence
+                needs.append(lambda: fhir_visit_evidence.attach_note(self,'procedure_completion'))
         if re.search(ADMISSION,q):
             needs.append(self.admission)
         if re.search(PROCEDURE,q) and (self.is_timeline() or not re.search(r'\b(?:first|initial)\b.{0,36}\b(?:assessment|exam)\b',q)):
@@ -457,7 +575,10 @@ class Episode:
                                        unmet=self.missing)
         out['answer']['sources'] = list(dict.fromkeys(c['record_id'] for c in sources))
         out['record_citations'] = {'sources':sources,'findings':self.findings}
-        out['planner_receipt']['steps'] = [{'component':'native_sql','operation':OPERATION,'outcome':'verified','usd':0}]
+        local=getattr(self,'local_steps',[])
+        out['planner_receipt']['steps'] = [{'component':'native_sql','operation':OPERATION,'outcome':'verified','usd':0},*local]
+        if local:
+            out['local_evidence_readers']=local
         if any(item['id'].startswith('lab_order_') for item in self.checks):
             healthcare_learning.record_application(out, 'research-fhir-service-request-result',
                 'Checked for final reports and observations with an explicit link to the original order.')

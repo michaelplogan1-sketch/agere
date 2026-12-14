@@ -10,6 +10,20 @@ from clinical_core.agere.tiered import fhir_ed_episode, recipes, store
 
 
 class FhirEdEpisodeTests(unittest.TestCase):
+    def test_growth_plate_question_cites_original_physeal_finding(self):
+        report_text = 'Findings\nAlignment is maintained. No physeal extension.\n\nImpression\nDistal radial torus fracture.'
+        anchor = fhir_ed_episode.Record('event','encounters','2038-05-03',{
+            'source_fhir_reference':'Encounter/ed-fixture','source_fhir_status':'in-progress','encounter_id':'ed-fixture'})
+        report = fhir_ed_episode.Record('report','diagnostic_test_reports','2038-05-03',{
+            'source_fhir_reference':'DiagnosticReport/wrist','name':'Wrist radiographs','source_fhir_status':'final',
+            'source_fhir_issued_time':'2038-05-03T17:39:00Z','conclusion':report_text})
+        episode = fhir_ed_episode.Episode('Did the ED wrist radiograph show a fracture into the growth plate?',
+                                           'test-chart',anchor,[report],set())
+        episode.imaging()
+        self.assertIn('No physeal extension.', ' '.join(episode.lines))
+        self.assertTrue(any(c['source_id']=='DiagnosticReport/wrist' and c['field']=='conclusion'
+                            and c['excerpt']=='No physeal extension.' for c in episode.citations))
+
     def test_relates_original_records_without_ids_and_excludes_other_visits_and_later_doses(self):
         day = '2038-05-03'
         earlier = '2038-05-01'
