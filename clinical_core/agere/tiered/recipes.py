@@ -1191,7 +1191,7 @@ def _literal_filters(sql, params, columns, categories_only):
         node = unwrap(node)
         if isinstance(node, exp.Literal) and node.is_string:
             return node.this
-        if isinstance(node, exp.Placeholder):
+        if isinstance(node, exp.Placeholder) and isinstance(params, dict):
             value = params.get(node.name)
             return value.get('value') if isinstance(value, dict) else value
         return None

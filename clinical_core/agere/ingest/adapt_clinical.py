@@ -67,7 +67,7 @@ PROBLEM_LIST_STREAM = 'conditions'
 FHIR_NATIVE_PRACTICES = {'WHN-PRACTICE-CA-5', 'WHN-PRACTICE-LA-0', 'WHN-PRACTICE-NY-5', 'WHN-PRACTICE-VA-0'}
 FHIR_EVIDENCE_STREAMS = {'diagnosticreport': 'diagnostic_test_reports', 'imagingstudy': 'imaging_studies',
                          'medicationadministration': 'medication_administrations', 'servicerequest': 'service_requests',
-                         'specimen': 'laboratory_specimens'}
+                         'specimen': 'laboratory_specimens', 'procedure': 'procedures'}
 VENDOR_PRIORITY = ('epic', 'athena', 'ecw', 'fhir', 'hl7')
 
 _REPORT: dict = {}
@@ -1895,6 +1895,8 @@ class _Run:
             event = res.get('started')
         elif kind == 'ServiceRequest':
             event = res.get('authoredOn')
+        elif kind == 'Procedure':
+            event = res.get('performedDateTime') or (res.get('performedPeriod') or {}).get('start')
         elif kind == 'Specimen':
             collection = res.get('collection') or {}
             event = collection.get('collectedDateTime') or (collection.get('collectedPeriod') or {}).get('start')
@@ -1903,7 +1905,7 @@ class _Run:
         rec = self._fhir_base(stream, r, res, folder, pid, mrn, keys, 'fhir_' + kind.lower(),
                               event=event, recorded=issued or updated, encounter=encounter)
         links = {}
-        for field in ('basedOn', 'result', 'imagingStudy', 'specimen', 'request', 'partOf', 'encounter', 'context'):
+        for field in ('basedOn', 'result', 'imagingStudy', 'specimen', 'request', 'partOf', 'encounter', 'context', 'supportingInfo'):
             values = res.get(field) or []
             values = [values] if isinstance(values, dict) else values
             references = [item['reference'] for item in values if isinstance(item, dict)
@@ -1921,6 +1923,10 @@ class _Run:
             labels = [_c(category.get('text')) for category in res.get('category') or [] if isinstance(category, dict)]
             labels.extend(_c(coding.get('code')) for category in res.get('category') or [] if isinstance(category, dict)
                           for coding in category.get('coding') or [] if isinstance(coding, dict))
+            rec['source_fhir_categories'] = [label for label in labels if label]
+            reasons = res.get('reasonCode') or []
+            rec['source_fhir_reason'] = ' / '.join(text for concept in reasons if isinstance(concept, dict)
+                                                     if (text := _fhir_concept_text(concept))) or None
             if any(label and re.search(r'\breferral\b',label,re.I) for label in labels):
                 rec['source_fhir_is_referral'] = True
         if kind == 'DiagnosticReport':
@@ -1932,7 +1938,7 @@ class _Run:
             rec.update(medication_name=drug.get('text') or next((entry['display'] for entry in drug.get('coding', [])
                        if entry.get('display')), None) or (res.get('medicationReference') or {}).get('display'),
                        administration_status=res.get('status'), dose=dose.get('value'),
-                       dose_unit=dose.get('unit') or dose.get('code'), route=route.get('text'),
+                       dose_unit=dose.get('unit') or dose.get('code'), route=_fhir_concept_text(route),
                        source_fhir_dosage=dosage, administration_period=res.get('effectivePeriod'))
             reasons = [concept.get('text') or next((code.get('display') or code.get('code')
                        for code in concept.get('coding', []) if code.get('display') or code.get('code')), None)
@@ -1970,13 +1976,15 @@ class _Run:
         for code in getattr(self, 'FENC', {}).get((folder, res.get('id')), []):
             add(code)
         hosp = res.get('hospitalization') or res.get('admission') or {}
-        dcode = next((c.get('code') for c in ((hosp.get('dischargeDisposition') or {}).get('coding') or []) if c.get('code')), None)
+        disposition = hosp.get('dischargeDisposition') or {}
+        dcode = next((c.get('code') for c in disposition.get('coding') or [] if c.get('code')), None)
         st = res.get('status')
         rec.update({'type': etype or _snake(cls), 'status': FHIR_ENC_STATUS.get(st) or _snake(st), 'start_time': _iso(start),
                     'end_time': _iso((res.get('period') or {}).get('end')),
                     'place_of_service': '02' if etype == 'virtual' else '11' if etype == 'office' else None, 'diagnoses': diags,
                     'disposition': FHIR_DISPOSITION.get(dcode, _snake(dcode)) if dcode else None,
-                    'discharge_disposition_code': dcode})
+                    'discharge_disposition_code': dcode,
+                    'source_fhir_disposition_text': _fhir_concept_text(disposition)})
         self._fhir_order_links(rec, res)
         return 'encounters', rec, None
 
@@ -2058,6 +2066,8 @@ class _Run:
         q = res.get('valueQuantity') or {}
         value = q.get('value') if q else (res['valueInteger'] if isinstance(res.get('valueInteger'), (int, float)) else
                                           _num(res.get('valueDecimal')) if res.get('valueDecimal') is not None else _value(res.get('valueString')))
+        if value is None:
+            value = _fhir_concept_text(res.get('valueCodeableConcept') or {})
         status = res.get('status')
         if instrument:
             rec = self._fhir_base('mood_questionnaires', r, res, folder, pid, mrn, keys, 'fhir_observation', event=eff, encounter=enc)
@@ -2072,10 +2082,15 @@ class _Run:
                               recorded=res.get('issued') or (res.get('meta') or {}).get('lastUpdated'), encounter=enc)
         rstatus = {'final': 'final', 'corrected': 'corrected', 'amended': 'corrected', 'cancelled': 'cancelled', 'preliminary': 'preliminary',
                    'entered-in-error': 'cancelled'}.get(status) or _snake(status)
-        rec.update(_lab_fields(name, loinc, None, None if rstatus == 'cancelled' else value, q.get('unit'), rr,
+        rec.update(_lab_fields(name, loinc, None, None if rstatus == 'cancelled' else value, q.get('unit') or q.get('code'), rr,
                                _hl7_flag(interp) or _flag(value, rr), rstatus, _iso(eff), _iso(res.get('issued')), None, None))
         if res.get('id'):
             rec['source_observation_id'] = 'Observation/' + res['id']
+            rec['source_fhir_status'] = status
+            refs = [item['reference'] for item in res.get('basedOn') or []
+                    if isinstance(item, dict) and isinstance(item.get('reference'), str)]
+            if refs:
+                rec['source_fhir_links'] = {'basedOn': list(dict.fromkeys(refs))}
         collection = self.FSPEC.get((folder, pid, _ref(res.get('specimen'))), ())
         if len(collection) == 1:
             rec['source_collection_time'] = next(iter(collection))
@@ -2485,6 +2500,11 @@ def _condition_fields(desc, icd10, snomed, status, onset, abatement, basis):
             'problem_code': icd10 or snomed, 'problem_code_system': 'ICD-10-CM' if icd10 else ('SNOMED-CT' if snomed else None),
             'clinical_status': status, 'onset_date': onset, 'onset': onset, 'abatement_date': abatement,
             'problem_type': 'problem_list' if basis is None else None, 'diagnosis_basis': basis or 'ehr_problem_list'}
+
+
+def _fhir_concept_text(concept):
+    return _c(concept.get('text') or next((item.get('display') or item.get('code')
+        for item in concept.get('coding') or [] if item.get('display') or item.get('code')), None))
 
 
 def _lab_fields(name, loinc, local_code, value, unit, rr, flag, status, specimen_time, resulted_time, order_id, panel):

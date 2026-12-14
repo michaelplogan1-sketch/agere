@@ -1167,10 +1167,11 @@ def _handle_compose(stack, body, hosted_factory=None):
                 native = (routine_counts.answer(question) or claim_receipts.source_limit(question)
                           or claim_receipts.missing_scope(stack,question))
             if native is None and getattr(stack, 'synthetic_native_workspace', False):
-                from ..tiered import clinical_note_evidence, hospitalization_lifecycle, medication_follow_up, post_discharge_evidence, referral_follow_up, source_composition, warehouse_gpt
+                from ..tiered import clinical_note_evidence, fhir_ed_episode, hospitalization_lifecycle, medication_follow_up, post_discharge_evidence, referral_follow_up, source_composition, warehouse_gpt
 
                 if not warehouse_gpt.registered_scope(None):
                     native = (post_discharge_evidence.answer(question)
+                              or fhir_ed_episode.answer(question, workspace_path=stack.path)
                               or clinical_note_evidence.answer(question)
                               or hospitalization_lifecycle.answer(question)
                               or referral_follow_up.answer(question)
