@@ -4,7 +4,7 @@ import os
 import re
 import sqlite3
 
-from ..clinical import ask_context, learning, patient_ids, system_one
+from ..clinical import ask_context, drug_classes, learning, patient_ids, system_one
 from . import bound_evidence, exact_note, fhir_ed_episode as ed, medgemma_evidence, note_sentences, primary_findings, store
 
 OPERATION = 'native_fhir_visit_evidence'
@@ -18,11 +18,11 @@ ROLES = {
     'vaccines':r'\b(?:vaccine\w*|vaccinati\w*|immuni[sz]\w*|tdap|hpv|influenza shot)\b',
     'orders':r'\b(?:prescri\w*|alpha blocker)\b',
     'referrals':r'\breferral\w*\b',
-    'vitals':r'\b(?:blood pressure|heart rate|pulse|vital.signs?)\b',
+    'vitals':ed.VITAL_MEASUREMENT+r'|\bvital.signs?\b',
     'exam':r'\b(?:exam|examination)\b',
     'imaging':ed.IMAGING+r'|\b(?:echocardiogra\w*|ejection fraction)\b',
 }
-LAB_RESULT_NAMES = re.compile(r'\b(?:platelets?|inr|creatinine|egfr)\b',re.I)
+LAB_RESULT_NAMES = re.compile(r'\b(?:platelets?|inr|creatinine|egfr|(?:hb)?a1c)\b',re.I)
 LAB_REQUEST = r'\b(?:labs?|panels?|observations?|blood work|chemistry)\b|'+LAB_RESULT_NAMES.pattern
 ATTRIBUTED_NOTE = re.compile(r'\baccording to\s+(?P<description>[^?.,;]*(?:,\s+\d{4})?[^?.,;]*?)\bnote\b',re.I)
 ENDOSCOPY = r'\b(?:endoscop(?:y|ies|ic)|colonoscop(?:y|ies)|egd|esophagogastroduodenoscop(?:y|ies)|sigmoidoscop(?:y|ies))\b'
@@ -57,6 +57,7 @@ def words(text):
     text=re.sub(r'\bcolonoscop(?:y|ies)\b','colonoscopy endoscopy',text,flags=re.I)
     text=re.sub(r'\bsigmoidoscop(?:y|ies)\b','sigmoidoscopy endoscopy',text,flags=re.I)
     text=re.sub(r'\bendoscop(?:ies|ic)\b','endoscopy',text,flags=re.I)
+    text=re.sub(r'\b(?:hemoglobin\s+a1c|hb\s*a1c)\b','a1c',text,flags=re.I)
     return ed.terms(text) - {'in','of','by','was','what','which','when','and','or','at','to','cite','record','note','patient',
                               'milligram','tablet','consultation','initial','both','original','show','same','would'}
 
@@ -285,18 +286,38 @@ def vaccine(visit,q,rows,day,years):
 
 
 def vitals(visit,q,rows):
-    for r in rows:
-        if r.stream!='vitals':
-            continue
+    measured=[r for r in rows if r.stream=='vitals' and r.body.get('source_vital_observations')]
+    expected=set(clock.zfill(5) for clock in ed.CLOCK.findall(q))
+    triage=bool(re.search(r'\b(?:triage|initial vitals|arrival vitals)\b',q))
+    if expected or triage:
+        timed=sorted((r for r in measured if r.event),key=lambda r:r.event)
+        clocks={r.event.strftime('%H:%M') for r in timed}
+        if triage and timed:
+            expected.add(timed[0].event.strftime('%H:%M'))
+        measured=[r for r in timed if r.event.strftime('%H:%M') in expected]
+        for missing in sorted(expected-clocks):
+            visit.unknown(f'No received vital signs match {missing} UTC in this encounter.')
+    for r in measured:
         observed=r.body.get('source_vital_observations') or {}
+        when=f' at {ed.clock(r.event)}' if r.event and (expected or len(measured)>1) else ''
         systolic,diastolic=([observed.get('blood_pressure_'+kind) or {} for kind in ('systolic','diastolic')])
         if 'blood pressure' in q and all(point.get('status') in ed.FINAL and point.get('value') is not None for point in (systolic,diastolic)):
-            visit.add(f"Blood pressure was {systolic['value']}/{diastolic['value']} {systolic['unit']}.",
+            visit.add(f"Blood pressure{when} was {systolic['value']}/{diastolic['value']} {systolic['unit']}.",
                 (r,systolic.get('field'),systolic['value'],systolic['id']),
                 (r,diastolic.get('field'),diastolic['value'],diastolic['id']))
         heart=observed.get('heart_rate',{})
         if re.search(r'\b(?:heart rate|pulse)\b',q) and heart.get('status') in ed.FINAL and heart.get('value') is not None:
-            visit.add(f"The pulse was {heart['value']} beats per minute.",(r,heart.get('field'),heart['value'],heart['id']))
+            visit.add(f"The pulse{when} was {heart['value']} beats per minute.",(r,heart.get('field'),heart['value'],heart['id']))
+        oxygen=observed.get('oxygen_saturation_percent',{})
+        if re.search(r'\b(?:oxygen saturation|spo2)\b',q) and oxygen.get('status') in ed.FINAL and oxygen.get('value') is not None:
+            visit.add(f"Oxygen saturation{when} was {oxygen['value']}%.",(r,oxygen.get('field'),oxygen['value'],oxygen['id']))
+        resp=observed.get('respiratory_rate',{})
+        if 'respiratory rate' in q and resp.get('status') in ed.FINAL and resp.get('value') is not None:
+            visit.add(f"Respiratory rate{when} was {resp['value']} breaths per minute.",(r,resp.get('field'),resp['value'],resp['id']))
+        temperature=observed.get('temperature_C',{})
+        if 'temperature' in q and temperature.get('status') in ed.FINAL and temperature.get('value') is not None:
+            visit.add(f"Temperature{when} was {temperature['value']} °C.",
+                      (r,temperature.get('field'),temperature['value'],temperature['id']))
 
 
 def measurement_terms(row):
@@ -379,19 +400,38 @@ def reports(visit,q,rows):
         selected.extend(span for span in note_sentences.split(text)
                         if re.search(r'\b\d+(?:\.\d+)?\s*(?:x\s*\d+(?:\.\d+)?\s*)?cm\b',span,re.I)
                         and set(words(q))&words(span))
+    if re.search(r'\b(?:ecg|ekg|qt(?:c)?|qrs|pr interval)\b',q,re.I):
+        ecg_features=(
+            (r'\b(?:heart rate|rate|pulse)\b',r'\b(?:sinus|rate)\b[^.!?]{0,45}\b\d+\s*(?:/min|bpm|per minute|beats/min)'),
+            (r'\bqt(?:c)?\b',r'\bqt(?:c)?\s*[:=]?\s*\d+\s*(?:ms|milliseconds?)\b'),
+            (r'\bqrs\b',r'\bqrs\s*[:=]?\s*\d+\s*(?:ms|milliseconds?)\b'),
+            (r'\bpr\b',r'\bpr\s*[:=]?\s*\d+\s*(?:ms|milliseconds?)\b'),
+        )
+        selected.extend(span for span in note_sentences.split(text) if any(
+            re.search(request,q,re.I) and re.search(evidence,span,re.I) for request,evidence in ecg_features))
     for span in [summary,*dict.fromkeys(span for span in selected if span not in summary)][:5]:
         visit.add(' '.join(span.split()),(chosen,'conclusion',span))
 
 
 def medication_orders(visit,q,rows):
     orders=[r for r in rows if r.stream=='medication_orders' and r.body.get('order_class')=='order']
-    chosen=[r for r in orders if words(re.split(r'\s+\d',r.heading,1)[0])<=words(q)]
+    requested=words(q)
+    chosen=[r for r in orders if words(re.split(r'\s+(?=(?:\d|u\s*[-‐‑]?\s*\d))',r.heading,1,flags=re.I)[0])<=requested]
+    if not chosen:
+        for order in orders:
+            # A known brand can resolve to ingredients. A therapeutic class such
+            # as insulin cannot substitute for a named ingredient such as glargine.
+            names=drug_classes.generic_name(order.heading)
+            if names and all(words(name)<=requested for name in names):
+                chosen.append(order)
     if not chosen and re.search(r'\b(?:switch|replac\w*|stopp\w*)\b',q):
         ceased=[r for r in orders if r.body.get('status') in ('stopped','cancelled') and r.body.get('directions_text')]
         pairs=[(end,new) for end in ceased for new in orders if new!=end and
                re.search(r'\b'+re.escape(re.split(r'\s+\d',new.heading,1)[0])+r'\b',end.body['directions_text'],re.I)]
         if len(pairs)==1:
             chosen=list(reversed(pairs[0]))
+    if not chosen:
+        visit.unknown('The received chart does not establish a prescription matching the requested medication for this visit.')
     for r in chosen:
         directions=r.body.get('directions_text')
         status=r.body.get('order_status')
@@ -405,17 +445,24 @@ def referrals(visit,q,rows):
         visit.add(f'{r.heading}. The referral order was recorded as {r.status}.',(r,'source_fhir_status',r.status))
 
 
+def exam_records(rows):
+    return [r for r in rows if r.stream=='labs' and r.status in ed.FINAL and isinstance(r.body.get('value'),str)
+            and re.search(r'\bexam(?:ination)?\b',r.heading,re.I)]
+
+
 def exam(visit,q,rows):
-    found=[r for r in rows if r.stream=='labs' and r.status in ed.FINAL and isinstance(r.body.get('value'),str)
-           and re.search(r'\bexam(?:ination)?\b',r.heading,re.I)]
-    chosen=ed.best(found,ed.terms(q))
+    chosen=ed.best(exam_records(rows),ed.terms(q))
     if chosen:
         content=chosen.body['value']
         visit.add(content,(chosen,'value',content))
 
 
+def signed_notes(rows):
+    return [r for r in rows if r.stream=='notes' and r.status in ('signed','amended','corrected','final')]
+
+
 def notes(visit,q,rows):
-    notes=[r for r in rows if r.stream=='notes' and r.status in ('signed','amended','corrected','final')]
+    notes=signed_notes(rows)
     r=ed.best(notes,ed.terms(q))
     if not r and len(notes)>1:
         # The same encounter may carry an addendum and an original note. Inspect the
@@ -433,11 +480,22 @@ def notes(visit,q,rows):
             visit.add(f'“{quote}”',(r,'text',quote))
 
 
+def encounter_with_evidence(encounters, rows, evidence_records):
+    """A same-day encounter may supply a requested source class through its explicit FHIR linkage."""
+    linked={r.body.get('encounter_id') for r in evidence_records(rows)}
+    supported=[r for r in encounters if r.body.get('encounter_id') in linked]
+    return supported[0] if len(supported)==1 else None
+
+
 def answer(question,patient=None,*,workspace_path=None):
     if NO_ROUTE.search(question) or not CLINICAL_READ.search(question) or store.foreign() or store.mapping():
         return None
     q=split_text(question).lower()
     attributed_note=ATTRIBUTED_NOTE.search(q)
+    cite=question[len(split_text(question)):].lower()
+    wants_note=bool(re.search(r'\bnotes?\b',cite) or attributed_note
+                    or re.search(r'\b(?:visit|clinic|signed|progress|specialty) note\b',q))
+    wants_measurement=bool(re.search(r'\bobservations?\b',cite))
     # Use the date of the requested note. The same question can ask what it says about an older test.
     date_scope=attributed_note['description'] if attributed_note else q
     days,years=bound_evidence.dates_in(date_scope)
@@ -452,9 +510,11 @@ def answer(question,patient=None,*,workspace_path=None):
     if category in ('orders','imaging') and re.search(r'\b(?:plan to check|reconcil\w*|strength confirmed)\b',q,re.I):
         category=None
     # A note about reviewing images is answered by that note, not by a later report.
-    if attributed_note:
+    if wants_note and not wants_measurement:
         category=None
-    lab_request=category is None and not attributed_note and re.search(LAB_REQUEST,q,re.I)
+    elif re.search(r'\b(?:ecg|ekg|echocardiogra\w*)\b',q,re.I) and re.search(r'\breport\b',q+' '+cite,re.I):
+        category='imaging'
+    lab_request=category is None and (not wants_note or wants_measurement) and re.search(LAB_REQUEST,q,re.I)
     try:
         with closing(store.connect(cohort=[patient] if patient else None)) as db:
             who=find_patient(db,q,patient)
@@ -481,11 +541,20 @@ def answer(question,patient=None,*,workspace_path=None):
         encounter=None
     else:
         eligible=[r for r in encounters if not day or r.day==day]
-        # A scheduled date plus the received encounter link is the authority. Do not
-        # use a note from a different visit to complete a requested assessment.
-        if len(eligible)!=1:
+        # Multiple visits can share a calendar date. Only a unique visit with the
+        # requested linked source type may disambiguate them.
+        encounter=eligible[0] if len(eligible)==1 else None
+        if not encounter and day and len(eligible)>1 and (category=='exam' or wants_note):
+            encounter=encounter_with_evidence(eligible,rows,exam_records if category=='exam' else signed_notes)
+            if not encounter:
+                same_day={'patient':who,'start':day,'end':day}
+                if ask_context.bind_execution_scope(OPERATION,**same_day):
+                    return None
+                visit=Visit(question,who,same_day)
+                visit.unknown('The chart has more than one visit on that date. Please specify the visit time or service for the requested note or exam.')
+                return visit.deliver(workspace_path)
+        if not encounter:
             return None
-        encounter=eligible[0]
         candidates=[r for r in rows if r.body.get('encounter_id')==encounter.body.get('encounter_id')]
     if not candidates:
         return None
@@ -501,7 +570,11 @@ def answer(question,patient=None,*,workspace_path=None):
         vaccine(visit,q,candidates,day,years)
     elif category in ('vitals','exam','imaging','referrals','orders'):
         {'vitals':vitals,'exam':exam,'imaging':reports,'referrals':referrals,'orders':medication_orders}[category](visit,q,candidates)
-    elif attributed_note or not labs(visit,q,candidates,day,check_requested_values=bool(lab_request and day)):
+    elif wants_note:
+        if wants_measurement:
+            labs(visit,q,candidates,day,check_requested_values=bool(lab_request and day))
+        notes(visit,q,candidates)
+    elif not labs(visit,q,candidates,day,check_requested_values=bool(lab_request and day)):
         notes(visit,q,candidates)
     if not visit.findings and not visit.unmet:
         return None
