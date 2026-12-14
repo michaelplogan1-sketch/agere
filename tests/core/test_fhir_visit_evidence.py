@@ -10,6 +10,30 @@ from clinical_core.agere.tiered import fhir_visit_evidence, store
 
 
 class FhirVisitEvidenceTests(unittest.TestCase):
+    def test_strength_suffix_does_not_replace_a_named_insulin_ingredient(self):
+        def order(identifier, product, directions):
+            return fhir_visit_evidence.ed.Record(identifier,'medication_orders','2038-05-03',{
+                'prescription_id':f'fhir:fhir:{identifier}', 'medication_name':product, 'order_class':'order',
+                'order_status':'active','directions_text':directions,
+            })
+        rows=[order('basal','Insulin glargine U-100 SoloStar pen','Inject 26 units at bedtime.'),
+              order('meal','Insulin lispro U-100 KwikPen','Inject at the start of meals.')]
+        visit=fhir_visit_evidence.Visit('What was the insulin glargine prescription?', 'fixture', {})
+        fhir_visit_evidence.medication_orders(visit,visit.question,rows)
+        self.assertEqual({item['source_id'] for item in visit.sources},{'MedicationRequest/basal'})
+        self.assertIn('26 units',visit.lines[0])
+
+    def test_explicit_clock_limits_vitals_to_the_requested_measurements(self):
+        def point(clock, ref, value):
+            observation={'id':f'Observation/{ref}','status':'final','field':'valueQuantity','value':value,'unit':'/min'}
+            return fhir_visit_evidence.ed.Record(ref,'vitals','2038-05-03',{
+                'event_time':f'2038-05-03T{clock}:00Z','source_vital_observations':{'heart_rate':observation},
+            })
+        visit=fhir_visit_evidence.Visit('What was the pulse at 16:18 in the ED?', 'fixture', {})
+        fhir_visit_evidence.vitals(visit,visit.question,[point('15:19','initial',88),point('16:18','recheck',74)])
+        self.assertEqual([item['source_id'] for item in visit.sources],['Observation/recheck'])
+        self.assertIn('16:18 UTC was 74',visit.lines[0])
+
     @patch.dict('os.environ', {'AGERE_TIERED_LOCAL': 'off', 'AGERE_MEDGEMMA_CLINICAL_READING': 'off'})
     def test_endoscopy_question_selects_original_plan_with_abbreviations(self):
         passage='EGD and colonoscopy, same session, in the hospital endoscopy unit.'
@@ -52,13 +76,15 @@ class FhirVisitEvidenceTests(unittest.TestCase):
         entries = [
             {'resourceType': 'Patient', 'id': 'visit-fixture', 'name': [{'text': 'Synthetic Specialty Patient'}],
              'active': True, 'birthDate': '1975-01-01'},
-            encounter('visit-current', day), encounter('visit-old', old_day),
+            encounter('visit-current', day), encounter('visit-unrelated', day), encounter('visit-old', old_day),
             signed_note('current-note', visit, day,
                         'Review\nThe April 2037 images showed left hip joint-space loss, matching the exam.'),
             signed_note('other-note', old, old_day, 'Review\nBoth hips had mild cartilage changes.'),
             lab('lab-platelets', '777-3', 'Platelets', 102, '10*3/uL', visit, day),
             lab('lab-inr', '6301-6', 'INR', 1.1, '', visit, day),
             lab('other-inr', '6301-6', 'INR', 1.9, '', old, old_day),
+            resource('Observation', 'hip-exam', status='final', encounter=visit, issued=f'{day}T16:00:00Z',
+                     code={'text':'Focused hip examination'},valueString='Pain with internal rotation.'),
             resource('DiagnosticReport', 'dated-ct', status='final', encounter=visit, issued=f'{day}T18:00:00Z',
                      code={'text': 'CT hip'}, conclusion='Left hip joint-space loss without acute fracture.'),
         ]
@@ -80,6 +106,8 @@ class FhirVisitEvidenceTests(unittest.TestCase):
                      ('Platelets measured 102', 'INR measured 1.1'), {'Observation/lab-platelets', 'Observation/lab-inr'}),
                     ('What did the May 3, 2038 hip CT report?',
                      ('without acute fracture',), {'DiagnosticReport/dated-ct'}),
+                    ('What did the focused hip exam say about internal rotation on May 3, 2038?',
+                     ('Pain with internal rotation',), {'Observation/hip-exam'}),
                 )
                 for question, expected, sources in cases:
                     with self.subTest(question=question):

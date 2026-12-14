@@ -6,7 +6,7 @@ import json
 import re
 import sqlite3
 
-from ..clinical import answer_release, ask_context, healthcare_learning, learning, patient_ids
+from ..clinical import answer_release, ask_context, drug_classes, healthcare_learning, learning, patient_ids
 from . import bound_evidence, note_sentences, original_chart_record, primary_findings, store
 
 OPERATION = 'native_fhir_ed_episode'
@@ -32,6 +32,8 @@ ADMISSION = (r'\b(?:admissions?|admitt\w*|admit|disposition|placement|discharged
 CONSULT = r'\b(?:consult\w*|specialist\w*|review|which.{0,16}surgical services)\b'
 PROCEDURE = r'\b(?:surgery itself|exploration|operation|procedures?)\b'
 MEDICATION = r'\b(?:medications?|doses?|administ\w*|given)\b'
+ANTIBIOTICS = r'\b(?:antibiotics?|antibacterials?)\b'
+VITAL_MEASUREMENT = r'\b(?:blood pressure|heart rate|pulse|respiratory rate|oxygen saturation|spo2|temperature)\b'
 ADMINISTRATION_STATUS = r'\b(?:infusion|running|in.progress|stopped|paused|completed)\b'
 LAB = (r'\b(?:labs?|tests?|urinalysis|nitrite|white (?:blood )?cells?|wbc|lactate|cultures?|crystals?|'
        r'(?:joint|synovial) fluid|potassium|troponin|(?:venous|arterial) (?:ph|pco2|blood gas)|carbon dioxide pressure)\b')
@@ -299,6 +301,10 @@ class Episode:
         route = administration_route(self.q)
         if by_name:
             return [r for r in by_name if administration_route(r.body.get('route') or '')==route] if route else by_name
+        if re.search(ANTIBIOTICS,self.q):
+            return [r for r in administrations if r.status=='completed'
+                    and drug_classes.group_member(r.heading,'antibiotic')==1
+                    and (not route or administration_route(r.body.get('route') or '')==route)]
         if route and re.search(r'\b(?:what|which) (?:medication|medicine|drug)\b',self.q):
             return [r for r in administrations if r.status=='completed' and administration_route(r.body.get('route') or '')==route]
         return []
@@ -505,6 +511,48 @@ class Episode:
                  +(f' “{excerpt}”' if excerpt else ''),(n,'signed_time',n.body.get('signed_time')),(n,'text',excerpt),
                  unresolved=not excerpt,event=n.event)
 
+    def signed_plan(self, kind):
+        """Use the requested note role and its dated section before broader chart summarization."""
+        sections = {
+            'handoff': (r'(?:Receiving team and next actions|Plan and next steps)',r'ED.to.admitting physician handoff'),
+            'reassessment': (r'(?:ED course and reassessment|Clinical course and reassessment|Reassessment)',),
+            'discharge': (r'(?:ED plan|Disposition and handoff|Discharge plan)',),
+        }
+        anchor_clock = CLOCK.search(self.q)
+        eligible = [n for n in self.notes if not anchor_clock or n.event.strftime('%H:%M')==anchor_clock[0].zfill(5)]
+        if kind=='handoff':
+            eligible = [n for n in eligible if re.search(r'\bhandoff\b',n.heading,re.I)]
+        gathered = [(n,[text for pattern in sections[kind] if (text:=section(n,pattern))]) for n in eligible]
+        gathered = [(n,excerpts) for n,excerpts in gathered if excerpts]
+        if not gathered:
+            self.unavailable(kind,'The requested signed ED note section could not be established within this encounter.')
+            return
+        note,excerpts = gathered[-1]
+        if kind=='discharge':
+            disposition=self.anchor.body.get('source_fhir_disposition_text')
+            statement=f'The ED encounter is {self.anchor.status}.'
+            if disposition:
+                statement+=f' The recorded disposition is {disposition.rstrip(".")}.'
+            elif self.anchor.status in ACTIVE|{'in-progress','triaged','arrived'}:
+                statement+=' A completed discharge is not documented in this encounter.'
+            self.add('ed_discharge_status',statement,(self.anchor,'source_fhir_status',self.anchor.status),
+                     (self.anchor,'source_fhir_disposition_text',disposition))
+        for index,excerpt in enumerate(excerpts,1):
+            self.add(f'{kind}_{index}',f'“{excerpt}”',(note,'text',excerpt),
+                     (note,'signed_time',note.body.get('signed_time')),event=note.event)
+
+    def note_intent(self):
+        evidence=self.question.lower()
+        if (re.search(r'\bhandoff\b',self.q) and re.search(r'\b(?:planned|chart\w*|still|given|received|start\w*)\b',self.q)
+                and not re.search(r'\b(?:dose|route)\b',self.q)):
+            return 'handoff'
+        if re.search(r'\b(?:ed )?reassessment\s+note\b',evidence) and re.search(r'\b(?:after|change\w*|improv\w*)\b',self.q):
+            return 'reassessment'
+        if (re.search(r'\b(?:reassess\w*|decid\w*|had to happen|conditional)\b',self.q)
+                and re.search(r'\b(?:discharg\w*|go(?:ing)? home)\b',self.q)):
+            return 'discharge'
+        return None
+
     def triage(self):
         for note in self.notes:
             excerpt = section(note,r'(?:Initial MDM(?: and orders planned)?|Medical decision.making)')
@@ -522,6 +570,10 @@ class Episode:
 
     def compose(self):
         q = self.q
+        note_intent = self.note_intent()
+        if note_intent and not self.is_timeline() and not self.explicit:
+            self.signed_plan(note_intent)
+            return self.result()
         needs = []
         if self.is_timeline():
             needs.append(self.initial)
@@ -535,7 +587,7 @@ class Episode:
             needs.append(self.initial)
         elif re.search(IMAGING,q) or self.named('DiagnosticReport'):
             needs.append(self.imaging)
-        medication = re.search(MEDICATION,q) or self.named('MedicationAdministration')
+        medication = re.search(MEDICATION+'|'+ANTIBIOTICS,q) or self.named('MedicationAdministration')
         medication = medication or re.search(ADMINISTRATION_STATUS,q) and self.medication_records()
         if not self.is_timeline() and medication and not re.search(r'\b(?:culture|urinalysis)\b',q):
             needs.append(self.medication)
@@ -550,7 +602,7 @@ class Episode:
             needs.append(self.admission)
         if re.search(PROCEDURE,q) and (self.is_timeline() or not re.search(r'\b(?:first|initial)\b.{0,36}\b(?:assessment|exam)\b',q)):
             needs.append(self.procedure)
-        if re.search(r'\b(?:triage|triaged)\b',q) and not needs:
+        if re.search(r'\b(?:triage|triaged)\b',q) and not needs and not re.search(VITAL_MEASUREMENT,q):
             needs.append(self.triage)
         for read in needs:
             read()
