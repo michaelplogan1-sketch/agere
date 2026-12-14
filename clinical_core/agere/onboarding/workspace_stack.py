@@ -474,9 +474,9 @@ def envelope(result, *, answer_type=None):
     coverage = result.get('evidence_contract') or {}
     source_findings = coverage.get('source_findings') or {}
     bound_findings = any(item.get('required') for item in source_findings.values())
-    local_readers = [{'component':step['component'],'operation':step.get('operation'),
+    local_readers = result.get('local_evidence_readers') or ([{'component':step['component'],'operation':step.get('operation'),
                       'accepted':step.get('accepted') is True,'paid_calls':0}
-                     for step in receipt.get('steps',[]) if step.get('component') in ('qwen','medgemma2')]                     if 'native_post_discharge_evidence' in source_findings else []
+                     for step in receipt.get('steps',[]) if step.get('component') in ('qwen','medgemma2')]                     if 'native_post_discharge_evidence' in source_findings else [])
     interpretation = f"full pipeline ({receipt.get('route') or result.get('route')}; {', '.join(ops) or 'no operation'}"
     interpretation += f"; {together.get('decision')})" if together.get('decision') else ')'
     if status not in ('answered', 'partial'):
