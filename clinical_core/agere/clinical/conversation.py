@@ -1157,11 +1157,16 @@ def _handle_compose(stack, body, hosted_factory=None):
                                    'reason': ('Looked up the requested topic in the local Agere research archive.'
                                               if archive else 'Matched the question to its versioned public sources.')} if conv else None)
                     return _finish_compose(stack, body, question, conv, resolution, result, probe, t0)
-            from ..tiered import claim_receipts, routine_counts, structured_source
+            from ..tiered import claim_receipts, routine_counts, structured_source, monthly_activity
             native = (claim_receipts.named_header(question) or claim_receipts.answer(question) or structured_source.named_attribution(question)
                       or structured_source.native_attribution_count(question)
                       or structured_source.native_claim_remittance(question) or structured_source.native_roster_egfr_count(question)
                       or structured_source.named_inpatient_return(question) or structured_source.named_heart_failure_diagnosis(question))
+            if (native is None and body.get('scope','warehouse') == 'warehouse'
+                    and monthly_activity.candidate(question)
+                    and (not conv or prior_context(stack.path,conv) is None)
+                    and (not requires_saved_cohort(question) or monthly_activity.local_antecedent(question))):
+                native = monthly_activity.answer(question)
             if (native is None and body.get('scope','warehouse') == 'warehouse'
                     and not requires_saved_cohort(question)):
                 native = (routine_counts.answer(question) or claim_receipts.source_limit(question)
