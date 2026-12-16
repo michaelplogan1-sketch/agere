@@ -22,7 +22,7 @@ QUOTATION = re.compile(r'\b(?:quote|verbatim|exact wording)\b', re.I)
 OTHER_POPULATION = re.compile(
     r'\b(?:peers|other patients|all patients|rest of|entire (?:cohort|warehouse)|'
     r'overall (?:rate|population)|cohort average|population average)\b', re.I)
-RECORD_ID = re.compile(r'(?:AGR|WHN|WHL|WHX|SRC|REC)-[A-Za-z0-9_-]+',re.I)
+RECORD_ID = re.compile(r'(?:AGR|WH[CLMNRX]|SRC|REC)-[A-Za-z0-9_-]+',re.I)
 EXACT_RECORD_REQUEST = re.compile(
     r'\bcite\s+(?:(?:the|each|both|all)\s+)?(?:(?:exact|original|source|received)\s+)*'
     r'(?P<kind>observations?|(?:claim\s+)?headers?|(?:original\s+)?notes?|(?:FHIR\s+)?resources?)\b',re.I)
