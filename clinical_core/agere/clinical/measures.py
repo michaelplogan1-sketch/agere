@@ -613,6 +613,29 @@ def _enrolled(info, start, end, allowed_gap_months):
 
 
 # ---- evaluation ------------------------------------------------------------------------
+def membership_check(observations, groups):
+    """Reconstruct each group's numerator and denominator from its member keys."""
+    audited=defaultdict(lambda: [set(),set(),set()])
+    seen=set()
+    for group,unit,excluded,met in observations:
+        if unit in seen:
+            raise ValueError('An eligible unit was counted twice')
+        seen.add(unit)
+        all_units,removed,positive=audited[group]
+        all_units.add(unit)
+        if excluded:
+            removed.add(unit)
+        elif met:
+            positive.add(unit)
+    for group in set(groups)|set(audited):
+        all_units,removed,positive=audited[group]
+        retained=all_units-removed
+        verified=dict(eligible=len(all_units),excluded=len(removed),
+                      denominator=len(retained),numerator=len(positive))
+        if verified!=groups.get(group) or not positive<=retained:
+            raise ValueError('Measure totals disagree with the eligible and excluded members')
+
+
 def evaluate_db(db, m, start, end, as_of, group_by='none', keep=None, people=None, attr=None, output='rates', top=500, ctx=None):
     ctx=ctx or Context(db);ctx.uncertain=[]
     report=_evaluate_db(db,m,start,end,as_of,group_by,keep,people,attr,output,top,ctx)
@@ -663,6 +686,7 @@ def _evaluate_db(db, m, start, end, as_of, group_by='none', keep=None, people=No
     groups = defaultdict(lambda: {'eligible': 0, 'excluded': 0, 'denominator': 0, 'numerator': 0})
     gaps = []
     patient_rows = []
+    observations = []
 
     def demographic(pid, info, day):
         if sex and (info.get('sex') or '')[:1].upper() != sex[:1].upper(): return False
@@ -685,6 +709,8 @@ def _evaluate_db(db, m, start, end, as_of, group_by='none', keep=None, people=No
             excl = next((t for ok,t in exclusions if ok), None)
             combine = any if m['numerator'].get('combine', 'all') == 'any' else all
             met = combine(ok for ok, _ in num_results)
+            observations.append((_group(group_by,pid,people,attr),pid,
+                                 any(bool(ok) for ok,_ in exclusions),bool(met)))
             if output == 'patients':
                 pdcs = [pdc_detail(_rows(ctx, c)[0].get(pid, []), c, anchors0)[2] for c in m['numerator']['criteria'] if c['type'] == 'pdc']
                 patient_rows.append({'patient_id': pid, 'measure': m['id'], 'excluded': bool(excl), 'exclusion': excl, 'met': bool(met) and not excl,
@@ -705,7 +731,7 @@ def _evaluate_db(db, m, start, end, as_of, group_by='none', keep=None, people=No
             info = people.get(pid)
             if info is None or not info.get('months'): continue
             last_counted = None
-            for e in events:
+            for event_no,e in enumerate(events):
                 admit, dis = e[0], (e[1] if idx['type'] == 'stay' else None)
                 if idx['type'] == 'stay' and use_end and not dis: continue  # discharge unknown: cannot place the window
                 day = dis if use_end else admit
@@ -724,6 +750,9 @@ def _evaluate_db(db, m, start, end, as_of, group_by='none', keep=None, people=No
                 g = groups[_group(group_by, pid, people, attr)]
                 g['eligible'] += 1
                 excl = next((t for ok,t in exclusions if ok), None)
+                observations.append((_group(group_by,pid,people,attr),(pid,event_no),
+                    any(bool(ok) for ok,_ in exclusions),
+                    (any if m['numerator'].get('combine','all')=='any' else all)(ok for ok,_ in num_results)))
                 if excl: g['excluded'] += 1; continue
                 g['denominator'] += 1
                 combine = any if m['numerator'].get('combine', 'all') == 'any' else all
@@ -772,6 +801,7 @@ def _evaluate_db(db, m, start, end, as_of, group_by='none', keep=None, people=No
         total_my, total_n = sum(exposure.values()), sum(c['admissions'] for c in counts.values())
         overall = {'member_years': round(total_my, 2), 'admissions': total_n, f'rate_per_{per}': round(per * total_n / total_my, 1) if total_my else None}
         return _finish(base, m, rows, overall, gaps, output, top, start, end)
+    membership_check(observations,groups)
     rows = []
     if output == 'patients':
         totals={k:sum(v[k] for v in groups.values()) for k in ('eligible','excluded','denominator','numerator')}

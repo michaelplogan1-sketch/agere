@@ -13,7 +13,7 @@ SQL = """SELECT record_id,stream,event_date,payload FROM record
 WHERE patient_id=:patient AND json_extract(payload,'$.source_table')=stream
   AND json_extract(payload,'$.source_system') LIKE 'fhir:%'
   AND stream IN ('encounters','notes','labs','diagnostic_test_reports','service_requests',
-                  'medication_orders','medication_lists','vitals','immunizations')"""
+                  'medication_orders','medication_lists','vitals','immunizations','medication_administrations')"""
 ROLES = {
     'vaccines':r'\b(?:vaccine\w*|vaccinati\w*|immuni[sz]\w*|tdap|hpv|influenza shot)\b',
     'orders':r'\b(?:prescri\w*|alpha blocker)\b',
@@ -158,6 +158,10 @@ def extract_note(question,note,steps,*,kind=None):
     if findings:
         proposals=[span for span,rid,_ in findings if rid==note.id and span in text]
     if proposals:
+        from . import fhir_note_support
+        proposals,alignment=fhir_note_support.rank(question,proposals,note.day)
+        steps.append(alignment)
+    if proposals and (not alignment.get('decided_by') or kind):
         verification=system_one.decide(
             f'Question: {question}\nSelected original passages: '+ '\n'.join(proposals) +
             '\nDo these passages establish all parts with the correct event status?',
@@ -173,6 +177,8 @@ def extract_note(question,note,steps,*,kind=None):
         usage['accepted']=accepted
         if accepted:
             return proposals
+    if usage:
+        usage.setdefault('accepted',False)
     # Use quote selection only: no paraphrase, diagnosis, or inferred performance can be emitted
     # when the independently evaluated local reader abstains. Keep explicit temporal and negative context.
     picked=sorted(set(_note_contract(question,spans,kind)))
@@ -285,7 +291,7 @@ def vaccine(visit,q,rows,day,years):
                   (r,'source_fhir_status',r.status),(r,'source_fhir_event_time',when))
 
 
-def vitals(visit,q,rows):
+def vitals(visit,q,rows,*,corroborate=False):
     measured=[r for r in rows if r.stream=='vitals' and r.body.get('source_vital_observations')]
     expected=set(clock.zfill(5) for clock in ed.CLOCK.findall(q))
     triage=bool(re.search(r'\b(?:triage|initial vitals|arrival vitals)\b',q))
@@ -294,6 +300,12 @@ def vitals(visit,q,rows):
         clocks={r.event.strftime('%H:%M') for r in timed}
         if triage and timed:
             expected.add(timed[0].event.strftime('%H:%M'))
+            if len(expected)==1 and re.search(r'\b(?:recheck|reassessment|repeat)\b',q):
+                later=[r for r in timed if r.event>timed[0].event]
+                if len(later)==1:
+                    expected.add(later[0].event.strftime('%H:%M'))
+                elif len(later)>1:
+                    visit.unknown('More than one recheck matched. Please specify the reassessment time.')
         measured=[r for r in timed if r.event.strftime('%H:%M') in expected]
         for missing in sorted(expected-clocks):
             visit.unknown(f'No received vital signs match {missing} UTC in this encounter.')
@@ -310,7 +322,20 @@ def vitals(visit,q,rows):
             visit.add(f"The pulse{when} was {heart['value']} beats per minute.",(r,heart.get('field'),heart['value'],heart['id']))
         oxygen=observed.get('oxygen_saturation_percent',{})
         if re.search(r'\b(?:oxygen saturation|spo2)\b',q) and oxygen.get('status') in ed.FINAL and oxygen.get('value') is not None:
-            visit.add(f"Oxygen saturation{when} was {oxygen['value']}%.",(r,oxygen.get('field'),oxygen['value'],oxygen['id']))
+            evidence=[(r,oxygen.get('field'),oxygen['value'],oxygen['id'])]
+            setting=''
+            if corroborate and r.event:
+                # The numeric observation alone does not specify oxygen support.
+                clock=re.escape(ed.clock(r.event))
+                value=re.escape(str(oxygen['value']))
+                matches=[(note,line) for note in signed_notes(rows) if note.day==r.day
+                         for line in (note.body.get('text') or '').splitlines()
+                         if re.search(r'^'+clock+r'.*?\bSpO[2₂]\s*'+value+r'\s*%\s+on room air\b',line,re.I)]
+                if len(matches)==1:
+                    note,line=matches[0]
+                    setting=' on room air'
+                    evidence.append((note,'text',line))
+            visit.add(f"Oxygen saturation{when} was {oxygen['value']}%{setting}.",*evidence)
         resp=observed.get('respiratory_rate',{})
         if 'respiratory rate' in q and resp.get('status') in ed.FINAL and resp.get('value') is not None:
             visit.add(f"Respiratory rate{when} was {resp['value']} breaths per minute.",(r,resp.get('field'),resp['value'],resp['id']))
@@ -424,6 +449,22 @@ def medication_orders(visit,q,rows):
             names=drug_classes.generic_name(order.heading)
             if names and all(words(name)<=requested for name in names):
                 chosen.append(order)
+    if not chosen:
+        # Allow an insulin analogue's ingredient alone, never just "insulin".
+        # Preserve ambiguity across strengths, products and stopped orders.
+        aliases=[]
+        for order in orders:
+            ingredient=re.match(r'^insulin\s+([a-z]+)\b',order.heading,re.I)
+            if (ingredient and ingredient[1].casefold() in requested
+                    and ingredient[1].casefold() not in ('regular','human','pen','pump','syringe','isophane')):
+                aliases.append(order)
+        strength=re.search(r'\bu[-\s]?(\d{2,3})\b',q,re.I)
+        if strength:
+            aliases=[r for r in aliases if re.search(r'\bu[-\s]?'+strength[1]+r'\b',r.heading,re.I)]
+        if len(aliases)>1:
+            visit.unknown('More than one prescription matches the requested ingredient. Please specify the product or strength.')
+            return
+        chosen=aliases
     if not chosen and re.search(r'\b(?:switch|replac\w*|stopp\w*)\b',q):
         ceased=[r for r in orders if r.body.get('status') in ('stopped','cancelled') and r.body.get('directions_text')]
         pairs=[(end,new) for end in ceased for new in orders if new!=end and
@@ -461,7 +502,26 @@ def signed_notes(rows):
     return [r for r in rows if r.stream=='notes' and r.status in ('signed','amended','corrected','final')]
 
 
-def notes(visit,q,rows):
+def scoped_sentences(text,question):
+    """For a post-intervention question, do not mix in history from before the event."""
+    spans=note_sections(text)
+    anchor=re.search(r'\b(?:after|following)\s+(?:the |a )?([a-z]{4,})\b',question,re.I)
+    if not anchor:
+        return [span for _,span in spans if len(span)<=640]
+    trigger=re.compile(r'\b(?:after|following|post)[-\s]+(?:\w+\s+){0,3}'+re.escape(anchor[1])+r'\b',re.I)
+    active=None
+    selected=[]
+    for section,span in spans:
+        if section!=active or re.search(r'\b(?:prior to|before|at baseline|previously)\b',span,re.I):
+            active=None
+        if trigger.search(span):
+            active=section
+        if active is not None and len(span)<=640:
+            selected.append(span)
+    return selected
+
+
+def notes(visit,q,rows,*,facets=()):
     notes=signed_notes(rows)
     r=ed.best(notes,ed.terms(q))
     if not r and len(notes)>1:
@@ -476,7 +536,19 @@ def notes(visit,q,rows):
         else:
             visit.unknown('More than one signed note may match this visit. Please specify the note or author.')
     if r:
-        for quote in extract_note(visit.question,r,visit.steps):
+        quotes=extract_note(visit.question,r,visit.steps)
+        if facets:
+            # Rank only complete, literal sentences. A matching phrase in a
+            # heading or an unrelated paragraph cannot discharge an obligation.
+            sentences=scoped_sentences(r.body.get('text') or '',q)
+            pool=list(dict.fromkeys([s for s in quotes if s in sentences]+sentences))
+            selected=[]
+            for pattern in facets:
+                matches=[s for s in pool if re.search(pattern,s,re.I)]
+                if matches:
+                    selected.append(max(matches,key=lambda s:len(words(q)&words(s))))
+            quotes=list(dict.fromkeys(selected))
+        for quote in quotes:
             visit.add(f'“{quote}”',(r,'text',quote))
 
 

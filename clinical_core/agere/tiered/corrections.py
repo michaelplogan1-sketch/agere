@@ -95,12 +95,16 @@ def resolve(report_id, resolution, reviewer, note='', bottles=None, org=None):
     if row[0] != 'open': raise ValueError(f'report {report_id} is already resolved')
     db.execute('UPDATE report SET status = ?, resolution = ?, reviewer = ?, resolved_at = ?, resolution_note = ? WHERE id = ?',
                ('resolved', resolution, str(reviewer), _now(), ' '.join(str(note).split())[:2000], report_id))
+    other=db.execute("SELECT 1 FROM report WHERE org IS NULL AND bottle_id=? AND status='open' LIMIT 1",
+                     (row[1],)).fetchone()
     db.commit(); db.close()
     if row[1] is not None and org is None:
         from . import bottles as bottle_store
         b = bottles or bottle_store.Bottles()
         # a saved recipe found right answers again; one that was wrong stays out of service (a corrected one is saved anew)
-        b.set_status(row[1], 'promoted' if resolution == 'not_wrong' else 'retired', f'report {report_id} resolved: {resolution}')
+        if resolution!='not_wrong' or not other:
+            b.set_status(row[1], 'restore_after_review' if resolution=='not_wrong' else 'retired',
+                         f'report {report_id} resolved: {resolution}',expected_status='reported')
 
 
 def reports(status=None, limit=100, org=None):

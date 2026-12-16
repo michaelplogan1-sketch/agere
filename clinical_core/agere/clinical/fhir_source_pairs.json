@@ -1,0 +1,39 @@
+{
+  "version": "fhir-source-pairs/1",
+  "qualification": {
+    "folds": 5,
+    "subjects": 75,
+    "requests": 150,
+    "rows": 3206,
+    "positives": 167,
+    "top_record": 128,
+    "lexical": 66
+  },
+  "intercept": -5.9608506,
+  "weights": {
+    "lab": -0.35037656,
+    "exam": -0.63416076,
+    "report": -0.69482555,
+    "service": -0.47171826,
+    "vital": 0.01448326,
+    "prescription": -0.3805211,
+    "administration": 2.07390249,
+    "immunization": 0.26800144,
+    "note": -0.2005432,
+    "encounter": -0.37358605,
+    "requested_type": 1.57239442,
+    "hint_type": 1.92920833,
+    "one_of_type": 0.19519013,
+    "name_overlap": 0.49295409,
+    "full_match": 0.53498717,
+    "name_ratio": 3.07652121,
+    "unambiguous_type": 2.20953216,
+    "role_requested": 2.60871969,
+    "role_hint": 1.32313734,
+    "hint_only": 1.9848461,
+    "recorded_action": 0.51239318,
+    "written_plan": -1.22912518,
+    "procedure_role": 0.02252216,
+    "narrative": 1.17640198
+  }
+}

@@ -213,6 +213,11 @@ class BudgetLedger:
                 imports=self.db.execute('SELECT COALESCE(SUM(reserved),0) FROM imports').fetchone()[0]
                 current=self.db.execute('SELECT COALESCE(SUM(reserved),0) FROM calls').fetchone()[0]
                 if self.cap-imports-current<reservation:raise ValueError('Shared authorization exhausted')
+            from .clinical import request_guard, cost_telemetry
+            owner=getattr(self.path,'owner',None) or cost_telemetry.OWNER.get()
+            guard=getattr(owner,'ask_guard',None) or request_guard.current()
+            if guard:
+                guard.admit(key,provider,model,reservation)
             self.db.execute('INSERT INTO calls VALUES (?,?,?,?,?,?,?,?)',(key,provider,model,reservation,'pending',None,None,0))
             tag(self,key,commit=False)
             self.db.commit()
@@ -367,7 +372,12 @@ class PersistentGateway:
         if provider=='jev' and len(encoded)>32*1024*1024:
             raise ValueError('TypeSafe request exceeds its 32 MiB transport limit; partition the evidence explicitly')
         probe=_throughput_admit(credential,provider,body['model'],key)
-        try:cached=self.ledger.reserve(key,provider,body['model'])
+        from .clinical import request_guard
+        try:
+            if request_guard.current():
+                cached=self.ledger.reserve(key,provider,body['model'],request_guard.bounded_reservation(body['model'],body))
+            else:
+                cached=self.ledger.reserve(key,provider,body['model'])
         except Exception:
             _throughput_release(credential,probe,False)
             raise

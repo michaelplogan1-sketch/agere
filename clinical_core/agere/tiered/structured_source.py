@@ -150,8 +150,16 @@ def native_roster_egfr_count(question):
             AND m.available_date<=:cutoff AND EXISTS (SELECT 1 FROM enrollment_span e
                 WHERE e.patient_id=m.patient_id AND substr(e.coverage_start,1,7)=:month AND e.available_date<=:cutoff)
             ORDER BY m.patient_id,m.record_id''',bindings)
+        from . import reconciliation
+        proof=reconciliation.corrected_roster(db,bindings,float(threshold),spans,values)
+    if not proof:
+        return primary_findings.deliver(question,None,'scoped_structured_sql',{},None,
+            'The roster and corrected results did not reconcile.',[],'Rechecked patient and result membership.',
+            unmet=['Unique enrollment records, numeric corrected observations and valid dates are required.'])
     denominator=len({row[0] for row in spans})
     below=len({patient for patient,value,*_ in values if value<float(threshold)})
+    if (denominator,below)!=(proof['denominator'],proof['below']):
+        raise ValueError('Patient-level roster or corrected-result count disagrees with source records')
     text=(f'{denominator} distinct patients have received enrollment spans starting in {month}. '
           f'{below} of them have a usable corrected eGFR below {threshold} mL/min/1.73m2 as of {cutoff}.')
     result=primary_findings.deliver(question,None,'scoped_structured_sql',{},None,text,[
@@ -159,10 +167,18 @@ def native_roster_egfr_count(question):
         primary_findings.table('Corrected observations',('Patient','eGFR','Unit','Available date','Observation record'),values)],
         'Counted unique eligible patients and their scoped received corrected observations.')
     result['answer']['sources']=list(dict.fromkeys(row[-1] for row in (*spans,*values)))
+    reconciliation.bind(result,'corrected_result_membership',proof)
     return result
 
 
 def native_attribution_count(question):
+    from . import bottles, ledger, reconciliation, reviewed_transfer
+    from ..clinical import evaluation
+    original=question
+    question=reviewed_transfer.normalize('attribution',question)
+    if (len(re.findall(r'\b\d{4}-\d{2}\b',question))!=1 or
+            re.search(r'\b(?:before|after|prior|last|never|first|except|only|instead|or|between|until)\b',question,re.I)):
+        return None
     match = re.search(r'\bcoverage (?:starting|start(?:ing)? dates?) in ((?:19|20)\d{2}-(?:0[1-9]|1[012]))\b',question,re.I)
     if not (match and re.search(r'\bdenominator\b',question,re.I)
             and re.search(r'\bby (?:attribution )?practice\b',question,re.I)
@@ -180,17 +196,55 @@ def native_attribution_count(question):
         sql='''SELECT patient_id,attribution_practice_id,coverage_start,available_date,record_id
             FROM enrollment_span WHERE substr(coverage_start,1,7)=:month AND available_date<=:cutoff
             AND nullif(trim(attribution_practice_id),'') IS NOT NULL ORDER BY attribution_practice_id,patient_id,record_id'''
-        rows=primary_findings.read(db,sql,{'month':month,'cutoff':cutoff})
+        params={'month':month,'cutoff':cutoff}
+        plan=structured_workflows.Workflow('received_attributed_members/1',sql,params,('record_id',))
+        enabled=os.environ.get('AGERE_BOTTLED','on')=='on'
+        canonical=f'attributed denominator coverage {month} snapshot {cutoff}'
+        hit=None
+        if enabled:
+            book=bottles.Bottles()
+            with closing(book.db):
+                hit=book.match(canonical,statuses=('validated_native',),native_workflow=plan)
+        recipe,bound=hit if hit else ({'sql':sql},params)
+        rows=primary_findings.read(db,recipe['sql'],bound)
+        proof=reconciliation.attribution(db,month,cutoff,rows)
     practices = {}
     for patient, practice, *_ in rows:
         practices.setdefault(practice,set()).add(patient)
     everyone=set().union(*practices.values())
     detail=', '.join(f'{name}: {len(members)}' for name,members in practices.items())
     text=f'{month}: {len(everyone)} distinct attributed patients.' + (f' By practice, {detail}.' if detail else '')
-    result=primary_findings.deliver(question,None,'scoped_structured_sql',{},None,text,
+    ok=bool(proof and len(everyone)==proof['distinct'] and
+            {k:len(v) for k,v in practices.items()}==proof['by_practice'])
+    if ok and proof['overlap']:
+        text+=' Patients attributed to more than one practice count once overall.'
+    tier='bottles' if hit else 'scoped_structured_sql'
+    result=primary_findings.deliver(original,None,tier,{},None,
+        text if ok else 'The attributed membership could not be reconciled.',
         [primary_findings.table('Eligible received enrollment spans',('Patient','Attribution practice','Coverage start',
-            'Available date','Enrollment span'),rows)],'Distinct patients in received spans starting in the requested month.')
-    result['answer']['sources']=list(dict.fromkeys(row[-1] for row in rows))
+            'Available date','Enrollment span'),rows)] if ok else [],
+        'Distinct patients in received spans starting in the requested month.',
+        unmet=[] if ok else ['Unique source records and valid coverage dates are required.'])
+    if ok:
+        result['answer']['sources']=[row[-1] for row in rows]
+        reconciliation.bind(result,'attributed_members',proof)
+        receipt=result['planner_receipt']
+        receipt['recipe']={'sql':recipe['sql'],'params':bound}
+        receipt['steps']=[dict(tier=tier,component='native_sql',outcome='validated',usd=0.0)]
+        if hit:
+            receipt['recipe']['bottle_id']=recipe['id']
+        if enabled and not ledger.hosted() and not evaluation.active():
+            book=bottles.Bottles()
+            with closing(book.db):
+                if hit:
+                    book.used(recipe['id'],original,bound)
+                elif rows:
+                    specs={key:{'type':'text','value':value} for key,value in params.items()}
+                    book.add(canonical,{'sql':sql,'params':specs,'rebind':tuple(params),'grain':list(plan.grain),
+                                        'question_template':'attributed denominator coverage {month} snapshot {cutoff}'},
+                        {'ok':True,'checks':[{'name':'unique_members_and_records','ok':True}]},
+                        {'question':canonical,'model':'native_sql','native_workflow':plan.name,
+                         'native_workflow_source':str(store.path().resolve())},status='validated_native')
     return result
 
 
@@ -199,6 +253,11 @@ def native_claim_remittance(question):
     from ..clinical import evaluation, patient_ids
     from . import bottles, ledger
 
+    from . import reconciliation, reviewed_transfer
+    original=question
+    question=reviewed_transfer.normalize('remittance',question)
+    if re.search(r'\b(?:prior|last|never|first|only|instead|or|between|until|after|before)\b',question,re.I):
+        return None
     if not re.search(r'\bsigned\b.*\b(?:payer-paid|remittance)\b',question,re.I|re.S):
         return None
     claim=unique(r'\b(?:medical|payer) claim\s+([\w-]+)\b',question)
@@ -242,24 +301,27 @@ def native_claim_remittance(question):
                 hit=book.match(canonical,statuses=('validated_native',),native_workflow=plan)
         recipe,bound=hit if hit else ({'sql':sql},params)
         rows=primary_findings.read(db,recipe['sql'],bound,[patient])
+        proof=reconciliation.payments(db,params,rows)
     if not rows:
         return None
-    unknown=any(row[-1] is None for row in rows)
-    accounted=[(rid,status,available,cents/100 if cents is not None else None) for rid,status,available,cents in rows]
+    unknown=not proof
+    accounted=[(rid,status,available,cents/100 if type(cents) is int else None) for rid,status,available,cents in rows]
     net='Net payer-paid dollars cannot be established from these records.' if unknown else f'Net payer-paid dollars: ${sum(row[-1] for row in rows)/100:,.2f}.'
     tier='bottles' if hit else 'scoped_structured_sql'
-    result=primary_findings.deliver(question,[patient],tier,{},None,
+    result=primary_findings.deliver(original,[patient],tier,{},None,
         f'{len(rows)} received adjudication entries for claim {claim}, service date {service}, available by {cutoff}. {net}',
         [primary_findings.table('Received signed financial events',('Remittance record','Claim status','Available date',
              'Signed payer-paid dollars'),accounted)],'Summed received signed financial events for the named patient and claim.',
-        unmet=['At least one adjudication has no signed payer-paid amount.'] if unknown else [])
+        unmet=['At least one adjudication has no signed payer-paid amount.' if any(r[-1] is None for r in rows) else 'A unique signed payment history could not be reconciled.'] if unknown else [])
     result['answer']['sources']=list(dict.fromkeys(row[0] for row in rows))
+    if proof:
+        reconciliation.bind(result,'signed_remittance',proof)
     receipt=result['planner_receipt']
     receipt['steps']=[{'tier':tier,'component':'native_sql','outcome':'validated' if not unknown else 'partial','usd':0.0}]
     receipt['recipe']={'sql':recipe['sql'],'params':bound}
     if hit:
         receipt['recipe']['bottle_id']=recipe['id']
-    if enabled and not evaluation.active() and not ledger.hosted():
+    if proof and enabled and not evaluation.active() and not ledger.hosted():
         book=bottles.Bottles()
         with closing(book.db):
             if hit:

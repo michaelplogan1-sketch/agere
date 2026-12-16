@@ -225,9 +225,10 @@ class PilotExhibit:
                     if not result:
                         from .tiered import chart_citations, latest_observations, original_chart_record, primary_findings, patient_parts, patient_events
                         if self.registered:
-                            from .tiered import chart_task_evidence, fhir_ed_episode, fhir_visit_evidence
+                            from .tiered import chart_task_evidence, fhir_ed_episode, fhir_request, fhir_visit_evidence
                             choice = chart_task_evidence.ChartSourceChoice(question,self.patient)
-                            result = (fhir_ed_episode.answer(query,self.patient)
+                            result = (fhir_request.answer(query,self.patient)
+                                      or fhir_ed_episode.answer(query,self.patient)
                                       or original_chart_record.answer(query,self.patient,shared_trace)
                                       or chart_task_evidence.lab(query,self.patient,self.patient_name,choice)
                                       or original_chart_record.inpatient_sepsis(query,self.patient,shared_trace)

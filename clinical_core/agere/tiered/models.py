@@ -97,13 +97,22 @@ def _claude(model, system, user, timeout=180, *, account_attempt=False, effort=N
     from .. import phi_route
     from ..clinical import cost_telemetry
     route = phi_route.check(phi_route.route_for(os.environ.get('AGERE_CLAUDE_TRANSPORT', '')))   # candidate guard, off by default
-    with cost_telemetry.direct_attempt(model) as details:
+    from ..clinical import request_guard
+    from .. import subscription_transport
+    guard=request_guard.current() or getattr(cost_telemetry.OWNER.get(),'ask_guard',None)
+    options_cap=None
+    if (guard and subscription_transport.enabled() and not patient_records_session and not investigation_session
+            and len((str(system)+str(user)).encode())<=15000 and 'haiku' in model):
+        options_cap=min(.005,guard.cap)
+    with cost_telemetry.direct_attempt(model,reservation=options_cap if options_cap else .5) as details:
         try:
             if os.environ.get('AGERE_CLAUDE_TRANSPORT', '').strip().lower() == 'api':
                 text, usage = _api(model, system, user)
             else:
                 from .. import subscription_transport as transport
                 options = {'effort':effort} if effort is not None else {}
+                if options_cap:
+                    options['ask_limit']=options_cap
                 if patient_records_session is not None:
                     options['patient_records_session'] = patient_records_session
                 if investigation_session is not None:

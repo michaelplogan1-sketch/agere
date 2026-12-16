@@ -207,7 +207,7 @@ def _tool_call(text, tools):
     return None
 
 
-def run_cli(model, system, user, timeout=None, *, max_tokens=None, effort=None, json_schema=None, user_blocks=None, patient_records_session=None, investigation_session=None):
+def run_cli(model, system, user, timeout=None, *, max_tokens=None, effort=None, json_schema=None, user_blocks=None, patient_records_session=None, investigation_session=None, ask_limit=None):
     """-> the CLI's JSON result (dict). Raises RuntimeError on a CLI or authentication failure.
 
     user_blocks (text blocks equal to `user` when concatenated) are sent as one stream-json user message, so a block's
@@ -237,6 +237,12 @@ def run_cli(model, system, user, timeout=None, *, max_tokens=None, effort=None, 
         f.write(system); path = f.name
     cmd = [cli_path(), '-p', '--model', model, '--system-prompt-file', path, '--output-format', 'json', '--tools', '',
            '--strict-mcp-config', '--no-session-persistence']
+    if ask_limit is not None:
+        # Only the single-turn evidence selector. No external tools or retries.
+        if not 0 < ask_limit <= .005 or patient_records_session or investigation_session or user_blocks or json_schema:
+            raise ValueError('Invalid bounded evidence request')
+        env['CLAUDE_CODE_MAX_OUTPUT_TOKENS']='768'
+        cmd.extend(['--max-budget-usd',str(ask_limit),'--max-turns','1','--mcp-config','{"mcpServers":{}}'])
     cwd = None
     if investigation_session is not None:
         from .tiered.investigation_tools import TOOLS

@@ -497,6 +497,7 @@ def envelope(result, *, answer_type=None):
             **({'record_citations': result['record_citations']} if result.get('record_citations') else {}),
             **({'evidence_contract': coverage} if bound_findings else {}),
             **({'local_evidence_readers':local_readers} if local_readers else {}),
+            **({'escalation_budget':result['escalation_budget']} if result.get('escalation_budget') else {}),
             **({'final_tier': receipt['final_tier']} if receipt.get('final_tier') else {}),
             'workspace_decline': {k: v for k, v in (decline or {}).items() if k != 'declined_graph'} or None,
             'decline': ({'kind': status, 'readings': a.get('readings') or [], 'missing': missing}

@@ -140,6 +140,9 @@ class Bottles:
 
     def add(self, question, recipe, validation, provenance, *, status='provisional'):
         """Store a validated Tier 4 recipe as a bottle. -> (id, None) or (None, reason it was not bottled)."""
+        from ..clinical import request_guard
+        if request_guard.defer(self.path,(question,recipe,validation,provenance),status):
+            return None, 'pending complete Ask evidence'
         template, params = recipe.get('question_template'), recipe.get('params') or {}
         if not question or not question.strip(): return None, 'empty question'
         if any(not isinstance(spec, dict) or spec.get('type') not in SLOT or spec.get('value') is None for spec in params.values()):
@@ -320,9 +323,30 @@ class Bottles:
 
     EVENTS = ('use', 'near_use', 'check_agree', 'check_differ', 'misapplied')
 
-    def used(self, bottle_id, question=None, params=None, via='exact'):
-        self.db.execute('UPDATE bottle SET uses = uses + 1 WHERE id=?', (bottle_id,)); self.db.commit()
-        self.event(bottle_id, 'use' if via == 'exact' else 'near_use', question, params)
+    def used(self, bottle_id, question=None, params=None, via='exact', *, expected_key=None):
+        """Credit the revision used, once per request, only after successful release."""
+        from copy import deepcopy
+        from ..clinical import request_guard
+        guard=request_guard.current()
+        if guard and expected_key is None:
+            if guard.released is False:
+                return False
+            if guard.released is None:
+                row=self.details(bottle_id)
+                if row:
+                    guard.pending_uses[(self.path,bottle_id)]=(row['review_key'],(question,deepcopy(params),via))
+                return False
+        with self.db:
+            # Take the write lock before checking the revision. A replacement
+            # must never inherit credit from a request already in flight.
+            cur=self.db.execute('UPDATE bottle SET uses = uses + 1 WHERE id=?', (bottle_id,))
+            if not cur.rowcount:
+                return False
+            if expected_key and self.details(bottle_id)['review_key']!=expected_key:
+                self.db.rollback()
+                return False
+            self.event(bottle_id, 'use' if via == 'exact' else 'near_use', question, params)
+        return True
 
     def event(self, bottle_id, kind, question=None, params=None, detail=None, at=None):
         """One line of a recipe's track record. kind: use, near_use, check_agree, check_differ, misapplied."""
@@ -394,6 +418,13 @@ class Bottles:
                     or (expected_status is not None and row['status'] != expected_status)):
                 return row['status']
             prov = row['provenance']
+            if status=='reported' and row['status']!='reported':
+                prov['suspended_revision']={'status':row['status'],'key':row['review_key']}
+            if status=='restore_after_review':
+                prior=prov.pop('suspended_revision',{})
+                status=prior.get('status') if prior.get('key')==row['review_key'] else 'provisional'
+                if status not in ('promoted','validated_native','rejected','retired','confirmed'):
+                    status='provisional'
             if status in ('promoted', 'confirmed') and not confirmed(row['review_key'], prov):
                 status, reason = 'provisional', 'Independent confirmation is required for this recipe revision.'
             prov.setdefault('status_history', []).append({'status': status, 'reason': reason,

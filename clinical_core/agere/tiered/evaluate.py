@@ -89,11 +89,13 @@ def run(stage, tiers, *, bottle_new=False, bottles_path=None, only=None, s1_ledg
             ok = (outcome['status'] in accepted and list(outcome.get('columns') or []) == q['reference_columns']
                   and sorted(map(tuple, outcome.get('rows') or []), key=repr)
                   == sorted(map(tuple, q['reference_rows']), key=repr))
-        if promote_by_eval and isinstance(outcome.get('bottled'), int):
-            # Deterministic validation cannot tell a plausible wrong recipe from a right one, so a new bottle
-            # is promoted only when its answer matched the eval reference; otherwise it is rejected with the reason.
-            bottles.set_status(outcome['bottled'], 'promoted' if ok else 'rejected',
-                               'answer matched the eval reference' if ok else 'answer did not match the eval reference for ' + q['id'])
+        # A failure can reject a newly written recipe. Its own example is
+        # never independent evidence for promoting it. Only learn._promote
+        # compares confirmed revisions on held-out bindings.
+        if promote_by_eval and not ok and type(outcome.get('bottled')) is int:
+            bottles.set_status(outcome['bottled'],'rejected',
+                               'answer did not match the eval reference for '+q['id'],
+                               expected_status='provisional')
         led.write(run_id, q['question'], outcome, eval_id=q['id'], correct=ok, config={'stage': stage, 'tiers': list(tiers), 'bottle_new': bottle_new})
         results.append({'id': q['id'], 'shape': q['shape'], 'status': outcome['status'], 'final_tier': outcome['final_tier'], 'correct': ok,
                         'usd': sum(s.get('usd', 0.0) for s in outcome['steps']), 'tokens': sum(s.get('tokens', 0) for s in outcome['steps']),

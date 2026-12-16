@@ -1167,10 +1167,11 @@ def _handle_compose(stack, body, hosted_factory=None):
                 native = (routine_counts.answer(question) or claim_receipts.source_limit(question)
                           or claim_receipts.missing_scope(stack,question))
             if native is None and getattr(stack, 'synthetic_native_workspace', False):
-                from ..tiered import clinical_note_evidence, fhir_ed_episode, fhir_visit_evidence, hospitalization_lifecycle, medication_follow_up, post_discharge_evidence, referral_follow_up, source_composition, warehouse_gpt
+                from ..tiered import clinical_note_evidence, fhir_ed_episode, fhir_request, fhir_visit_evidence, hospitalization_lifecycle, medication_follow_up, post_discharge_evidence, referral_follow_up, source_composition, warehouse_gpt
 
                 if not warehouse_gpt.registered_scope(None):
                     native = (post_discharge_evidence.answer(question)
+                              or fhir_request.answer(question, workspace_path=stack.path)
                               or fhir_ed_episode.answer(question, workspace_path=stack.path)
                               or clinical_note_evidence.answer(question)
                               or hospitalization_lifecycle.answer(question)
@@ -1423,6 +1424,15 @@ def _handle_compose(stack, body, hosted_factory=None):
     except Exception as exc:
         from . import query_checkpoints
         query_checkpoints.verify_sources()
+        from . import request_guard
+        guard=request_guard.current()
+        if isinstance(exc,request_guard.LimitReached) or (guard and guard.denied and isinstance(exc,(RuntimeError,ValueError))):
+            text='The available evidence did not resolve this request within the escalation budget.'
+            result={'answer':{'headline':text,'status':'partial','missing':[text],'answer_type':'unsupported',
+                              'sources':[],'table':[],'evidence_tables':[]},
+                    'planner_receipt':{'route':'escalation_limit','final_tier':'escalation_limit'},
+                    'program_results':[],'workflow':[],'clinical_execution_authorized':False}
+            return _finish_compose(stack,body,question,conv,resolution,result,probe,t0,hosted_calls,hosted_usd)
         absent = _stated_absence(stack, resolution['standalone'] if resolution else question, exc)
         if absent is not None:  # every layer declined and the received catalog shows the named data never arrived: the decline states the absence
             result = absent
@@ -1508,6 +1518,9 @@ def _finish_compose(stack,body,question,conv,resolution,result,probe,t0,hosted_c
         result.setdefault('planner_receipt', {})['ask_context'] = context
     from . import answer_release
     result = answer_release.finalize(question, result, context, record_database=Path(stack.path)/'semantic.sqlite3')
+    if getattr(stack,'synthetic_native_workspace',False) and (result.get('planner_receipt') or {}).get('fhir_retrieval'):
+        from ..tiered import fhir_workflow
+        fhir_workflow.after_release(result,stack.path)
     awaiting=clarification.pending(result)
     if awaiting:
         if conv is False:conv=check_id(None)
@@ -1572,7 +1585,9 @@ def _finish_compose(stack,body,question,conv,resolution,result,probe,t0,hosted_c
                             (result.get('answer') or {}).get('status') or 'answered',
                             local.get('reason') if isinstance(local, dict) else None,
                             result.get('new_paid_api_calls') or 0, outcome_cost)
-    if os.environ.get('AGERE_COMPONENT_LEARNING','off')!='on' and pr.get('route') == 'hosted_verified_sql':
+    from . import request_guard
+    allow_learning=not request_guard.current() or request_guard.current().released is True
+    if allow_learning and os.environ.get('AGERE_COMPONENT_LEARNING','off')!='on' and pr.get('route') == 'hosted_verified_sql':
         # FM-23: the verified pair is captured only now, after the answer was built and its checks ran; quarantine stays as a
         # backstop for pairs captured earlier (or by older code) that a later check flags.
         try:
@@ -1585,7 +1600,8 @@ def _finish_compose(stack,body,question,conv,resolution,result,probe,t0,hosted_c
     from .learning_hooks import after_answer  # every answer feeds learning: saved pairs, question learning, training corpus
     from .harness_improvement import finish as finish_harness
     result = {**result, 'learning': ({'status':'not_captured','reason':'This answer depends on explicit user intent. Reuse needs qualified intent parameters; it must not become a default label for the ambiguous original question.'}
-        if result.get('clarification_history')else after_answer(stack, logged, result, body=body))}
+        if result.get('clarification_history') else {'status':'not_captured','reason':'Incomplete or unverified response.'}
+        if not allow_learning else after_answer(stack, logged, result, body=body))}
     probe.mark('learning')
     telemetry = probe.finish(result)
     cost_telemetry.record(stack.path, telemetry)
