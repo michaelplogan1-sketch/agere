@@ -100,7 +100,11 @@ def send(body,provider,ledger,out,*,parse,allow_failed_response_revalidation=Fal
     with tempfile.TemporaryFile(dir=out) as probe:
         probe.write(b'agere receipt storage preflight');probe.flush()
     # This is an accounting reservation, not a request or output ceiling.
-    ledger.reserve(key,provider,ledger_model)
+    from . import request_guard
+    if request_guard.current():
+        ledger.reserve(key,provider,ledger_model,request_guard.bounded_reservation(ledger_model,body))
+    else:
+        ledger.reserve(key,provider,ledger_model)
     headers={'Content-Type':'application/json'}
     if provider=='claude':headers.update({'x-api-key':os.environ[var],'anthropic-version':'2023-06-01'})
     else:headers['Authorization']='Bearer '+os.environ[var]

@@ -73,7 +73,8 @@ def build(question, source):
     clauses = re.split(r'(?<=[.!?])\s+|\s*;\s*', question)
     outputs = [{'text':span, 'exact_citation':bool(CITATION.search(span)), 'exact_quote':bool(QUOTATION.search(span))}
                for span in clauses if span.strip()]
-    spec = {'version': VERSION, 'question_digest': digest(question),
+    from .request_guard import parts
+    spec = {'parts':parts(question),'version': VERSION, 'question_digest': digest(question),
             'source_binding':digest(source) if source is not None else None,
             'named_patients':people, 'availability_cutoffs':cutoff, 'windows':windows,
             'measure_years':sorted(set(EDITION.findall(question))),
@@ -254,6 +255,10 @@ def assess(context, result, *, database=None):
                     else 'needs_review' if exact_requested else 'unassessed')
     request={key:contract[key] for key in
              ('named_patients','availability_cutoffs','windows','measure_years','requested_outputs')}
+    plans=[row['evidence'] for row in obs if row.get('kind')=='source_requirements']
+    request['parts']=contract.get('parts',[])
+    if plans:
+        request['source_requirements']=plans
     if required_checklists and not request['availability_cutoffs'] and cutoff:
         request['availability_cutoffs']=[cutoff]
     return {'version':VERSION, 'id':contract['id'], 'source_binding':contract['source_binding'],
@@ -264,12 +269,55 @@ def assess(context, result, *, database=None):
             'citation_status':'needs_review' if conflicts else citation_state,'conflicts':conflicts}
 
 
+def _unmet_source_requirements(receipt, result, database):
+    """Compare the pre-read plan with the actual answer, even if a reader dropped its checklist."""
+    plans=receipt['request'].get('source_requirements',[])
+    if not plans:
+        return []
+    packet=result.get('record_citations') or {}
+    cited={s['number']:s for s in packet.get('sources',[]) if isinstance(s,dict) and s.get('number')}
+    used={n for finding in packet.get('findings',[]) for n in finding.get('citations',[])}
+    verified={row[0] for row in _records(database,_record_ids(result,[]))}
+    missing=[]
+    for plan in plans:
+        check=receipt['source_findings'].get(plan['operation'],{})
+        actual={i['id']:i for i in check.get('items',[])}
+        for need in plan['items']:
+            got=actual.get(need['id'],{})
+            numbers=got.get('citation_numbers',[])
+            sources=[cited[n] for n in numbers if n in cited and n in used]
+            ids={s.get('record_id') for s in sources}
+            refs={s.get('source_id') for s in sources}
+            if plan['operation']=='fhir_request_plan':
+                # Validate the actual rendered findings as well as their source
+                # IDs. A surviving citation table cannot cover dropped prose.
+                findings=[f for f in packet.get('findings',[]) if set(f.get('citations',[])) & set(numbers)]
+                headline=(result.get('answer') or {}).get('headline','')
+                if (not findings or got.get('finding_digest')!=digest(findings)
+                        or any(f.get('finding','')+''.join(f' [{n}]' for n in f['citations'])
+                               not in headline for f in findings)):
+                    missing.append(f"Missing rendered evidence for {need['concept'] or need['id']}.")
+            if (plan['scope']!=check.get('scope') or any(got.get(k)!=v for k,v in need.items())
+                    or got.get('status')!='resolved' or got.get('missing')
+                    or len(sources)!=len(numbers) or len(refs)<need['minimum_sources']
+                    or ids!=set(got.get('evidence_ids',[])) or not ids<=verified
+                    or refs!=set(got.get('source_ids',[]))
+                    or any(not (ref or '').startswith(need['resource_type']+'/') for ref in refs)
+                    or any(not s.get('field') or not s.get('excerpt') for s in sources)
+                    or got.get('citation_digest')!=digest(sources)):
+                missing.append(f"Unverified {need['resource_type']} evidence for {need['concept'] or need['id']}.")
+    return missing
+
+
 def protect(result, context, *, database=None):
     receipt=assess(context,result,database=database)
     if receipt is None:
         return result
     result={**result,'evidence_contract':receipt}
     answer=result.get('answer')
+    from ..tiered import reconciliation
+    if not reconciliation.verify(context or {},result):
+        receipt={**receipt,'conflicts':[*receipt['conflicts'],'The reconciled records or source totals changed before release.']}
     if receipt['conflicts'] and isinstance(answer,dict) and answer.get('status') in ('answered','partial'):
         # A receipt or work artifact could expose the same out-of-scope rows as
         # the answer. Preserve only accounting and the withheld decision.
@@ -288,7 +336,7 @@ def protect(result, context, *, database=None):
         return result
     question=(context or {}).get('original_question') or ''
     minimum=citation_count(question)
-    open_items=[]
+    open_items=_unmet_source_requirements(receipt,result,database)
     if minimum:
         cited=_record_ids(result,[])
         known=_records(database,cited)
@@ -310,7 +358,29 @@ def protect(result, context, *, database=None):
                 item=items.get(key)
                 if item and set(item.get('evidence_ids') or [])-verified:
                     open_items.append(f'The exact records supporting {key} are unresolved.')
-    if minimum or checklists:
+    from .request_guard import missing_parts
+    gaps=missing_parts(receipt,result)
+    expected=[o['evidence'] for o in (context or {}).get('observations',[]) if o.get('kind')=='requested_parts']
+    fhir_plan=receipt['source_findings'].get('fhir_request_plan',{})
+    if (any('part' in item for item in fhir_plan.get('items',[]))
+            or any(p.get('operation')=='fhir_request_plan' and any('part' in i for i in p['items'])
+                   for p in receipt['request'].get('source_requirements',[]))):
+        original=[e for e in expected if e.get('operation')=='fhir_request_plan']
+        if len(original)!=1:gaps.append('Missing or ambiguous pre-selection evidence requirements.')
+    for expectation in expected:
+        declared=receipt['request'].get('source_requirements',[])
+        if expectation['operation']=='fhir_request_plan':
+            from ..tiered import note_proof
+            issues=note_proof.release(question,expectation,receipt,result,database)
+            gaps.extend(issues)
+            receipt['note_evidence_review']={'passed':not issues,'issues':issues}
+        bound={item.get('part'):item.get('request') for p in declared
+               if p.get('operation')==expectation['operation'] and p.get('scope')==expectation['scope']
+               for item in p['items']}
+        gaps.extend('Missing original request: '+part for idx,part in enumerate(expectation['parts'])
+                    if bound.get(idx)!=part)
+    open_items.extend(gaps)
+    if gaps or minimum or checklists or receipt['request'].get('source_requirements'):
         receipt['completion_status']='partial' if open_items or answer['status']=='partial' else 'verified'
         receipt['open_requirements']=open_items
         if not open_items and answer['status']=='answered':

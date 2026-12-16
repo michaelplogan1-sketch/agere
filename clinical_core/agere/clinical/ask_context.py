@@ -29,7 +29,9 @@ def request(stack, question, saved=None, *, source=None):
         state['evidence_contract'] = evidence_contract.build(state['original_question'], state['source'])
     token = _ACTIVE.set(state)
     try:
-        yield state
+        from . import request_guard
+        with request_guard.request(state["original_question"]):
+            yield state
     finally:
         _ACTIVE.reset(token)
 

@@ -47,6 +47,8 @@ class _Owner:
         self.question_id = question_id
         self.ledger_path = ledger_path
         self.lock = threading.Lock()
+        from . import request_guard
+        self.ask_guard = request_guard.current()
         self.issues = []
 
     def issue(self, key, reason):
@@ -193,7 +195,7 @@ def attempt_of(key, provider, model, status, response, error, seconds, *, reused
 
 
 @contextmanager
-def direct_attempt(model):
+def direct_attempt(model, *, reservation=.5):
     """Track one direct model call in the active question's provider ledger."""
     from ..gateway import BudgetLedger
     owner = OWNER.get()
@@ -205,8 +207,13 @@ def direct_attempt(model):
     ledger = None
     try:
         ledger = BudgetLedger(QuestionLedgerPath(owner.ledger_path, owner.question_id, owner))
-        ledger.reserve(key, 'claude', model)
+        ledger.reserve(key, 'claude', model, reservation=reservation)
     except (OSError, sqlite3.Error, ValueError) as exc:
+        from .request_guard import LimitReached
+        if isinstance(exc,LimitReached) or owner.ask_guard:
+            if ledger is not None:
+                ledger.close()
+            raise
         owner.issue(key, f'direct reservation failed: {type(exc).__name__}')
         if ledger is not None:
             denied = isinstance(exc, ValueError) and ledger.cap is not None

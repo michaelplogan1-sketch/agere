@@ -3,7 +3,7 @@
 Every answered question is already a ledger row (question, tier, recipe, result, pass/fail): that is the training
 log. A recipe the frontier model wrote for a live question becomes a *provisional* bottle and answers nothing.
 promote() compares matched eligible transfer cases with and without confirmed candidates and only promotes them when
-matched performance is no worse on accuracy and no worse on frontier use. Otherwise they are rejected and the reason is recorded.
+every assigned binding is complete and correct with no increase in calls or cost. Otherwise they are rejected and the reason is recorded.
 Frontier use is measured in frontier calls, because the dollar cost of an identical call varies with prompt caching.
 
     python -m clinical_core.agere.tiered.learn ask "<question>"      # answer a live question; bottle a frontier recipe as provisional
@@ -11,6 +11,7 @@ Frontier use is measured in frontier calls, because the dollar cost of an identi
     python -m clinical_core.agere.tiered.learn training              # write the training log as JSON lines
 """
 import json
+import math
 import fcntl
 import os
 import sys
@@ -124,6 +125,43 @@ def promote():
         return _promote(bottles)
 
 
+def paired_cases(cases, *arms):
+    """Missing, duplicated, non-finite or unpriced observations cannot prove transfer."""
+    ids={case['id'] for case in cases}
+    if not ids or len(ids)!=len(cases):
+        return False
+    for rows in arms:
+        if len(rows)!=len(ids) or {r.get('id') for r in rows}!=ids:
+            return False
+        for row in rows:
+            if (type(row.get('correct')) is not bool or type(row.get('frontier_calls')) is not int
+                    or row['frontier_calls']<0 or type(row.get('usd')) not in (float,int)
+                    or not math.isfinite(row['usd']) or row['usd']<0 or row.get('total_cost_known') is False):
+                return False
+    return True
+
+
+def transfer_review(key, ids, baseline, candidate):
+    """A win on a cheap binding cannot pay for losing a protected binding."""
+    failures=[]
+    gains=[]
+    unexercised=[]
+    for i in ids:
+        before,after=baseline[i],candidate[i]
+        if after.get('bottle_id')!=key:
+            unexercised.append(i)
+            continue
+        if (not after['correct'] or after.get('status','answered')!='answered'
+                or after.get('validation_failed') or after.get('exact_citations',True) is not True
+                or ('exact_citations' in before and 'exact_citations' not in after)
+                or after['frontier_calls']>before['frontier_calls'] or after['usd']>before['usd']):
+            failures.append(i)
+        elif (not before['correct'] or before.get('exact_citations') is False
+              or after['frontier_calls']<before['frontier_calls'] or after['usd']<before['usd']):
+            gains.append(i)
+    return dict(failures=failures,improved=gains,unexercised=unexercised)
+
+
 def _promote(bottles):
     candidates,source,bindings,gap = _gate_inputs(bottles)
     if not candidates:
@@ -147,6 +185,9 @@ def _promote(bottles):
     cand_id, cand = evaluate.run('gate-with-candidates',TIERS,s1_ledger=s1,
         bottle_statuses=('promoted','provisional'),promote_by_eval=False,questions=relevant,
         candidate_review_keys={bid:candidates[bid]['review_key'] for bid in supported},full_answer_required=True)
+    if not paired_cases(relevant,base,cand) or store.data_version()!=source:
+        return {'decision':'held','reason':'Incomplete paired evidence or changed source snapshot.',
+                'source_version':source,'candidates':decisions}
     score = lambda rows: {'correct': sum(r['correct'] for r in rows), 'frontier_calls': sum(r['frontier_calls'] for r in rows),
                           'usd': round(sum(r['usd'] for r in rows), 8)}
     b, c = score(base), score(cand)
@@ -162,16 +203,14 @@ def _promote(bottles):
         transfer_ids = [case['id'] for case in bindings[bottle['id']]]
         prior = score([base_by_case[key] for key in transfer_ids])
         observed = score([candidate_by_case[key] for key in transfer_ids])
-        passes_transfer = (observed['correct'] >= prior['correct']
-                           and observed['frontier_calls'] <= prior['frontier_calls']
-                           and observed['usd'] <= prior['usd'])
+        review=transfer_review(bottle['id'],transfer_ids,base_by_case,candidate_by_case)
         if bottle['id'] in used_wrong:
             status, reason = 'rejected', 'gave a wrong answer to an eval question'
         elif not bottle_store.confirmed(bottle['review_key'], bottle['provenance']):
             status, reason = 'provisional', 'Independent confirmation is required for this recipe revision.'
-        elif bottle['id'] not in used_right:
-            status, reason = 'provisional', 'The candidate did not answer an independently scored transfer question.'
-        elif not passes_transfer:
+        elif bottle['id'] not in used_right or review['unexercised']:
+            status, reason = 'provisional', 'The candidate did not exercise every assigned transfer binding.'
+        elif review['failures']:
             status, reason = 'provisional', (
                 f"the recipe's protected cases regressed: correct {prior['correct']}->{observed['correct']}, "
                 f"frontier calls {prior['frontier_calls']}->{observed['frontier_calls']}, USD {prior['usd']}->{observed['usd']}")
@@ -185,7 +224,7 @@ def _promote(bottles):
         if status != 'provisional':
             status = bottles.set_status(bottle['id'], status, reason, expected_key=bottle['review_key'], expected_status='provisional')
         decisions.append({'bottle':bottle['id'],'template':bottle['template'],'status':status,'reason':reason,
-                          'transfer_cases':transfer_ids,'current':prior,'with_candidate':observed})
+                          'transfer_cases':transfer_ids,'paired_review':review,'current':prior,'with_candidate':observed})
     out = {'decision': 'promoted' if any(c['status']=='promoted' for c in decisions) else 'held' if passed else 'rejected', 'at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), 'current': {'run': base_id, **b},
            'with_candidates': {'run': cand_id, **c}, 'source_version':source,
            'transfer_cases':[case['id'] for case in relevant],'candidates': decisions}

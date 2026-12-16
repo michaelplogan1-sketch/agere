@@ -73,6 +73,10 @@ def load(contract_id):
             raise ValueError('Invalid contract term: ' + field)
     if data['benchmark_pmpm_cents'] == 0:
         raise ValueError('The contract benchmark must be positive')
+    if 'downside_rate_bps' in data or 'loss_cap_cents' in data:
+        rate,cap=data.get('downside_rate_bps'),data.get('loss_cap_cents')
+        if type(rate) is not int or not 0<=rate<=10000 or type(cap) is not int or cap<0:
+            raise ValueError('Two-sided scenarios require an explicit downside rate and loss cap')
     q = data['quality']
     if type(q.get('target_bps')) is not int or not 0 <= q['target_bps'] <= 10000:
         raise ValueError('Quality target must be integer basis points')
@@ -241,9 +245,77 @@ def _cents(value):
     return int(Decimal(value).quantize(Decimal('1'), rounding=ROUND_HALF_UP))
 
 
+def _reconcile(db,contract,as_of,keep,members,claims,summary):
+    """Second implementation. Match at payer, service month, patient and practice grain."""
+    args=(contract['payer_id'],contract['period']['start'],contract['period']['end'])
+    expected={}
+    for pid,month,practice in db.execute("""
+        SELECT DISTINCT patient_id,substr(month,1,7),attribution_practice_id FROM member_month
+        WHERE payer_id=? AND substr(month,1,7)||'-01' BETWEEN substr(?,1,7)||'-01' AND ?
+        AND nullif(trim(attribution_practice_id),'') IS NOT NULL""",args):
+        if keep is not None and pid not in keep:
+            continue
+        if not pid or (pid,month) in expected:
+            raise ValueError('Ambiguous contract membership')
+        expected[pid,month]=practice
+    if expected!=members or len(expected)!=summary['recorded_member_months']:
+        raise ValueError('Contract attribution did not reconcile')
+    joined={}
+    keys=set()
+    for rid,cid,pid,day,practice,cents in db.execute("""
+        WITH roster AS (
+            SELECT DISTINCT patient_id,substr(month,1,7) AS m,attribution_practice_id,payer_id
+            FROM member_month WHERE payer_id=? AND nullif(trim(attribution_practice_id),'') IS NOT NULL
+        )
+        SELECT c.record_id,c.payer_claim_id,c.patient_id,c.service_from,r.attribution_practice_id,c.allowed_cents
+        FROM payer_claim c JOIN roster r ON r.patient_id=c.patient_id AND r.payer_id=c.payer_id
+          AND r.m=substr(c.service_from,1,7)
+        WHERE c.service_from BETWEEN ? AND ? AND c.counts_in_metrics=1
+          AND date(substr(c.last_available_date,1,10))<=?""",(*args,as_of)):
+        if keep is not None and pid not in keep:
+            continue
+        if not rid or not cid or rid in joined or (pid,cid) in keys:
+            raise ValueError('More than one current row or missing identity for a metric claim')
+        keys.add((pid,cid))
+        joined[rid]=(pid,cid,day[:7],practice,cents)
+    counted={r['record_id']:(r['patient_id'],r['claim_id'],r['member_month'],r['practice_id'],r['allowed_cents']) for r in claims}
+    known=[v[-1] for v in joined.values() if type(v[-1]) is int]
+    if (counted!=joined or len(claims)!=len(joined) or summary['included_claims']!=len(joined)
+            or summary['missing_amount_claims']!=len(joined)-len(known)
+            or summary['known_allowed_subtotal_cents']!=sum(known)):
+        raise ValueError('Allowed claims did not reconcile with payer and month')
+    return digest(sorted(joined.items()))
+
+
+def _quality_gate(quality,members,contract,definition):
+    if (quality.get('declined') or quality.get('partial') or quality.get('unresolved_evidence')
+            or definition['unit']!='patient'):
+        return None
+    overall=quality.get('overall') or {}
+    den,num=overall.get('denominator'),overall.get('numerator')
+    if type(den) is not int or den<=0 or type(num) is not int:
+        return None
+    rows=quality.get('patient_rows') or []
+    ids={r['patient_id'] for r in rows}
+    eligible={r['patient_id'] for r in rows if r.get('excluded') is False}
+    positives={r['patient_id'] for r in rows if r.get('met') is True}
+    if (len(ids)!=len(rows) or not ids<=set(members) or not positives<=eligible
+            or (den,num)!=(len(eligible),len(positives))
+            or any(type(r.get('excluded')) is not bool or type(r.get('met')) is not bool for r in rows)
+            or overall.get('excluded',len(ids-eligible))!=len(ids-eligible)
+            or overall.get('eligible',len(ids))!=len(ids)):
+        raise ValueError('Quality denominator, exclusions or attributed members do not reconcile')
+    target=den*contract['quality']['target_bps']
+    if definition['direction']=='lower_is_better':
+        return num*10000<=target
+    return num*10000>=target
+
+
 def run(db, patient_ids, parameters, as_of):
     p = validate(parameters)
     contract, definition, binding = load(p['contract_id'])
+    if p['contract_digest']!=binding:
+        raise ValueError('Contract changed before execution')
     start, end = contract['period']['start'], contract['period']['end']
     if end > as_of:
         raise ValueError('The contract period extends beyond the received snapshot; choose a complete observed period')
@@ -257,6 +329,10 @@ def run(db, patient_ids, parameters, as_of):
             (contract['payer_id'], start[:7], end[:7])):
         if keep is not None and pid not in keep:
             continue
+        if not str(practice).strip():
+            continue
+        if not rid:
+            raise ValueError('Missing attribution source record')
         key = (pid, month)
         if key in members and members[key] != practice:
             raise ValueError('Conflicting practice attribution for a member-month; resolve source before calculation')
@@ -321,6 +397,14 @@ def run(db, patient_ids, parameters, as_of):
               for pid, months in people_months.items() if pid in people}
     quality = measures.evaluate_db(db, definition, start, end, as_of, keep=set(rows), people=people,
                                    output='patients', top=0)
+    try:
+        target_met=_quality_gate(quality,rows,contract,definition)
+    except ValueError:
+        # Keep independently reconciled cost facts but publish neither a foreign
+        # patient's assessment nor a payout derived from inconsistent membership.
+        quality={'declined':True,'partial':True,'overall':{},'patient_rows':[],
+                 'missing_inputs':['Reconciled quality membership and exclusions are required.']}
+        target_met=None
     assessments = {r['patient_id']: r for r in quality.get('patient_rows', [])}
     for pid, row in rows.items():
         assessment = assessments.get(pid)
@@ -337,11 +421,7 @@ def run(db, patient_ids, parameters, as_of):
         row['review_needed'] = bool(reasons)
         row['review_reasons'] = reasons
         row['source_record_ids'] = sorted(x for x in sources[pid] if x is not None)
-    overall = quality.get('overall') or {}
-    den, num = overall.get('denominator'), overall.get('numerator')
-    quality_known = (not quality.get('declined') and type(den) is int and den > 0
-                     and type(num) is int and not quality.get('unresolved_evidence'))
-    target_met = (num * 10000 >= den * contract['quality']['target_bps']) if quality_known else None
+    reconciled=_reconcile(db,contract,as_of,keep,members,claim_bindings,total)
     payout = None
     if target_met is not None and total['observed_variance_cents'] is not None and total['recorded_member_months']:
         payout = _cents(Decimal(max(0, total['observed_variance_cents'])) * contract['sharing_rate_bps'] / 10000) if target_met else 0
@@ -349,10 +429,21 @@ def run(db, patient_ids, parameters, as_of):
                  illustrative_provider_share_cents=payout,
                  illustrative_payer_retained_positive_variance_cents=None if payout is None else max(0, total['observed_variance_cents']) - payout,
                  settlement_established=False)
-    assert sum(r['known_allowed_subtotal_cents'] for r in monthly.values()) == total['known_allowed_subtotal_cents']
-    assert sum(r['known_allowed_subtotal_cents'] for r in practices.values()) == total['known_allowed_subtotal_cents']
+    if 'downside_rate_bps' in contract:
+        loss=None
+        if total['observed_variance_cents'] is not None and members:
+            exposure=max(0,-total['observed_variance_cents'])
+            loss=min(contract['loss_cap_cents'],(exposure*contract['downside_rate_bps']+5000)//10000)
+        total.update(illustrative_provider_loss_cents=loss,
+                     illustrative_net_provider_cents=None if loss is None or payout is None else payout-loss)
+    for grouped in (monthly,practices):
+        for field in ('known_allowed_subtotal_cents','recorded_member_months','included_claims','missing_amount_claims'):
+            if sum(r[field] for r in grouped.values())!=total[field]:
+                raise ValueError('Contract breakdown failed to reconcile')
+    if load(contract['id'])[2]!=binding:
+        raise ValueError('Contract terms changed during execution')
     return {'schema': VERSION, 'parameters': p, 'contract': contract, 'contract_digest': binding,
-            'period': contract['period'], 'source_snapshot_as_of': as_of, 'summary': total,
+            'reconciled_claims_digest':reconciled, 'period': contract['period'], 'source_snapshot_as_of': as_of, 'summary': total,
             'table': list(rows.values()), 'patient_ids': sorted(rows), 'monthly': list(monthly.values()),
             'practice_drivers': [{'practice_id': key, **row} for key, row in sorted(practices.items())],
             'excluded_claim_counts': dict(excluded), 'claim_bindings': claim_bindings,

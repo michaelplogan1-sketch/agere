@@ -115,7 +115,13 @@ def finalize(question, result, context, *, record_database=None):
 
     rendered = _render(question, result, context or {})
     scoped = evidence_contract.protect(rendered, context, database=record_database)
-    return checked_public(question, scoped, context)
+    checked=checked_public(question, scoped, context)
+    from . import request_guard
+    guard=request_guard.current()
+    if guard:
+        guard.finish(checked)
+        checked['escalation_budget']=guard.receipt()
+    return checked
 
 
 def _render(question, result, context):

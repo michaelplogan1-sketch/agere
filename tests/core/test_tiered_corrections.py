@@ -20,12 +20,36 @@ class Corrections(unittest.TestCase):
         os.environ.pop('AGERE_TIERED_CORRECTIONS', None)
         self.tmp.cleanup()
 
-    def saved(self):
+    def saved(self, *, promote=True):
         bid, why = self.bottles.add('How many widgets in 2029?', {'sql': 'SELECT :year AS year', 'question_template': 'How many widgets in {year}?',
                                                                   'params': {'year': {'type': 'year', 'value': '2029'}}, 'grain': []},
-                                    {'ok': True}, {'tier': 'llm'}, status='promoted')
+                                    {'ok': True}, {'tier':'llm','model':'fixture-author',
+                                                   'question':'How many widgets in 2029?'})
         self.assertIsNotNone(bid, why)
+        key=self.bottles.details(bid)['review_key']
+        self.assertTrue(self.bottles.record_review(bid,key,{'model':'fixture-checker','verdict':'confirmed'},
+                                                  {'sql':'SELECT :other','params':{'other':'2029'}}))
+        if promote:
+            self.assertEqual(self.bottles.set_status(bid,'promoted',expected_key=key),'promoted')
         return bid
+
+    @needs_warehouse
+    def test_clearing_report_never_upgrades_a_provisional_revision(self):
+        bid=self.saved(promote=False)
+        rid=corrections.report('How many widgets in 2029?',{'tier':'bottles','recipe':{'bottle_id':bid}},
+                               'check calculation',bottles=self.bottles)
+        corrections.resolve(rid,'not_wrong','reviewer',bottles=self.bottles)
+        self.assertEqual(self.bottles.details(bid)['status'],'provisional')
+
+    @needs_warehouse
+    def test_another_active_report_still_blocks_and_retirement_is_final(self):
+        bid=self.saved()
+        first,second=[corrections.report('How many widgets in 2029?',{'tier':'bottles','recipe':{'bottle_id':bid}},
+                                        reason,bottles=self.bottles) for reason in ('date','cohort')]
+        corrections.resolve(first,'not_wrong','reviewer',bottles=self.bottles)
+        self.assertEqual(self.bottles.details(bid)['status'],'reported')
+        corrections.resolve(second,'fixed','reviewer',bottles=self.bottles)
+        self.assertEqual(self.bottles.details(bid)['status'],'retired')
 
     def test_a_note_is_required(self):
         with self.assertRaises(ValueError):
