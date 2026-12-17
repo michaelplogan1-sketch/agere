@@ -77,6 +77,9 @@ def _decline(question):
     # Preserve the write prohibition. A draft document is also a noun.
     if re.match(r'^(?:who|which|what|whose|was|did)\b',plain,re.I):
         plain=re.sub(r'\b(?:an? |the )?(?:unsigned |signed )?draft(?= (?:to|form|document|order)\b)', 'preliminary',plain,flags=re.I)
+    # A request for an existing consultant's recorded recommendation.
+    plain=re.sub(r'\bwhat did (?:they|the (?:team|specialist|consultant)) recommend\b',
+                 'past documentation',plain,flags=re.I)
     return DECLINE.search(plain) or re.search(r'\bupdate\b',plain,re.I)
 
 
@@ -755,7 +758,7 @@ def after_release(result):
     result.setdefault('local_evidence_readers',[]).append(step)
 
 
-def recover(question,previous,mark,path,*,patient=None,allow_live=False,saved_reference=False,calculations_only=False):
+def recover(question,previous,mark,path,*,patient=None,allow_live=False,saved_reference=False,calculations_only=False,pathway_only=False,history_only=False):
     """Fall through only from an unbound request, never a scope or source conflict."""
     state=ask_context.current()
     guard=request_guard.current()
@@ -775,6 +778,18 @@ def recover(question,previous,mark,path,*,patient=None,allow_live=False,saved_re
     if contract.get('availability_cutoffs') or contract.get('windows') or contract.get('named_patients'):
         return previous
     reference=_antecedent(question) if saved_reference else None
+    if (previous is None and patient is None and not pathway_only and not history_only
+            and os.environ.get('AGERE_LOCAL_SQL')!='off'
+            and not contract.get('measure_years') and not state['observations'][mark:]):
+        from . import population_followup
+        plan = population_followup.parse(question)
+        if plan and (not saved_reference or re.match(r'^of those with (?:a|an) ', question, re.I)):
+            if ask_context.bind_execution_scope(OP):
+                return previous
+            result = population_followup.run(question, plan, guard, state, allow_live)
+            if result is not None:
+                return result
+            del state['observations'][mark:]
     if saved_reference and not reference:
         return previous
     try:
@@ -802,9 +817,17 @@ def recover(question,previous,mark,path,*,patient=None,allow_live=False,saved_re
         return previous
     from . import derived
     computation=derived.choose(question,facts,len(people)>1) if os.environ.get('AGERE_LOCAL_SQL')!='off' else None
-    if calculations_only and (not computation or not computation[0]):
+    pathway = None
+    if not computation and os.environ.get('AGERE_LOCAL_SQL') != 'off':
+        from . import care_path
+        pathway = care_path.choose(question, facts, people)
+    if history_only and (len(people)!=1 or computation or pathway):
         return previous
-    if not allow_live and not local_evidence.enabled() and not _series(question,facts) and not computation:
+    if pathway_only and (not pathway or len(people) != 1):
+        return previous
+    if calculations_only and not pathway and (not computation or not computation[0]):
+        return previous
+    if not allow_live and not local_evidence.enabled() and not _series(question,facts) and not computation and not pathway:
         return previous
     # Discard only observations from an abandoned unbound reader. Preserve
     # all scope and source restrictions and never throw away a resolved fact.
@@ -817,6 +840,26 @@ def recover(question,previous,mark,path,*,patient=None,allow_live=False,saved_re
         return previous
     steps=[dict(component='native_sql',operation=OP,status='retrieved',
                 records=len(facts),patients=len(people),paid_calls=0)]
+    if history_only:
+        from . import followup_evidence
+        resolved=followup_evidence.select(question,guard.parts,facts,steps,allow_live)
+        if resolved is None:
+            state['observations'][mark:]=tentative
+            return previous
+        result=_deliver(question,people,scope,facts,guard.parts,resolved,[],steps,hit,True)
+        result['planner_receipt']['followup_parts']={
+            key:[facts[i].row.id for i in indices] for key,indices in resolved.items()}
+        return result
+    if pathway:
+        binding, indices, summary, proof = pathway
+        steps.append(dict(component='care_path', operation=','.join(binding.operators),
+                          status=binding.method, paid_calls=0))
+        supported = {str(i+1): indices for i in range(len(guard.parts))}
+        result = _deliver(question, people, scope, facts, guard.parts, supported,
+                          [(summary, indices)], steps, hit, True)
+        guard.transfer = binding, state['source']
+        result['planner_receipt']['care_path_result'] = proof
+        return result
     sequence=_series(question,facts) if len(people)==1 else None
     if not computation and not sequence and allow_live and os.environ.get('AGERE_LOCAL_SQL')!='off':
         computation=derived.select_operators(question,facts,len(people)>1,steps)

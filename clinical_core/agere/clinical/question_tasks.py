@@ -46,7 +46,32 @@ def check(question, receipt, result, database):
     shown = re.sub(r'\[\d+\]|\b\d{4}-\d\d-\d\d\b', '', text)
     kinds = {k for t in tasks['tasks'] for k in t['requires']}
     gaps = []
+    # Verify the final part-to-citation binding independently of the reader.
+    checklist = receipt.get('source_findings', {}).get('scoped_evidence_read_v1')
+    if checklist and checklist.get('required'):
+        parts = receipt['request'].get('parts', [])
+        links = (result.get('record_citations') or {}).get('sources') or []
+        references = {ref['number']: ref['record_id'] for ref in links}
+        items = {row['id']: row for row in checklist['items']}
+        if set(items) != {str(i+1) for i in range(len(parts))}:
+            gaps.append('The source checklist does not match all requested parts.')
+        for i, part in enumerate(parts, 1):
+            item = items.get(str(i), {})
+            numbers = item.get('citation_numbers') or []
+            if (item.get('request') != part or not numbers
+                    or [references.get(n) for n in numbers] != item.get('evidence_ids')
+                    or any(n not in references for n in numbers)):
+                gaps.append(f'Missing or mismatched source evidence for part {i}.')
+    if 'followup_parts' in (result.get('planner_receipt') or {}):
+        from ..tiered import followup_evidence
+        if not followup_evidence.verify(question, receipt['request']['parts'], result, database):
+            gaps.append('Not every part of the requested history has verified source evidence.')
     witness = (result.get('planner_receipt') or {}).get('derived_result')
+    pathway = (result.get('planner_receipt') or {}).get('care_path_result')
+    if pathway is not None:
+        from ..tiered import care_path
+        if witness is not None or not care_path.verify(pathway, result, database, question):
+            gaps.append('The follow-up timeline or patient counts did not match the source records.')
     if witness is not None:
         from ..tiered import derived
         if not derived.verify(witness, result, database, question):
@@ -72,5 +97,5 @@ def check(question, receipt, result, database):
     if 'comparison' in kinds and re.search(r'\b(?:how much did .{1,80} (?:change|drop|rise|fall)|by how much)\b', question,re.I):
         if not re.search(r'\b(?:unchanged|no change|same value|(?:by|difference|change|delta|increase|decrease)\s*(?:of |was |is |: )?[-+]?\d)',shown,re.I):
             gaps.append('The requested numeric change is missing.')
-    receipt['calculation_check'] = dict(checked=sorted(kinds), issues=gaps, source_proof=bool(witness and not gaps))
+    receipt['calculation_check'] = dict(checked=sorted(kinds), issues=gaps, source_proof=bool((witness or pathway) and not gaps))
     return gaps

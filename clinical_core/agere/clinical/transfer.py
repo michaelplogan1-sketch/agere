@@ -18,6 +18,7 @@ from . import evaluation
 
 VERSION = 'transfer-1'
 TYPES = {
+    'care_path': {'ordered', 'scheduled', 'completed', 'cancelled', 'missed', 'declined'},
     'series': {'sum','mean','median','min','max','range','change','count','first','last'},
     'status': {'current','ever','initial','gained','lost','persistent'},
 }
@@ -179,7 +180,7 @@ def teach(question,field,shape,examples):
     from ..tiered import derived
     from decimal import Decimal
     text=template(question,field)
-    if (evaluation.active() or not text or shape not in TYPES or len(examples)<2
+    if (evaluation.active() or not text or shape not in ('status','series') or len(examples)<2
             or not _path() or not all(x.get('approved') is True for x in examples)):
         raise ValueError('A reviewed, scoped lesson and distinct sources are required.')
     origins={x['origin'] for x in examples}
