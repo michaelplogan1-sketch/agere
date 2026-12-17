@@ -1175,7 +1175,15 @@ def _handle_compose(stack, body, hosted_factory=None):
                 from ..tiered import clinical_note_evidence, fhir_ed_episode, fhir_request, fhir_visit_evidence, hospitalization_lifecycle, medication_follow_up, post_discharge_evidence, referral_follow_up, source_composition, warehouse_gpt
 
                 if not warehouse_gpt.registered_scope(None):
-                    native = (post_discharge_evidence.answer(question)
+                    from ..tiered import evidence_first
+                    prior_state = evidence_first.before_native()
+                    native = evidence_first.outside_snapshot(question, stack.path)
+                    if (native is None and body.get('scope','warehouse') == 'warehouse'
+                            and (not conv or prior_context(stack.path,conv) is None)
+                            and not requires_saved_cohort(question)
+                            and re.search(r'\b(?:how many|minimum|maximum|mean|average|sum|total|median|range|count|for|of)\b',question,re.I)):
+                        native = evidence_first.recover(question, None, prior_state, stack.path, calculations_only=True)
+                    native = (native or post_discharge_evidence.answer(question)
                               or fhir_request.answer(question, workspace_path=stack.path)
                               or fhir_ed_episode.answer(question, workspace_path=stack.path)
                               or clinical_note_evidence.answer(question)
@@ -1184,12 +1192,18 @@ def _handle_compose(stack, body, hosted_factory=None):
                               or medication_follow_up.answer(question)
                               or source_composition.answer(question, native_lab_only=True)
                               or fhir_visit_evidence.answer(question,workspace_path=stack.path))
+                    if (body.get('scope','warehouse') == 'warehouse'
+                            and (not conv or prior_context(stack.path,conv) is None)):
+                        native = evidence_first.recover(question, native, prior_state, stack.path,
+                            allow_live=bool(getattr(stack, 'allow_live', False)),
+                            saved_reference=requires_saved_cohort(question))
             if native is None and body.get('scope', 'warehouse') == 'warehouse':
                 from ..tiered import research_intent, warehouse_gpt, warehouse_task_evidence
 
                 if warehouse_gpt.registered_scope(None) and (not conv or prior_context(stack.path, conv) is None):
                     if not requires_saved_cohort(question):
-                        native = warehouse_task_evidence.answer(question)
+                        from ..tiered import derived
+                        native = derived.warehouse(question) or warehouse_task_evidence.answer(question)
                     if native is None and research_intent.enabled():
                         native = research_intent.population(question)
             if native is not None:
@@ -1432,7 +1446,9 @@ def _handle_compose(stack, body, hosted_factory=None):
         from . import request_guard
         guard=request_guard.current()
         if isinstance(exc,request_guard.LimitReached) or (guard and guard.denied and isinstance(exc,(RuntimeError,ValueError))):
-            text='The available evidence did not resolve this request within the escalation budget.'
+            text=('The available evidence did not resolve this request within the escalation budget.'
+                  if guard and guard.receipt()['limit_usd'] is not None else
+                  'The planner could not verify a complete answer within the allowed model calls.')
             result={'answer':{'headline':text,'status':'partial','missing':[text],'answer_type':'unsupported',
                               'sources':[],'table':[],'evidence_tables':[]},
                     'planner_receipt':{'route':'escalation_limit','final_tier':'escalation_limit'},
@@ -1501,6 +1517,11 @@ def _handle_compose(stack, body, hosted_factory=None):
 
 def _finish_compose(stack,body,question,conv,resolution,result,probe,t0,hosted_calls=0,hosted_usd=0):
     from . import answer_log,learning,cost_telemetry,evaluation,clarification,query_checkpoints
+    # A budget stop may happen before either planner has resolved the turn.
+    # Recording it must never dereference None or invent a parent cohort.
+    if conv is not False and resolution is None:
+        resolution = dict(standalone=question, method='unresolved', edits=[], frame=None,
+                          follow_up=False, reason='Stopped before a complete plan was available.')
     query_checkpoints.verify_sources()
     probe.mark('compose')
     if hosted_calls or hosted_usd:
@@ -1526,6 +1547,9 @@ def _finish_compose(stack,body,question,conv,resolution,result,probe,t0,hosted_c
     if getattr(stack,'synthetic_native_workspace',False) and (result.get('planner_receipt') or {}).get('fhir_retrieval'):
         from ..tiered import fhir_workflow
         fhir_workflow.after_release(result,stack.path)
+    if getattr(stack,'synthetic_native_workspace',False) and (result.get('planner_receipt') or {}).get('source_read_recipe'):
+        from ..tiered import evidence_first
+        evidence_first.after_release(result)
     awaiting=clarification.pending(result)
     if awaiting:
         if conv is False:conv=check_id(None)

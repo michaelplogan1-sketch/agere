@@ -100,10 +100,14 @@ def _claude(model, system, user, timeout=180, *, account_attempt=False, effort=N
     from ..clinical import request_guard
     from .. import subscription_transport
     guard=request_guard.current() or getattr(cost_telemetry.OWNER.get(),'ask_guard',None)
+    import math
     options_cap=None
+    single_turn=False
     if (guard and subscription_transport.enabled() and not patient_records_session and not investigation_session
             and len((str(system)+str(user)).encode())<=15000 and 'haiku' in model):
-        options_cap=min(.005,guard.cap)
+        single_turn=True
+        if math.isfinite(guard.cap):
+            options_cap=guard.cap-guard.spent
     with cost_telemetry.direct_attempt(model,reservation=options_cap if options_cap else .5) as details:
         try:
             if os.environ.get('AGERE_CLAUDE_TRANSPORT', '').strip().lower() == 'api':
@@ -111,8 +115,8 @@ def _claude(model, system, user, timeout=180, *, account_attempt=False, effort=N
             else:
                 from .. import subscription_transport as transport
                 options = {'effort':effort} if effort is not None else {}
-                if options_cap:
-                    options['ask_limit']=options_cap
+                if single_turn:
+                    options.update(ask_single_turn=True,ask_limit=options_cap)
                 if patient_records_session is not None:
                     options['patient_records_session'] = patient_records_session
                 if investigation_session is not None:

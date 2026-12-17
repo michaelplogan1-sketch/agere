@@ -338,6 +338,15 @@ def assisted(stack, question, s1_ledger=None, prefer=None):
         f"{op} | {menu['ops'][op][:500]} | {' / '.join(menu['examples'][op])}" for op in listed)
     ask, usd, tokens, op, restated, found = 'Menu:\n' + shown + '\n\nQuestion: ' + question, 0.0, 0, None, '', None
     for attempt in (1, 2):
+        # A routing menu cannot use a second generation or a reservation
+        # known to exceed Ask's compact subscription request limit.
+        from ..clinical import request_guard
+        from .. import subscription_transport
+        guard = request_guard.current()
+        if guard and (guard.generations or guard.cap <= guard.spent or (
+                subscription_transport.enabled() and len((SYSTEM + ask).encode()) > 15000
+                and guard.cap - guard.spent < .5)):
+            return done(None, 'method_menu_outside_budget', usd, tokens)
         text, step = models._claude(models.SLM, SYSTEM, ask)
         usd += step['usd']; tokens += step['tokens']
         try:

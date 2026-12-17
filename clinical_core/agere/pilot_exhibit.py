@@ -226,6 +226,8 @@ class PilotExhibit:
                         from .tiered import chart_citations, latest_observations, original_chart_record, primary_findings, patient_parts, patient_events
                         if self.registered:
                             from .tiered import chart_task_evidence, fhir_ed_episode, fhir_request, fhir_visit_evidence
+                            from .tiered import evidence_first
+                            prior_state = evidence_first.before_native()
                             choice = chart_task_evidence.ChartSourceChoice(question,self.patient)
                             result = (fhir_request.answer(query,self.patient)
                                       or fhir_ed_episode.answer(query,self.patient)
@@ -239,6 +241,9 @@ class PilotExhibit:
 
                                 if research_intent.enabled():
                                     result = research_intent.chart(query,self.patient,shared_trace)
+                            if not reply and not details and not chart_selection:
+                                result = evidence_first.recover(query, result, prior_state, self.chart.parent,
+                                                                patient=self.patient, allow_live=False)
                         if not result and chart_citations.requested(query) and warehouse_gpt.registered_scope([self.patient],personal=True):
                             from .tiered import exact_note, patient_source
                             explicit_note = exact_note.explicitly_named(query)
@@ -320,6 +325,13 @@ class PilotExhibit:
             store.DB_OVERRIDE.reset(token)
         result = answer_release.finalize(question, {**result, 'release_interrupted': waiting}, context,
                                          record_database=self.chart)
+        if (result.get('planner_receipt') or {}).get('source_read_recipe'):
+            from .tiered import evidence_first
+            token = store.DB_OVERRIDE.set(self.chart)
+            try:
+                evidence_first.after_release(result)
+            finally:
+                store.DB_OVERRIDE.reset(token)
         answer = result['answer']
         visible = {'question': question, 'patient': self.patient, 'source_sha256': self.identity,
                 'status': answer['status'], 'answer': answer.get('headline'), 'rows': answer.get('table') or [], 'evidence_tables':answer.get('evidence_tables') or [], 'caveats': chart_caveats(answer),
@@ -330,6 +342,8 @@ class PilotExhibit:
         add_order_context(self.chart,self.patient,visible)
         checkpoint = result.get('clarification_checkpoint')
         visible['release_decision'] = result['release_decision']
+        for key in ('local_evidence_readers','escalation_budget'):
+            if result.get(key):visible[key]=result[key]
         if receipt := result.get('planner_receipt', {}).get('research_intent_receipt'):
             visible['research_intent_receipt'] = receipt
         if 'evidence_contract' in result:

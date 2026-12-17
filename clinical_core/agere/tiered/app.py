@@ -301,7 +301,10 @@ def try_answer(stack, question):
     from . import methods
     if not fixed and (methods.claims(stack, question, bottle_store.Bottles()) or methods.needs(stack, question, bottle_store.Bottles())):
         return _single(stack, question)  # an analysis method reads the whole message; it is not split first
-    if fixed or split.candidate(question, bottle_store.Bottles()):
+    # In bounded Ask, a speculative splitter must not consume the answer permit.
+    # Known decompositions remain local. Other calls retain the whole question.
+    from ..clinical import request_guard
+    if fixed or (request_guard.current() is None and split.candidate(question, bottle_store.Bottles())):
         try:
             found, how = fixed or split.parts(question, s1_ledger)
         except Exception as exc:

@@ -13,6 +13,7 @@ as a Messages API response, so no caller changes. Every other request is untouch
 Not for the live product: subscription use is subject to the plan's usage limits and terms.
 """
 import io
+import math
 import json
 import os
 import re
@@ -207,7 +208,7 @@ def _tool_call(text, tools):
     return None
 
 
-def run_cli(model, system, user, timeout=None, *, max_tokens=None, effort=None, json_schema=None, user_blocks=None, patient_records_session=None, investigation_session=None, ask_limit=None):
+def run_cli(model, system, user, timeout=None, *, max_tokens=None, effort=None, json_schema=None, user_blocks=None, patient_records_session=None, investigation_session=None, ask_limit=None, ask_single_turn=False):
     """-> the CLI's JSON result (dict). Raises RuntimeError on a CLI or authentication failure.
 
     user_blocks (text blocks equal to `user` when concatenated) are sent as one stream-json user message, so a block's
@@ -237,12 +238,16 @@ def run_cli(model, system, user, timeout=None, *, max_tokens=None, effort=None, 
         f.write(system); path = f.name
     cmd = [cli_path(), '-p', '--model', model, '--system-prompt-file', path, '--output-format', 'json', '--tools', '',
            '--strict-mcp-config', '--no-session-persistence']
-    if ask_limit is not None:
-        # Only the single-turn evidence selector. No external tools or retries.
-        if not 0 < ask_limit <= .005 or patient_records_session or investigation_session or user_blocks or json_schema:
+    if ask_single_turn or ask_limit is not None:
+        # One bounded tool-free response whether or not a USD cap was set.
+        if (patient_records_session or investigation_session or user_blocks or json_schema
+                or ask_limit is not None and (type(ask_limit) not in (float,int)
+                    or not math.isfinite(ask_limit) or ask_limit<=0)):
             raise ValueError('Invalid bounded evidence request')
         env['CLAUDE_CODE_MAX_OUTPUT_TOKENS']='768'
-        cmd.extend(['--max-budget-usd',str(ask_limit),'--max-turns','1','--mcp-config','{"mcpServers":{}}'])
+        if ask_limit is not None:
+            cmd.extend(['--max-budget-usd',str(ask_limit)])
+        cmd.extend(['--max-turns','1','--mcp-config','{"mcpServers":{}}'])
     cwd = None
     if investigation_session is not None:
         from .tiered.investigation_tools import TOOLS
