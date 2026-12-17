@@ -173,7 +173,7 @@ def _read(db, plan):
                 if m.fact.reference in seen:
                     raise ValueError('Duplicate reference')
                 seen.add(m.fact.reference)
-            if not events or any(m.event=='conflict' for m in events):
+            if not facts or any(m.event=='conflict' for m in events):
                 raise ValueError('No unambiguous history for a source member')
             if len({m.fact.row.day for m in events})!=len(events):
                 raise ValueError('Tied events')
@@ -228,12 +228,16 @@ FROM eligible e LEFT JOIN matched m ON m.subject=e.subject ORDER BY e.subject"""
 
 def execute(db, plan, steps, allow_live):
     people, facts, missing = [], [], []
-    n = 0
+    n = unrelated = 0
     with closing(sqlite3.connect(':memory:')) as sql:
         sql.execute('CREATE TABLE events(subject TEXT, day TEXT, kind TEXT, idx INTEGER, PRIMARY KEY(subject,day))')
         for person,events,size in _read(db,plan):
             people.append(person)
             n += size
+            # Other services are outside the documented denominator.
+            # Do not infer a negative outcome from unrelated notes.
+            if not events:
+                unrelated += 1
             # Keep the complete set of keys for SQL, but release unneeded
             # text as soon as a batch's non-members are known.
             potential=any(e.event in ('uncertain',plan.binding.operators[0]) for e in events)
@@ -263,21 +267,23 @@ def execute(db, plan, steps, allow_live):
             WHERE EXISTS (SELECT 1 FROM events e WHERE e.subject=v.subject AND e.kind=?)
             ORDER BY v.subject,v.day''',(start,))]
     steps.append(dict(component='native_sql',status='aggregated',operation='documented_followup',
-                      patients=len(people),records=n,batches=(len(people)+BATCH-1)//BATCH,
+                      patients=len(people),records=n,no_target_mention=unrelated,batches=(len(people)+BATCH-1)//BATCH,
                       denominator=members[0][2],numerator=members[0][3],paid_calls=0))
     binding=plan.binding
     steps.append(dict(component='care_path',operation=','.join(binding.operators),status=binding.method,paid_calls=0))
     proof=dict(version='population/1',scope=transfer.fingerprint(people),topic=plan.topic,
                ops=list(binding.operators),eligible=transfer.fingerprint(eligible),
-               matched=transfer.fingerprint(matched),overrides=overrides)
+               matched=transfer.fingerprint(matched),overrides=overrides,unrelated=unrelated)
     return people,[facts[i] for i in ids],proof
 
 
-def summary(plan,num,den):
+def summary(plan,num,den,unrelated=0):
     start,end = plan.binding.operators
     entry = 'booked for' if start=='scheduled' else 'with an order for'
+    suffix = (f' People excluded because their notes did not mention this service = {unrelated}.'
+              if unrelated else '')
     return (f'{num} of {den} patients {entry} the {plan.topic} had subsequent documentation '
-            f'of {care_path._NOUN[end]}. Total eligible patient count = {den}.')
+            f'of {care_path._NOUN[end]}. Total eligible patient count = {den}.' + suffix)
 
 
 def run(question, plan, guard, state, allow_live):
@@ -295,7 +301,7 @@ def run(question, plan, guard, state, allow_live):
         return ef._deliver(question,[],{},[],guard.parts,{},[],steps,None,False)
     ids=list(range(len(facts)))
     counts=steps[-2]
-    text=summary(plan,counts['numerator'],counts['denominator'])
+    text=summary(plan,counts['numerator'],counts['denominator'],proof['unrelated'])
     proof.update(sentence=text,ids=[f.row.id for f in facts])
     result=ef._deliver(question,people,{},facts,guard.parts,
                        {str(i+1):ids for i in range(len(guard.parts))},[(text,ids)],steps,None,True)
@@ -322,11 +328,12 @@ def verify(proof,result,database,question):
         used=set()
         citations=result['record_citations']
         observed=citations['sources']
-        count=0
+        count=unrelated=0
         with closing(sqlite3.connect(Path(database).resolve().as_uri()+'?mode=ro',uri=True)) as db:
             db.execute('BEGIN')
             for person,events,_ in _read(db,plan):
                 people.append(person)
+                unrelated+=int(not events)
                 enrolled=positive=False
                 for event in events:
                     kind=event.event
@@ -355,7 +362,9 @@ def verify(proof,result,database,question):
                 or any(proof[key]!=transfer.fingerprint(seq) for key,seq in
                        [('scope',people),('eligible',eligible),('matched',matched)])):
             return False
-        text=summary(plan,len(matched),len(eligible))
+        if unrelated != proof.get('unrelated',0):
+            return False
+        text=summary(plan,len(matched),len(eligible),unrelated)
         cited=list(range(1,count+1))
         return (proof['sentence']==text and proof['ids']==result['answer']['sources']
                 and citations['findings'][0]==dict(finding=text,citations=cited)
