@@ -1178,11 +1178,27 @@ def _handle_compose(stack, body, hosted_factory=None):
                     from ..tiered import evidence_first
                     prior_state = evidence_first.before_native()
                     native = evidence_first.outside_snapshot(question, stack.path)
+                    # Bind an explicit two-event question before single-encounter
+                    # dispatch. Do not broaden saved-cohort or generic fallback.
+                    from ..tiered import care_path, followup_evidence
+                    from . import request_guard
+                    if (native is None and body.get('scope','warehouse') == 'warehouse'
+                            and not requires_saved_cohort(question)
+                            and (not conv or prior_context(stack.path,conv) is None)
+                            and followup_evidence.plan(request_guard.parts(question))):
+                        native=evidence_first.recover(question, None, prior_state, stack.path,
+                            history_only=True,allow_live=bool(getattr(stack, 'allow_live', False)))
+                    if (native is None and body.get('scope','warehouse') == 'warehouse'
+                            and care_path.first_person(question)
+                            and (not conv or prior_context(stack.path, conv) is None)):
+                        native = evidence_first.recover(question, None, prior_state, stack.path,
+                                                        pathway_only=True)
                     if (native is None and body.get('scope','warehouse') == 'warehouse'
                             and (not conv or prior_context(stack.path,conv) is None)
                             and not requires_saved_cohort(question)
                             and re.search(r'\b(?:how many|minimum|maximum|mean|average|sum|total|median|range|count|for|of)\b',question,re.I)):
-                        native = evidence_first.recover(question, None, prior_state, stack.path, calculations_only=True)
+                        native = evidence_first.recover(question, None, prior_state, stack.path, calculations_only=True,
+                            allow_live=bool(getattr(stack, 'allow_live', False)))
                     native = (native or post_discharge_evidence.answer(question)
                               or fhir_request.answer(question, workspace_path=stack.path)
                               or fhir_ed_episode.answer(question, workspace_path=stack.path)

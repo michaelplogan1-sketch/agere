@@ -9,7 +9,7 @@ import sqlite3
 from threading import Lock
 
 _ACTIVE = ContextVar('ask_guard', default=None)
-_INTERROGATIVE = r'(?:at what|what|which|where|who|when|how|why|was|were|did|do|does|can|is|are|give|show|list|compare|include|report|identify|tell|check|any)\b'
+_INTERROGATIVE = r'(?:at what|what|which|where|who|when|how|why|was|were|has|have|had|did|do|does|can|is|are|give|show|list|compare|include|report|identify|tell|check|any)\b'
 _SPLIT = re.compile(r'[?;!\n]+|(?:[, .]+\s*(?:and|also|then|plus|and then|but)\s+|[.]\s+)(?='+_INTERROGATIVE+r')',re.I)
 
 
