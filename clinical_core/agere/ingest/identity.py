@@ -892,7 +892,12 @@ def _resolve(g):
     agg = {}
     for k, (sex, zips, demos, _) in prof.items():
         r = uf.find(k)
-        a = agg.setdefault(r, {'sex': set(), 'zip': set(), 'ns': defaultdict(set)})
+        a = agg.setdefault(r, {'sex': set(), 'zip': set(), 'ns': defaultdict(set), 'mrn_ns': set()})
+        # A demographic edge must never bridge two distinct identifiers
+        # under one assigning authority. Explicit crosswalks were applied
+        # above, so equal keys already belong to the same component.
+        if kind_of(k) == 'mrn':
+            a['mrn_ns'].add(namespace_of(k))
         if sex:
             a['sex'].add(sex)
             a['ns'][namespace_of(k)].add(sex)
@@ -933,6 +938,9 @@ def _resolve(g):
                         if phase == 'zip' and not sex_ok and not zip_ok:
                             blocked['no_sex_or_zip_agreement'] += 1
                         continue
+                    if A['mrn_ns'] & B['mrn_ns']:
+                        blocked['same_authority_distinct_mrn'] += 1
+                        continue
                     ns = conflict(A, B)
                     if ns:
                         blocked['same_source_sex_conflict'] += 1
@@ -940,6 +948,7 @@ def _resolve(g):
                     new = uf.union(ra, rb)
                     old = rb if new == ra else ra
                     M, O = agg[new], agg.pop(old)
+                    M['mrn_ns'] |= O['mrn_ns']
                     M['sex'] |= O['sex']
                     M['zip'] |= O['zip']
                     for n, s in O['ns'].items():

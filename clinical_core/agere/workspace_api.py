@@ -155,6 +155,9 @@ def handle(method, path, body=None, *, root=None, credentials=None, on_usage=Non
         body = body or {}
         action = parts[1] if len(parts) > 1 else None
         saved_followup = len(parts) == 4 and action == 'answers' and parts[3] == 'followup'
+        if method == 'POST' and len(parts) == 2 and action == 'citation-page':
+            from . import citation_pages
+            return citation_pages.next_page(W(parts[0]), body, can_write)
         if not can_write and (not parts or (action != 'ask' and not saved_followup)):
             return 403, {'error': 'Your role can read and ask questions only'}
         if not parts:
@@ -275,6 +278,14 @@ def handle(method, path, body=None, *, root=None, credentials=None, on_usage=Non
                                                                        'verification': out.get('verification')}
             return (200 if out['status'] == 'delivered' else 422), out
         if action == 'ask':
+            size = body.get('citation_page_size')
+            if size is not None:
+                from . import citation_pages
+                if type(size) is not int or not 1 <= size <= 500:
+                    raise ValueError('Use a citation page size between 1 and 500')
+                bound = citation_pages.scope(ws, body.get('conversation_id'), can_write)
+                body = dict(body)
+                del body['citation_page_size']
             q = str(body.get('question') or '').strip()
             resuming = 'clarification_response' in body
             if not q and not resuming:
@@ -306,6 +317,8 @@ def handle(method, path, body=None, *, root=None, credentials=None, on_usage=Non
             if on_usage:
                 on_usage(ws.slug, {'question': (out.get('question') or q)[:300], 'cost_usd': out.get('cost_usd'), 'seconds': round(__import__('time').time() - t0, 2),
                                    'decision': out.get('decision'), 'context_id': (out.get('action_context') or {}).get('id')})
+            if size is not None:
+                out = citation_pages.compact(ws, out, size, bound)
             return 200, out
         return 404, {'error': 'Unknown workspace action'}
     except FileNotFoundError as exc:

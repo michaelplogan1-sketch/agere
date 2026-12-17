@@ -177,3 +177,12 @@ class FollowupTests(TestCase):
         self.assertEqual('answered',reply['answer']['status'])
         self.assertTrue(reply['answer']['headline'].startswith('13 of 24 '))
         self.assertEqual({'1':'the valve check was completed in clinic'},json.loads(model.call_args.args[2])['statements'])
+
+    def test_unrelated_notes_are_not_negative_outcomes(self):
+        self.populate(33)
+        self.note('other','2031-03-02','The eye visit was cancelled.')
+        self.db.commit()
+        reply=self.ask()
+        self.assertTrue(reply['answer']['headline'].startswith('11 of 22 '))
+        self.assertEqual(44,len(reply['record_citations']['sources']))
+        self.assertEqual(1,reply['planner_receipt']['care_path_result']['unrelated'])
