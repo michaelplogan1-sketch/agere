@@ -559,6 +559,26 @@ def encounter_with_evidence(encounters, rows, evidence_records):
     return supported[0] if len(supported)==1 else None
 
 
+def cross_note_lab_request(question,rows):
+    """The laboratory can be the actor in a handoff instead of a result."""
+    from ..clinical import request_guard
+    return (len(request_guard.parts(question))>1 and len(signed_notes(rows))>1
+            and not any(r.stream=='labs' for r in rows)
+            and not LAB_RESULT_NAMES.search(question)
+            and not re.search(r'\b(?:visit|encounter|episode|author|notes?|panel|reports?|results?|values?)\b',
+                              question,re.I))
+
+
+def visible(row,cutoff):
+    # Some reports supply only an issued date. Preserve that evidence
+    # without treating it as the encounter or specimen date.
+    stamps=[row.day]+[row.body.get(k) for k in
+        ('recorded_date','recorded_time','available_date','signed_date','signed_time',
+         'resulted_time','source_fhir_event_time','source_fhir_issued_time')]
+    days=[str(stamp)[:10] for stamp in stamps if stamp]
+    return bool(days and all(re.fullmatch(r'\d{4}-\d\d-\d\d',d) and d<=cutoff for d in days))
+
+
 def answer(question,patient=None,*,workspace_path=None):
     if NO_ROUTE.search(question) or not CLINICAL_READ.search(question) or store.foreign() or store.mapping():
         return None
@@ -592,10 +612,18 @@ def answer(question,patient=None,*,workspace_path=None):
             who=find_patient(db,q,patient)
             if who is None:
                 return None
-            rows=[ed.Record.read(r) for r in primary_findings.read(db,SQL,{'patient':who},[who])]
+            cutoff=store.as_of(db)
+            rows=[row for r in primary_findings.read(db,SQL,{'patient':who},[who])
+                  if visible(row:=ed.Record.read(r),cutoff)]
     except (OverflowError,sqlite3.Error,store.RecipeError):
         return None
     if not rows:
+        return None
+    # A list of measurements does not establish an extremum or a difference.
+    # Leave these to the bound arithmetic reader. Explicit date pairs still
+    # have a dedicated comparison below.
+    if (workspace_path and lab_request and not (day or years or wants_note)
+            and re.search(r'\b(?:highest|lowest|minimum|maximum|peak|difference|change|changed)\b',q)):
         return None
     if two_date_labs:
         scope={'patient':who,'start':min(days),'end':max(days),'dates':sorted(days)}
@@ -629,6 +657,13 @@ def answer(question,patient=None,*,workspace_path=None):
             return None
         candidates=[r for r in rows if r.body.get('encounter_id')==encounter.body.get('encounter_id')]
     if not candidates:
+        return None
+    # A reference to the lab as an actor need not request a lab result.
+    # Without a visit constraint or an observation, let the compound
+    # workspace reader reconcile notes across encounters. A date, explicit
+    # note request, or named analyte still belongs to the original reader.
+    if (workspace_path and lab_request and not day and not years and not encounter
+            and not wants_note and not wants_measurement and cross_note_lab_request(question,candidates)):
         return None
     scope={'patient':who}
     if day:

@@ -165,7 +165,7 @@ def admissible(row,kind,role):
     return bool(row.label.lower()==role or re.search(ep.NOTE_ROLES[role],row.label,re.I))
 
 
-def choose(queries,items,hint,kinds,steps):
+def choose(queries,items,hint,kinds,steps,*,nominations=None):
     """Filter both nominations separately. Only jointly supported facts advance."""
     from . import encounter_parts as ep, fhir_note_support
     if not enabled() or not items or not queries or len(queries)>10:
@@ -176,6 +176,10 @@ def choose(queries,items,hint,kinds,steps):
     for key,part in queries.items():
         kind,role=intent(part,hint,kinds)
         left,right=([n for n in v.get(key,[]) if admissible(items[n],kind,role)] for v in votes)
+        if nominations is not None and scores[key]:
+            # Keep the original admissible votes for cross-clause verification.
+            # The caller may inspect them within this request only.
+            nominations[key]=(tuple(left),tuple(right))
         shared=[n for n in left if n in right]
         if not shared or not scores[key]:continue
         selected=[items[n] for n in shared]

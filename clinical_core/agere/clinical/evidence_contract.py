@@ -79,6 +79,8 @@ def build(question, source):
             'named_patients':people, 'availability_cutoffs':cutoff, 'windows':windows,
             'measure_years':sorted(set(EDITION.findall(question))),
             'requirements':requirement_ledger.build(question), 'requested_outputs':outputs}
+    from . import question_tasks
+    spec['analysis']=question_tasks.plan(question,spec['parts'])
     return {**spec, 'id':digest(spec)}
 
 
@@ -257,6 +259,8 @@ def assess(context, result, *, database=None):
              ('named_patients','availability_cutoffs','windows','measure_years','requested_outputs')}
     plans=[row['evidence'] for row in obs if row.get('kind')=='source_requirements']
     request['parts']=contract.get('parts',[])
+    from . import question_tasks
+    request['analysis']=contract.get('analysis') or question_tasks.plan((context or {}).get('original_question',''),request['parts'])
     if plans:
         request['source_requirements']=plans
     if required_checklists and not request['availability_cutoffs'] and cutoff:
@@ -379,6 +383,8 @@ def protect(result, context, *, database=None):
                for item in p['items']}
         gaps.extend('Missing original request: '+part for idx,part in enumerate(expectation['parts'])
                     if bound.get(idx)!=part)
+    from . import question_tasks
+    gaps.extend(question_tasks.check(question,receipt,result,database))
     open_items.extend(gaps)
     if gaps or minimum or checklists or receipt['request'].get('source_requirements'):
         receipt['completion_status']='partial' if open_items or answer['status']=='partial' else 'verified'
